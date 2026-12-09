@@ -17,9 +17,8 @@
 package types
 
 import (
+	"fmt"
 	"time"
-
-	"github.com/pkg/errors"
 
 	ca "github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
@@ -110,8 +109,25 @@ func (b *Block) PackAsGenesis() (err error) {
 	return b.SignedHeader.ComputeHash()
 }
 
-// Verify verifies the merkle root and header signature of the block.
+// Verify verifies the members, merkle root and header signature of the block.
 func (b *Block) Verify() (err error) {
+	// Reject nil members before they are dereferenced: the merkle root reads the failed
+	// requests, responses and acks, and replaying the block reads the requests of QueryTxs.
+	for _, r := range b.FailedReqs {
+		if r == nil {
+			return ErrNilBlockMember
+		}
+	}
+	for _, q := range b.QueryTxs {
+		if q == nil || q.Request == nil || q.Response == nil {
+			return ErrNilBlockMember
+		}
+	}
+	for _, a := range b.Acks {
+		if a == nil {
+			return ErrNilBlockMember
+		}
+	}
 	// Verify merkle root
 	if merkleRoot := b.computeMerkleRoot(); !merkleRoot.IsEqual(&b.SignedHeader.MerkleRoot) {
 		return ErrMerkleRootVerification
@@ -123,19 +139,19 @@ func (b *Block) Verify() (err error) {
 func (b *Block) VerifyAsGenesis() (err error) {
 	if !b.SignedHeader.Producer.IsEmpty() {
 		// not empty
-		return errors.Wrap(ErrInvalidGenesis, "invalid producer")
+		return fmt.Errorf("invalid producer: %w", ErrInvalidGenesis)
 	}
 	if !b.SignedHeader.GenesisHash.IsEqual(&hash.Hash{}) {
 		// not empty
-		return errors.Wrap(ErrInvalidGenesis, "invalid genesis hash")
+		return fmt.Errorf("invalid genesis hash: %w", ErrInvalidGenesis)
 	}
 	if !b.SignedHeader.ParentHash.IsEqual(&hash.Hash{}) {
 		// not empty
-		return errors.Wrap(ErrInvalidGenesis, "invalid parent hash")
+		return fmt.Errorf("invalid parent hash: %w", ErrInvalidGenesis)
 	}
 	if !b.SignedHeader.MerkleRoot.IsEqual(&hash.Hash{}) {
 		// not empty
-		return errors.Wrap(ErrInvalidGenesis, "invalid merkle root")
+		return fmt.Errorf("invalid merkle root: %w", ErrInvalidGenesis)
 	}
 
 	return b.SignedHeader.VerifyHash()

@@ -239,7 +239,8 @@ func registerNodesWithPublicKey(pub *asymmetric.PublicKey, diff int, num int) (
 		wg.Wait()
 	}
 
-	// Register a local nonce, don't know what is the matter though
+	// Act as the first node: chains sharing this process call each other as the local node,
+	// which must be one of their peers for FetchBlock.
 	kms.SetLocalNodeIDNonce(nis[0].Hash[:], &nis[0].Nonce)
 	return
 }
@@ -418,17 +419,13 @@ func (p *nodeProfile) sendQuery(req *types.Request) (err error) {
 }
 
 func (p *nodeProfile) sendQueryEx(req *types.Request, genAck bool) (err error) {
-	tracker, resp, err := p.Chain.Query(req, p.IsLeader)
+	resp, err := p.Chain.Query(req, p.IsLeader)
 	if err != nil {
-		return
-	}
-	if err = resp.BuildHash(); err != nil {
 		return
 	}
 	if err = p.Chain.AddResponse(&resp.Header); err != nil {
 		return
 	}
-	tracker.UpdateResp(resp)
 
 	if !genAck {
 		return

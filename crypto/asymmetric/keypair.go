@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	hsp "github.com/CovenantSQL/HashStablePack/marshalhash"
+	hsp "github.com/CovenantSQL/HashStablePack/v2/marshalhash"
 	ec "github.com/btcsuite/btcd/btcec/v2"
 
 	mine "github.com/CovenantSQL/CovenantSQL/pow/cpuminer"
@@ -73,11 +73,12 @@ func (k *PublicKey) UnmarshalBinary(keyBytes []byte) (err error) {
 	if ok {
 		*k = *pubKeyI.(*PublicKey)
 	} else {
-		pubNew, err := ParsePubKey(keyBytes)
-		if err == nil {
-			*k = *pubNew
-			parsedPublicKeyCache.Store(string(keyBytes), pubNew)
+		var pubNew *PublicKey
+		if pubNew, err = ParsePubKey(keyBytes); err != nil {
+			return
 		}
+		*k = *pubNew
+		parsedPublicKeyCache.Store(string(keyBytes), pubNew)
 	}
 	return
 }

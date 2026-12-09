@@ -18,6 +18,7 @@ package sqlchain
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math/rand"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
+	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/proto"
@@ -85,6 +87,73 @@ func TestIndexKey(t *testing.T) {
 				bi1.height, bi2.height, hex.EncodeToString(k1), hex.EncodeToString(k2))
 		}
 	}
+}
+
+func TestCheckAndPushNewBlockSigner(t *testing.T) {
+	_, peers, err := createTestPeers(2)
+	if err != nil {
+		t.Fatalf("error occurred: %v", err)
+	}
+	pk, err := kms.GetLocalPrivateKey()
+	if err != nil {
+		t.Fatalf("error occurred: %v", err)
+	}
+	forger, _, err := asymmetric.GenSecp256k1KeyPair()
+	if err != nil {
+		t.Fatalf("error occurred: %v", err)
+	}
+	parent := hash.THashH([]byte("parent"))
+	c := &Chain{pk: pk, rt: &runtime{
+		chainInitTime: time.Now().Add(-time.Minute),
+		period:        time.Second,
+		nextTurn:      2, // the turn of peers.Servers[1]
+		head:          &state{Head: parent},
+		peers:         peers,
+		server:        peers.Servers[0],
+	}}
+
+	// Blocks signed by another key on behalf of this node and of the peer whose turn it is
+	for _, producer := range peers.Servers {
+		block := &types.Block{SignedHeader: types.SignedHeader{Header: types.Header{
+			Producer: producer, ParentHash: parent, Timestamp: time.Now().UTC(),
+		}}}
+		if err = block.PackAndSignBlock(forger); err != nil {
+			t.Fatalf("error occurred: %v", err)
+		}
+		if err = c.CheckAndPushNewBlock(block); err != ErrInvalidProducer {
+			t.Errorf("unexpected error for a block of %s signed by another key: %v", producer, err)
+		}
+	}
+}
+
+func TestProcessBlocksBillingError(t *testing.T) {
+	// The head block has a request without a signee, which billing cannot charge
+	block := &types.Block{QueryTxs: []*types.QueryAsTx{{
+		Request:  &types.Request{},
+		Response: &types.SignedResponseHeader{},
+	}}}
+	c := &Chain{
+		heights:      make(chan int32),
+		updatePeriod: 1,
+		addr:         &proto.AccountAddress{},
+		rt: &runtime{
+			chainInitTime: time.Now(),
+			period:        time.Second,
+			head:          &state{node: newBlockNode(1, block, nil), Height: 1},
+			server:        proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000"),
+			total:         1,
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.processBlocks(ctx)
+	}()
+	// Height 1 is a billing height in the turn of this node
+	c.heights <- 1
+	cancel()
+	<-done
 }
 
 func TestMultiChain(t *testing.T) {
@@ -254,10 +323,6 @@ func TestMultiChain(t *testing.T) {
 
 		if err = kms.SetNode(node); err != nil {
 			t.Fatalf("error occurred: %v", err)
-		}
-
-		if n.ID == conf.GConf.ThisNodeID {
-			kms.SetLocalNodeIDNonce(rawNodeID.CloneBytes(), &n.Nonce)
 		}
 	}
 

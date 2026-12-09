@@ -18,10 +18,11 @@ package interfaces
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 
-	"github.com/pkg/errors"
 	"github.com/ugorji/go/codec"
 
 	"github.com/CovenantSQL/CovenantSQL/utils"
@@ -92,7 +93,7 @@ func (w *TransactionWrapper) CodecDecodeSelf(d *codec.Decoder) {
 	case isMsgpackMap(raw):
 		w.decodeFromRaw(raw)
 	default:
-		panic(errors.Wrapf(ErrInvalidContainerType, "type %#x applied", raw[0]))
+		panic(fmt.Errorf("type %#x applied: %w", raw[0], ErrInvalidContainerType))
 	}
 }
 
@@ -108,19 +109,19 @@ func (w *TransactionWrapper) UnmarshalJSON(data []byte) (err error) {
 	typeDetector.SetTransactionType(TransactionTypeNumber)
 
 	if err = json.Unmarshal(data, &typeDetector); err != nil {
-		err = errors.Wrap(err, "try decode transaction failed")
+		err = fmt.Errorf("try decode transaction failed: %w", err)
 		return
 	}
 
 	txType := typeDetector.GetTransactionType()
 
 	if txType == TransactionTypeNumber {
-		err = errors.Wrapf(ErrInvalidTransactionType, "invalid tx type: %d", txType)
+		err = fmt.Errorf("invalid tx type: %d: %w", txType, ErrInvalidTransactionType)
 		return
 	}
 
 	if w.Transaction, err = NewTransaction(txType); err != nil {
-		err = errors.Wrapf(err, "instantiate transaction type %s failed", txType.String())
+		err = fmt.Errorf("instantiate transaction type %s failed: %w", txType.String(), err)
 		return
 	}
 
@@ -151,11 +152,15 @@ func (w *TransactionWrapper) decodeFromWrapper(raw codec.Raw) {
 
 	// the container type should be struct
 	if !isMsgpackMap(fields[1]) {
-		panic(errors.Wrap(ErrInvalidContainerType, "transaction is not a map"))
+		panic(fmt.Errorf("transaction is not a map: %w", ErrInvalidContainerType))
 	}
 
 	if err = utils.DecodeMsgPack(fields[1], &w.Transaction); err != nil {
 		panic(err)
+	}
+
+	if w.GetTransactionType() != txType {
+		panic(ErrInvalidTransactionType)
 	}
 }
 
@@ -215,13 +220,13 @@ func NewTransaction(t TransactionType) (tx Transaction, err error) {
 	var rt reflect.Type
 
 	if d, ok = txTypeMapping.Load(t); !ok {
-		err = errors.Wrapf(ErrInvalidTransactionType, "transaction not registered")
+		err = fmt.Errorf("transaction not registered: %w", ErrInvalidTransactionType)
 		return
 	}
 	rt = d.(reflect.Type)
 
 	if !rt.Implements(txType) || rt == txWrapperType {
-		err = errors.Wrap(ErrInvalidTransactionType, "invalid transaction registered")
+		err = fmt.Errorf("invalid transaction registered: %w", ErrInvalidTransactionType)
 		return
 	}
 

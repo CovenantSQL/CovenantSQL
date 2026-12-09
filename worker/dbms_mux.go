@@ -17,9 +17,8 @@
 package worker
 
 import (
+	"fmt"
 	"sync"
-
-	"github.com/pkg/errors"
 
 	"github.com/CovenantSQL/CovenantSQL/kayak"
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
@@ -65,10 +64,10 @@ func (s *DBKayakMuxService) Apply(req *kt.ApplyRequest, _ *interface{}) (err err
 	id := proto.DatabaseID(req.Instance)
 
 	if v, ok := s.serviceMap.Load(id); ok {
-		return v.(*kayak.Runtime).FollowerApply(req.Log)
+		return v.(*kayak.Runtime).FollowerApply(req.GetNodeID().ToNodeID(), req.Log)
 	}
 
-	return errors.Wrapf(ErrUnknownMuxRequest, "instance %v", req.Instance)
+	return fmt.Errorf("instance %v: %w", req.Instance, ErrUnknownMuxRequest)
 }
 
 // Fetch handles kayak fetch call.
@@ -77,12 +76,13 @@ func (s *DBKayakMuxService) Fetch(req *kt.FetchRequest, resp *kt.FetchResponse) 
 
 	if v, ok := s.serviceMap.Load(id); ok {
 		var l *kt.Log
-		if l, err = v.(*kayak.Runtime).Fetch(req.GetContext(), req.Index); err == nil {
+		if l, err = v.(*kayak.Runtime).Fetch(
+			req.GetContext(), req.GetNodeID().ToNodeID(), req.Index); err == nil {
 			resp.Log = l
 			resp.Instance = req.Instance
 		}
 		return
 	}
 
-	return errors.Wrapf(ErrUnknownMuxRequest, "instance %v", req.Instance)
+	return fmt.Errorf("instance %v: %w", req.Instance, ErrUnknownMuxRequest)
 }

@@ -20,12 +20,10 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-
-	"github.com/pkg/errors"
+	"fmt"
 
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
-	x "github.com/CovenantSQL/CovenantSQL/xenomint"
 )
 
 // Following contains storage related logic extracted from main database instance definition.
@@ -42,7 +40,7 @@ func (db *Database) EncodePayload(request interface{}) (data []byte, err error) 
 	var buf *bytes.Buffer
 
 	if buf, err = utils.EncodeMsgPack(request); err != nil {
-		err = errors.Wrap(err, "encode request failed")
+		err = fmt.Errorf("encode request failed: %w", err)
 		return
 	}
 
@@ -55,7 +53,7 @@ func (db *Database) DecodePayload(data []byte) (request interface{}, err error) 
 	var req *types.Request
 
 	if err = utils.DecodeMsgPack(data, &req); err != nil {
-		err = errors.Wrap(err, "decode request failed")
+		err = fmt.Errorf("decode request failed: %w", err)
 		return
 	}
 
@@ -70,7 +68,7 @@ func (db *Database) Check(rawReq interface{}) (err error) {
 	var req *types.Request
 	var ok bool
 	if req, ok = rawReq.(*types.Request); !ok || req == nil {
-		err = errors.Wrap(ErrInvalidRequest, "invalid request payload")
+		err = fmt.Errorf("invalid request payload: %w", ErrInvalidRequest)
 		return
 	}
 
@@ -85,7 +83,7 @@ func (db *Database) Check(rawReq interface{}) (err error) {
 	maxTime := nowTime.Add(db.cfg.MaxWriteTimeGap)
 
 	if req.Header.Timestamp.Before(minTime) || req.Header.Timestamp.After(maxTime) {
-		err = errors.Wrap(ErrInvalidRequest, "invalid request time")
+		err = fmt.Errorf("invalid request time: %w", ErrInvalidRequest)
 		return
 	}
 
@@ -100,23 +98,15 @@ func (db *Database) Check(rawReq interface{}) (err error) {
 	return
 }
 
-// TrackerAndResponse defines a query tracker used by xenomint and an unsigned response.
-type TrackerAndResponse struct {
-	Tracker  *x.QueryTracker
-	Response *types.Response
-}
-
 // Commit implements kayak.types.Handler.Commit.
 func (db *Database) Commit(rawReq interface{}, isLeader bool) (result interface{}, err error) {
 	// convert query and check syntax
 	var (
-		req      *types.Request
-		response *types.Response
-		tracker  *x.QueryTracker
-		ok       bool
+		req *types.Request
+		ok  bool
 	)
 	if req, ok = rawReq.(*types.Request); !ok || req == nil {
-		err = errors.Wrap(ErrInvalidRequest, "invalid request payload")
+		err = fmt.Errorf("invalid request payload: %w", ErrInvalidRequest)
 		return
 	}
 
@@ -124,13 +114,7 @@ func (db *Database) Commit(rawReq interface{}, isLeader bool) (result interface{
 	req.SetContext(context.Background())
 
 	// execute
-	if tracker, response, err = db.chain.Query(req, isLeader); err != nil {
-		return
-	}
-	result = &TrackerAndResponse{
-		Tracker:  tracker,
-		Response: response,
-	}
+	result, err = db.chain.Query(req, isLeader)
 	return
 }
 

@@ -17,19 +17,13 @@
 package worker
 
 import (
-	"github.com/pkg/errors"
-	metrics "github.com/rcrowley/go-metrics"
+	"fmt"
 
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	"github.com/CovenantSQL/CovenantSQL/rpc"
 	"github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
-)
-
-var (
-	dbQuerySuccCounter metrics.Meter
-	dbQueryFailCounter metrics.Meter
 )
 
 // ObserverFetchBlockReq defines the request for observer to fetch block.
@@ -64,11 +58,6 @@ func NewDBMSRPCService(
 		direct.RegisterService(serviceName, service)
 	}
 
-	dbQuerySuccCounter = metrics.NewMeter()
-	metrics.Register("db-query-succ", dbQuerySuccCounter)
-	dbQueryFailCounter = metrics.NewMeter()
-	metrics.Register("db-query-fail", dbQueryFailCounter)
-
 	return
 }
 
@@ -76,25 +65,21 @@ func NewDBMSRPCService(
 func (rpc *DBMSRPCService) Query(req *types.Request, res *types.Response) (err error) {
 	// Just need to verify signature in db.saveAck
 	//if err = req.Verify(); err != nil {
-	//	dbQueryFailCounter.Mark(1)
 	//	return
 	//}
 	// verify query is sent from the request node
 	if req.Envelope.NodeID.String() != string(req.Header.NodeID) {
 		// node id mismatch
-		err = errors.Wrap(ErrInvalidRequest, "request node id mismatch in query")
-		dbQueryFailCounter.Mark(1)
+		err = fmt.Errorf("request node id mismatch in query: %w", ErrInvalidRequest)
 		return
 	}
 
 	var r *types.Response
 	if r, err = rpc.dbms.Query(req); err != nil {
-		dbQueryFailCounter.Mark(1)
 		return
 	}
 
 	*res = *r
-	dbQuerySuccCounter.Mark(1)
 
 	return
 }
@@ -107,7 +92,7 @@ func (rpc *DBMSRPCService) Ack(ack *types.Ack, _ *types.AckResponse) (err error)
 	//}
 	// verify if ack node is the original ack node
 	if ack.Envelope.NodeID.String() != string(ack.Header.Response.Request.NodeID) {
-		err = errors.Wrap(ErrInvalidRequest, "request node id mismatch in ack")
+		err = fmt.Errorf("request node id mismatch in ack: %w", ErrInvalidRequest)
 		return
 	}
 
@@ -121,7 +106,7 @@ func (rpc *DBMSRPCService) Ack(ack *types.Ack, _ *types.AckResponse) (err error)
 func (rpc *DBMSRPCService) Deploy(req *types.UpdateService, _ *types.UpdateServiceResponse) (err error) {
 	// verify request node is block producer
 	if !route.IsPermitted(&req.Envelope, route.DBSDeploy) {
-		err = errors.Wrap(ErrInvalidRequest, "node not permitted for deploy request")
+		err = fmt.Errorf("node not permitted for deploy request: %w", ErrInvalidRequest)
 		return
 	}
 

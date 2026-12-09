@@ -17,7 +17,7 @@
 package blockproducer
 
 import (
-	"github.com/pkg/errors"
+	"fmt"
 
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/types"
@@ -30,6 +30,9 @@ type ChainRPCService struct {
 
 // AdviseNewBlock is the RPC method to advise a new block to target server.
 func (s *ChainRPCService) AdviseNewBlock(req *types.AdviseNewBlockReq, resp *types.AdviseNewBlockResp) error {
+	if req.Block == nil {
+		return ErrNilBlock
+	}
 	s.chain.pendingBlocks <- req.Block
 	return nil
 }
@@ -111,7 +114,7 @@ func (s *ChainRPCService) QuerySQLChainProfile(req *types.QuerySQLChainProfileRe
 		resp.Profile = *p
 		return
 	}
-	err = errors.Wrap(ErrDatabaseNotFound, "rpc query sqlchain profile failed")
+	err = fmt.Errorf("rpc query sqlchain profile failed: %w", ErrDatabaseNotFound)
 	return
 }
 

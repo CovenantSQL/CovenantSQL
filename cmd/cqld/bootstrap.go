@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pkg/errors"
 	"golang.org/x/crypto/ssh/terminal"
 
 	"github.com/CovenantSQL/CovenantSQL/api"
@@ -183,7 +182,7 @@ func createServer(privateKeyPath, pubKeyStorePath string, masterKey []byte, list
 	server = rpc.NewServer()
 
 	if err = server.InitRPCServer(listenAddr, privateKeyPath, masterKey); err != nil {
-		err = errors.Wrap(err, "init rpc server failed")
+		err = fmt.Errorf("init rpc server failed: %w", err)
 	}
 
 	return
@@ -214,11 +213,14 @@ func loadGenesis() (genesis *types.BPBlock, err error) {
 			"stableCoinBalance":   ba.StableCoinBalance,
 			"covenantCoinBalance": ba.CovenantCoinBalance,
 		}).Debug("setting one balance fixture in genesis block")
-		genesis.Transactions = append(genesis.Transactions, types.NewBaseAccount(
+		account := types.NewBaseAccount(
 			&types.Account{
 				Address:      proto.AccountAddress(ba.Address),
 				TokenBalance: [types.SupportTokenNumber]uint64{ba.StableCoinBalance, ba.CovenantCoinBalance},
-			}))
+			})
+		// Genesis commitments must use the configured time on every BP.
+		account.Timestamp = genesisInfo.Timestamp
+		genesis.Transactions = append(genesis.Transactions, account)
 	}
 
 	// Rewrite genesis merkle and block hash

@@ -22,8 +22,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/pkg/errors"
-
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	ca "github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
@@ -66,12 +64,12 @@ func newBranch(
 		var block = bn.load()
 		for _, v := range block.Transactions {
 			var k = v.Hash()
-			// Check in tx pool
-			if _, ok := inst.unpacked[k]; ok {
-				delete(inst.unpacked, k)
-			} else if err = v.Verify(); err != nil {
+			// Verify the transaction of the block even when the pool holds one with this hash,
+			// which is the hash that it carries, not one of its content
+			if err = v.Verify(); err != nil {
 				return
 			}
+			delete(inst.unpacked, k)
 			if _, ok := inst.packed[k]; ok {
 				err = ErrExistedTx
 				return
@@ -142,12 +140,12 @@ func (b *branch) applyBlock(n *blockNode) (br *branch, err error) {
 
 	for _, v := range block.Transactions {
 		var k = v.Hash()
-		// Check in tx pool
-		if _, ok := cpy.unpacked[k]; ok {
-			delete(cpy.unpacked, k)
-		} else if err = v.Verify(); err != nil {
+		// Verify the transaction of the block even when the pool holds one with this hash,
+		// which is the hash that it carries, not one of its content
+		if err = v.Verify(); err != nil {
 			return
 		}
+		delete(cpy.unpacked, k)
 		if _, ok := cpy.packed[k]; ok {
 			err = ErrExistedTx
 			return
@@ -223,7 +221,7 @@ func (b *branch) produceBlock(
 		Transactions: out,
 	}
 	if ierr = block.PackAndSignBlock(signer); ierr != nil {
-		err = errors.Wrap(ierr, "failed to sign block")
+		err = fmt.Errorf("failed to sign block: %w", ierr)
 		return
 	}
 	cpy.head = newBlockNode(h, block, cpy.head)

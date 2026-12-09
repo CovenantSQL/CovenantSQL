@@ -21,7 +21,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/pkg/errors"
 	. "github.com/smartystreets/goconvey/convey"
 
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
@@ -35,6 +34,41 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
+
+func TestMetaStateBaseAccountCommitment(t *testing.T) {
+	Convey("Applying genesis keeps the committed account immutable", t, func() {
+		for _, wrapped := range []bool{false, true} {
+			account := types.Account{
+				Address:      proto.AccountAddress{1},
+				TokenBalance: [types.SupportTokenNumber]uint64{100, 200},
+			}
+			base := types.NewBaseAccount(&account)
+			var tx pi.Transaction = base
+			if wrapped {
+				tx = pi.WrapTransaction(tx)
+			}
+			block := &types.BPBlock{Transactions: []pi.Transaction{tx}}
+			So(block.SetHash(), ShouldBeNil)
+			before, err := tx.MarshalHash()
+			So(err, ShouldBeNil)
+
+			state := newMetaState()
+			So(state.apply(tx, 0), ShouldBeNil)
+			nonce, err := state.nextNonce(account.Address)
+			So(err, ShouldBeNil)
+			So(nonce, ShouldEqual, 1)
+			So(state.increaseAccountStableBalance(account.Address, 5), ShouldBeNil)
+			balance, loaded := state.loadAccountTokenBalance(account.Address, types.Particle)
+			So(loaded, ShouldBeTrue)
+			So(balance, ShouldEqual, 105)
+			So(base.Account, ShouldResemble, account)
+			after, err := tx.MarshalHash()
+			So(err, ShouldBeNil)
+			So(after, ShouldResemble, before)
+			So(block.VerifyHash(), ShouldBeNil)
+		}
+	})
+}
 
 func TestMetaState(t *testing.T) {
 	Convey("Given a new metaState object and a persistence db instance", t, func() {
@@ -315,7 +349,7 @@ func TestMetaState(t *testing.T) {
 						"The metaState should copy object when stable balance increased",
 						func() {
 							err = ms.increaseAccountStableBalance(addr3, 1)
-							So(errors.Cause(err), ShouldEqual, ErrAccountNotFound)
+							So(err, ShouldWrap, ErrAccountNotFound)
 							err = ms.increaseAccountStableBalance(addr1, 1)
 							So(err, ShouldBeNil)
 						},
@@ -324,7 +358,7 @@ func TestMetaState(t *testing.T) {
 						"The metaState should copy object when stable balance decreased",
 						func() {
 							err = ms.decreaseAccountStableBalance(addr3, 1)
-							So(errors.Cause(err), ShouldEqual, ErrAccountNotFound)
+							So(err, ShouldWrap, ErrAccountNotFound)
 							err = ms.decreaseAccountStableBalance(addr1, 1)
 							So(err, ShouldBeNil)
 						},
@@ -333,7 +367,7 @@ func TestMetaState(t *testing.T) {
 						"The metaState should copy object when covenant balance increased",
 						func() {
 							err = ms.increaseAccountCovenantBalance(addr3, 1)
-							So(errors.Cause(err), ShouldEqual, ErrAccountNotFound)
+							So(err, ShouldWrap, ErrAccountNotFound)
 							err = ms.increaseAccountCovenantBalance(addr1, 1)
 							So(err, ShouldBeNil)
 						},
@@ -342,7 +376,7 @@ func TestMetaState(t *testing.T) {
 						"The metaState should copy object when covenant balance decreased",
 						func() {
 							err = ms.decreaseAccountCovenantBalance(addr3, 1)
-							So(errors.Cause(err), ShouldEqual, ErrAccountNotFound)
+							So(err, ShouldWrap, ErrAccountNotFound)
 							err = ms.decreaseAccountCovenantBalance(addr1, 1)
 							So(err, ShouldBeNil)
 						},
@@ -808,19 +842,19 @@ func TestMetaState(t *testing.T) {
 				So(err, ShouldBeNil)
 
 				err = ms.apply(&invalidPs, 0)
-				So(errors.Cause(err), ShouldEqual, ErrInsufficientBalance)
+				So(err, ShouldWrap, ErrInsufficientBalance)
 				err = ms.apply(&invalidCd1, 0)
-				So(errors.Cause(err), ShouldEqual, ErrInvalidSender)
+				So(err, ShouldWrap, ErrInvalidSender)
 				err = ms.apply(&invalidCd2, 0)
-				So(errors.Cause(err), ShouldEqual, ErrNoSuchMiner)
+				So(err, ShouldWrap, ErrNoSuchMiner)
 				err = ms.apply(&invalidCd3, 0)
-				So(errors.Cause(err), ShouldEqual, ErrInsufficientAdvancePayment)
+				So(err, ShouldWrap, ErrInsufficientAdvancePayment)
 				err = ms.apply(&invalidCd4, 0)
-				So(errors.Cause(err), ShouldEqual, ErrInvalidGasPrice)
+				So(err, ShouldWrap, ErrInvalidGasPrice)
 				err = ms.apply(&invalidCd5, 0)
-				So(errors.Cause(err), ShouldEqual, ErrNoEnoughMiner)
+				So(err, ShouldWrap, ErrNoEnoughMiner)
 				err = ms.apply(&invalidCd6, 0)
-				So(errors.Cause(err), ShouldEqual, ErrInvalidMinerCount)
+				So(err, ShouldWrap, ErrInvalidMinerCount)
 				ms.dirty.provider[proto.AccountAddress(hash.HashH([]byte("1")))] = &types.ProviderProfile{
 					TargetUser: nil,
 				}
@@ -869,7 +903,7 @@ func TestMetaState(t *testing.T) {
 					NodeID:        "",
 				}
 				err = ms.apply(&invalidCd7, 0)
-				So(errors.Cause(err), ShouldEqual, ErrNoEnoughMiner)
+				So(err, ShouldWrap, ErrNoEnoughMiner)
 
 				ms.readonly.provider[proto.AccountAddress(hash.HashH([]byte("9")))] = &types.ProviderProfile{
 					TargetUser:    []proto.AccountAddress{addr2},
@@ -930,6 +964,33 @@ func TestMetaState(t *testing.T) {
 				So(mIDs, ShouldContain, "0000003")
 				So(mIDs, ShouldContain, "0000001")
 			})
+			Convey("When only the last of the target miners matches", func() {
+				filtered := proto.AccountAddress(hash.HashH([]byte("filtered")))
+				matched := proto.AccountAddress(hash.HashH([]byte("matched")))
+				ms.dirty.provider[filtered] = &types.ProviderProfile{
+					TargetUser: []proto.AccountAddress{addr2},
+				}
+				ms.dirty.provider[matched] = &types.ProviderProfile{
+					TargetUser: []proto.AccountAddress{addr3},
+					GasPrice:   1,
+				}
+				cd := types.CreateDatabase{
+					CreateDatabaseHeader: types.CreateDatabaseHeader{
+						Owner: addr3,
+						ResourceMeta: types.ResourceMeta{
+							TargetMiners: []proto.AccountAddress{filtered, matched},
+							Node:         2,
+						},
+						Nonce:          1,
+						GasPrice:       1,
+						AdvancePayment: uint64(conf.GConf.QPS) * conf.GConf.BillingBlockCount * 2,
+					},
+				}
+				err = cd.Sign(privKey3)
+				So(err, ShouldBeNil)
+				err = ms.apply(&cd, 0)
+				So(err, ShouldWrap, ErrMinerUserNotMatch)
+			})
 			Convey("When SQLChain create", func() {
 				ps := types.ProvideService{
 					ProvideServiceHeader: types.ProvideServiceHeader{
@@ -981,7 +1042,7 @@ func TestMetaState(t *testing.T) {
 				So(loaded, ShouldBeTrue)
 				So(b1-b2, ShouldEqual, conf.GConf.MinProviderDeposit)
 				err = ms.apply(&cd2, 0)
-				So(errors.Cause(err), ShouldEqual, ErrMinerUserNotMatch)
+				So(err, ShouldWrap, ErrMinerUserNotMatch)
 				b1, loaded = ms.loadAccountTokenBalance(addr1, types.Particle)
 				So(loaded, ShouldBeTrue)
 				err = ms.apply(&cd1, 0)
@@ -1009,7 +1070,7 @@ func TestMetaState(t *testing.T) {
 				err = up.Sign(privKey1)
 				So(err, ShouldBeNil)
 				err = ms.apply(&up, 0)
-				So(errors.Cause(err), ShouldEqual, ErrDatabaseNotFound)
+				So(err, ShouldWrap, ErrDatabaseNotFound)
 				up.Permission = types.UserPermissionFromRole(types.Void)
 				up.TargetSQLChain = dbAccount
 				err = up.Sign(privKey1)
@@ -1050,13 +1111,13 @@ func TestMetaState(t *testing.T) {
 				err = up.Sign(privKey3)
 				So(err, ShouldBeNil)
 				err = ms.apply(&up, 0)
-				So(errors.Cause(err), ShouldEqual, ErrNoSuperUserLeft)
+				So(err, ShouldWrap, ErrNoSuperUserLeft)
 				// addr1(read) update addr3(admin) fail
 				up.Nonce = cd1.Nonce + 3
 				err = up.Sign(privKey1)
 				So(err, ShouldBeNil)
 				err = ms.apply(&up, 0)
-				So(errors.Cause(err), ShouldEqual, ErrAccountPermissionDeny)
+				So(err, ShouldWrap, ErrAccountPermissionDeny)
 
 				co, loaded = ms.loadSQLChainObject(dbID)
 				for _, user := range co.Users {
@@ -1356,7 +1417,7 @@ func TestMetaState(t *testing.T) {
 					err = ub1.Sign(privKey1)
 					So(err, ShouldBeNil)
 					err = ms.apply(ub1, 0)
-					So(errors.Cause(err), ShouldEqual, ErrDatabaseNotFound)
+					So(err, ShouldWrap, ErrDatabaseNotFound)
 					trans1 := types.NewTransfer(&types.TransferHeader{
 						Sender:    addr1,
 						Receiver:  dbAccount,

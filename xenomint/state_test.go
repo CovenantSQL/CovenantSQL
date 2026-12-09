@@ -26,7 +26,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/pkg/errors"
+	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
@@ -90,10 +90,7 @@ func TestState(t *testing.T) {
 					buildQuery(`CREATE TABLE t1 (k INT, v TEXT, PRIMARY KEY(k))`),
 				})
 				_, _, err = st1.Query(req, true)
-				So(err, ShouldNotBeNil)
-				err = errors.Cause(err)
-				So(err, ShouldNotBeNil)
-				So(err, ShouldEqual, sql.ErrTxDone)
+				So(err, ShouldWrap, sql.ErrTxDone)
 			})
 		})
 		Convey("The state will report error on read with uncommitted schema change", func() {
@@ -111,6 +108,156 @@ func TestState(t *testing.T) {
 			}), true)
 			// any schema change query will trigger performance degradation mode in current block
 			So(err, ShouldBeNil)
+		})
+		Convey("SHOW should take the table name as a name, not as SQL", func() {
+			var (
+				// "name" is also a column of sqlite_master.
+				names = []string{"a b", `q"d`, "s'q", "[b]", "name"}
+				qs    = []types.Query{buildQuery(`CREATE TABLE r (k INT)`)}
+				read  = func(q string) []types.ResponseRow {
+					_, resp, err := st1.Query(buildRequest(types.ReadQuery, []types.Query{
+						buildQuery(q),
+					}), true)
+					So(err, ShouldBeNil)
+					return resp.Payload.Rows
+				}
+			)
+			for _, n := range names {
+				qs = append(qs,
+					buildQuery(fmt.Sprintf("CREATE TABLE `%s` (k INT)", n)),
+					buildQuery(fmt.Sprintf("CREATE INDEX `i%s` ON `%s` (k)", n, n)),
+				)
+			}
+			_, _, err = st1.Query(buildRequest(types.WriteQuery, qs), true)
+			So(err, ShouldBeNil)
+			So(st1.commit(), ShouldBeNil)
+
+			Convey("So a name cannot end PRAGMA table_info and run another statement", func() {
+				_, _, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
+					buildQuery("DESC `r); INSERT INTO r VALUES (1); --`"),
+				}), true)
+				So(err, ShouldBeNil)
+				So(st1.commit(), ShouldBeNil)
+				So(read(`SELECT k FROM r`), ShouldBeEmpty)
+			})
+			Convey("So a name cannot end the string and match every table", func() {
+				So(read("SHOW CREATE TABLE `x\" OR 1=1 --`"), ShouldBeEmpty)
+			})
+			for _, n := range names {
+				Convey("And every SHOW form should find the table "+n, func() {
+					id := "`" + n + "`"
+					for _, q := range []string{"SHOW TABLE ", "DESC ", "SHOW COLUMNS FROM "} {
+						rows := read(q + id)
+						So(rows, ShouldHaveLength, 1)
+						So(fmt.Sprintf("%s", rows[0].Values[1]), ShouldEqual, "k")
+					}
+					rows := read("SHOW CREATE TABLE " + id)
+					So(rows, ShouldHaveLength, 1)
+					So(fmt.Sprintf("%s", rows[0].Values[0]), ShouldEqual, fmt.Sprintf("CREATE TABLE %s (k INT)", id))
+					rows = read("SHOW INDEX FROM TABLE " + id)
+					So(rows, ShouldHaveLength, 1)
+					So(fmt.Sprintf("%s", rows[0].Values[0]), ShouldEqual, "i"+n)
+				})
+			}
+		})
+		Convey("A query should run only as the one statement the sanitizer checked", func() {
+			var (
+				setup = buildRequest(types.WriteQuery, []types.Query{
+					buildQuery(`CREATE TABLE t (a TEXT)`),
+					buildQuery(`CREATE TABLE r (v INT)`),
+				})
+				resp  *types.Response
+				count = func(st *State, q string) interface{} {
+					_, resp, err := st.Query(buildRequest(types.ReadQuery, []types.Query{
+						buildQuery(q),
+					}), true)
+					So(err, ShouldBeNil)
+					return resp.Payload.Rows[0].Values[0]
+				}
+			)
+			_, resp, err = st1.Query(setup, true)
+			So(err, ShouldBeNil)
+			So(st2.Replay(setup, resp), ShouldBeNil)
+
+			// sqlparser also finds two statements in the first, so the sanitizer refuses it. In the
+			// second, sqlparser reads "#p; ..." in the EXPLAIN tail it skips as a comment, while
+			// SQLite reads a parameter, which takes the argument, and a second statement, so only
+			// the driver refuses it. The INSERT adds a constant, because the authorizer already
+			// denies random().
+			for _, q := range []string{
+				`create index i on t(a) where a = 'x;select 2 --'; insert into r values(1)`,
+				`explain select #p; insert into r values(1)`,
+			} {
+				for _, qt := range []types.QueryType{types.WriteQuery, types.ReadQuery} {
+					_, _, err = st1.Query(buildRequest(qt, []types.Query{buildQuery(q, 1)}), true)
+					So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
+				}
+				var (
+					req = buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)})
+					hdr = types.SignedResponseHeader{
+						ResponseHeader: types.ResponseHeader{LogOffset: st2.getSeq()},
+					}
+				)
+				So(st2.Replay(req, &types.Response{Header: hdr}), ShouldWrap, sqlite3.ErrMultipleStatements)
+				So(st2.ReplayBlock(&types.Block{QueryTxs: []*types.QueryAsTx{
+					{Request: req, Response: &hdr},
+				}}), ShouldWrap, sqlite3.ErrMultipleStatements)
+			}
+			So(st1.commit(), ShouldBeNil)
+			So(st2.commit(), ShouldBeNil)
+			for _, st := range []*State{st1, st2} {
+				So(count(st, `SELECT count(*) FROM r`), ShouldEqual, int64(0))
+				So(count(st, `SELECT count(*) FROM sqlite_master WHERE name = 'i'`), ShouldEqual, int64(0))
+			}
+			// One statement may still end with a semicolon.
+			_, _, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
+				buildQuery(`INSERT INTO r VALUES (1);`),
+			}), true)
+			So(err, ShouldBeNil)
+			So(count(st1, `SELECT count(*) FROM r;`), ShouldEqual, int64(1))
+		})
+		Convey("sqlparser should read these as SQLite does", func() {
+			var (
+				rows  []types.ResponseRow
+				query = func(qt types.QueryType, q string) (rows []types.ResponseRow, err error) {
+					var resp *types.Response
+					if _, resp, err = st1.Query(buildRequest(qt, []types.Query{buildQuery(q)}), true); err == nil {
+						rows = resp.Payload.Rows
+					}
+					return
+				}
+			)
+			_, err = query(types.WriteQuery, `CREATE TABLE t (a TEXT)`)
+			So(err, ShouldBeNil)
+			Convey("A semicolon in a string does not end the CREATE INDEX or EXPLAIN tail it skips", func() {
+				_, err = query(types.WriteQuery, `create index i on t(a) where a = 'x;select 2 --'`)
+				So(err, ShouldBeNil)
+				So(st1.commit(), ShouldBeNil)
+				rows, err = query(types.ReadQuery, `SELECT count(*) FROM sqlite_master WHERE name = 'i'`)
+				So(err, ShouldBeNil)
+				So(rows[0].Values[0], ShouldEqual, int64(1))
+				_, err = query(types.ReadQuery, `EXPLAIN SELECT 'a;select 2 --'`)
+				So(err, ShouldBeNil)
+			})
+			Convey("A FLOAT(p) column is parsed, so a string default with a semicolon is kept", func() {
+				_, err = query(types.WriteQuery, `create table f (a float(24) default 'a;b', b INT)`)
+				So(err, ShouldBeNil)
+				_, err = query(types.WriteQuery, `INSERT INTO f (b) VALUES (1)`)
+				So(err, ShouldBeNil)
+				So(st1.commit(), ShouldBeNil)
+				rows, err = query(types.ReadQuery, `SELECT a FROM f`)
+				So(err, ShouldBeNil)
+				So(fmt.Sprintf("%s", rows[0].Values[0]), ShouldEqual, "a;b")
+			})
+			Convey("A FLOAT(p) column is parsed, so its default is checked", func() {
+				_, err = query(types.WriteQuery, `create table g (a float(24) default current_timestamp)`)
+				So(err, ShouldWrap, ErrStatefulQueryParts)
+			})
+			Convey("An empty executable comment does not panic", func() {
+				So(func() { rows, err = query(types.ReadQuery, `select /*!*/ 1`) }, ShouldNotPanic)
+				So(err, ShouldBeNil)
+				So(rows[0].Values[0], ShouldEqual, int64(1))
+			})
 		})
 		Convey("When a basic KV table is created", func() {
 			var (
@@ -228,8 +375,8 @@ func TestState(t *testing.T) {
 
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t1 ("k", "v") VALUES (?, ?)`, values[1]...),
-					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?);
-INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
+					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[2]...),
+					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[3]...),
 				}), true)
 				So(err, ShouldBeNil)
 				So(resp.Header.RowCount, ShouldEqual, 0)
@@ -322,8 +469,7 @@ INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
 						},
 					},
 				})
-				err = errors.Cause(err)
-				So(err, ShouldEqual, ErrQueryConflict)
+				So(err, ShouldWrap, ErrQueryConflict)
 			})
 			Convey("The state should be reproducible in another instance", func() {
 				var (
@@ -334,8 +480,8 @@ INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
 						}),
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[1]...),
-							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?);
-INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
+							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[2]...),
+							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[3]...),
 						}),
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`DELETE FROM t1 WHERE k=?`, values[2][0]),
@@ -376,8 +522,8 @@ INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
 						}),
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[1]...),
-							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?);
-INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
+							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[2]...),
+							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[3]...),
 						}),
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`DELETE FROM t1 WHERE k=?`, values[2][0]),
@@ -462,7 +608,7 @@ INSERT INTO t1 (k, v) VALUES (?, ?)`, concat(values[2:4])...),
 						// modify response offset
 						blockx.QueryTxs[0].Response.ResponseHeader.LogOffset = 10000
 						err = st2.ReplayBlock(blockx)
-						So(errors.Cause(err), ShouldEqual, ErrMissingParent)
+						So(err, ShouldWrap, ErrMissingParent)
 					},
 				)
 				Convey(
@@ -624,29 +770,29 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using time expression
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_timestamp", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_date", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_time", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using random function
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT random()", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using the current time in date functions
 		for _, q := range []string{
@@ -657,7 +803,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 		} {
 			containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 				q, []types.NamedArg{})
-			So(errors.Cause(err), ShouldEqual, ErrStatefulQueryParts)
+			So(err, ShouldWrap, ErrStatefulQueryParts)
 		}
 
 		// counterpart with a fixed time
@@ -665,10 +811,12 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 			"SELECT unixepoch('2000-01-01'), timediff('2000-01-02', '2000-01-01')", []types.NamedArg{})
 		So(err, ShouldBeNil)
 
-		// counterpart to prove successful parsing of normal query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
-			"SELECT 1; SELECT func(); SELECT * FROM a", []types.NamedArg{})
+		// one statement per query, which may end with a semicolon
+		_, _, _, err = convertQueryAndBuildArgs("SELECT 1; SELECT func(); SELECT * FROM a", nil)
+		So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
+		_, sanitizedQuery, _, err = convertQueryAndBuildArgs("SELECT * FROM a;", nil)
 		So(err, ShouldBeNil)
+		So(sanitizedQuery, ShouldEqual, "SELECT * FROM a;")
 
 		// counterpart to prove successful parsing of normal query
 		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
@@ -695,27 +843,32 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrInvalidTableName)
+		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to drop
 		ddlQuery = "DROP TABLE sqlite_test"
 		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrInvalidTableName)
+		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to alter
 		ddlQuery = "ALTER TABLE sqlite_test RENAME TO normal"
 		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrInvalidTableName)
+		So(err, ShouldWrap, ErrInvalidTableName)
 
 		ddlQuery = "ALTER TABLE test RENAME TO sqlite_test"
 		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
-		So(errors.Cause(err), ShouldEqual, ErrInvalidTableName)
+		So(err, ShouldWrap, ErrInvalidTableName)
+
+		// SQLite would stop reading the rewritten query at the NUL
+		_, _, _, err = convertQueryAndBuildArgs("DESC `t\x00`", nil)
+		So(err, ShouldNotBeNil)
+		So(err.Error(), ShouldContainSubstring, "NUL")
 
 		// valid counterpart of alter statement
 		ddlQuery = "ALTER TABLE test RENAME to test2"
@@ -724,6 +877,43 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
+
+		// transaction statements, which sqlparser cannot parse, pass as they are
+		for _, q := range []string{"BEGIN", "commit", "Rollback;", " BEGIN TRANSACTION ", "COMMIT TRANSACTION;",
+			"BEGIN IMMEDIATE", "begin exclusive transaction;", "BEGIN /* trace */ IMMEDIATE TRANSACTION;",
+			"COMMIT; -- done", "BEGIN TRANSACTION tx1;", "END", "ROLLBACK TRANSACTION \"t x\""} {
+			containsDDL, sanitizedQuery, _, err = convertQueryAndBuildArgs(q, nil)
+			So(err, ShouldBeNil)
+			So(containsDDL, ShouldBeFalse)
+			So(sanitizedQuery, ShouldEqual, q)
+		}
+
+		// other SQL that merely contains their keywords is checked
+		for _, q := range []string{
+			"INSERT INTO t VALUES (random()) -- commit",
+			"INSERT INTO t VALUES (random(), 'begin')",
+			"INSERT INTO t (commit_time) VALUES (random())",
+		} {
+			_, _, _, err = convertQueryAndBuildArgs(q, nil)
+			So(err, ShouldWrap, ErrStatefulQueryParts)
+		}
+		_, _, sanitizedArgs, err = convertQueryAndBuildArgs(
+			"INSERT INTO t (commit_time) VALUES (?)", []types.NamedArg{{Value: 1}})
+		So(err, ShouldBeNil)
+		So(sanitizedArgs, ShouldHaveLength, 1)
+
+		// a transaction statement mixed with other SQL is rejected, also behind comments, and
+		// so are ROLLBACK TO and triggers, whose BEGIN ... END sqlparser cannot parse
+		for _, q := range []string{
+			"BEGIN; INSERT INTO t VALUES (1)",
+			"COMMIT; -- done\nINSERT INTO t VALUES (random())",
+			"COMMIT /* a */; INSERT INTO t VALUES (random()) /* b */",
+			"ROLLBACK TO sp",
+			"CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END",
+		} {
+			_, _, _, err = convertQueryAndBuildArgs(q, nil)
+			So(err, ShouldNotBeNil)
+		}
 	})
 }
 

@@ -18,6 +18,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
@@ -32,12 +33,34 @@ const (
 	dirtyReadDriver    = "sqlite3-dirty-reader"
 )
 
-func init() {
-	encryptFunc := func(in, pass, salt []byte) (out []byte, err error) {
-		out, err = symmetric.EncryptWithPassword(in, pass, salt)
-		return
-	}
+// deniedFuncs are the functions that would make the miners of a database diverge: random
+// values, loaded code, the SQLite build and file layout, and the changes a connection has
+// counted since it opened. The query sanitizer rejects most of them too, but only where
+// sqlparser reaches; SQLite asks the authorizer wherever it compiles a function call,
+// including column defaults, CHECK constraints, triggers and views. Other sqlite_* functions
+// stay allowed, because ALTER TABLE runs SQLite's own sqlite_rename_*.
+var deniedFuncs = map[string]bool{
+	"random": true, "randomblob": true, "load_extension": true,
+	"sqlite_version": true, "sqlite_source_id": true, "sqlite_compileoption_used": true,
+	"sqlite_compileoption_get": true, "sqlite_offset": true, "total_changes": true,
+}
 
+// allowedPragmas are the only PRAGMAs these connections run after the authorizer is installed:
+// the dirty reader's read_uncommitted and the table_info that SHOW is rewritten to. The DSN
+// PRAGMAs run before ConnectHook. Any other PRAGMA may report the build or the host, and some,
+// like rekey and case_sensitive_like, act as soon as SQLite compiles them, even under EXPLAIN.
+var allowedPragmas = map[string]bool{"read_uncommitted": true, "table_info": true}
+
+func authorize(op int, arg1, arg2, _ string) int {
+	switch {
+	case op == sqlite3.SQLITE_FUNCTION && deniedFuncs[strings.ToLower(arg2)],
+		op == sqlite3.SQLITE_PRAGMA && !allowedPragmas[strings.ToLower(arg1)]:
+		return sqlite3.SQLITE_DENY
+	}
+	return sqlite3.SQLITE_OK
+}
+
+func init() {
 	decryptFunc := func(in, pass, salt []byte) (out []byte, err error) {
 		out, err = symmetric.DecryptWithPassword(in, pass, salt)
 		return
@@ -51,10 +74,8 @@ func init() {
 	}
 
 	regCustomFunc := func(c *sqlite3.SQLiteConn) (err error) {
+		c.RegisterAuthorizer(authorize)
 		if err = c.RegisterFunc("sleep", sleepFunc, true); err != nil {
-			return
-		}
-		if err = c.RegisterFunc("encrypt", encryptFunc, true); err != nil {
 			return
 		}
 		if err = c.RegisterFunc("decrypt", decryptFunc, true); err != nil {
@@ -63,18 +84,22 @@ func init() {
 		return
 	}
 
+	// Each query runs as one statement, so that what SQLite runs is the statement the query
+	// sanitizer checked; SQLite and sqlparser may split a script differently.
 	sql.Register(dirtyReadDriver, &sqlite3.SQLiteDriver{
+		SingleStatement: true,
 		ConnectHook: func(c *sqlite3.SQLiteConn) (err error) {
-			if _, err = c.Exec("PRAGMA read_uncommitted=1", nil); err != nil {
+			if err = regCustomFunc(c); err != nil {
 				return
 			}
-			if err = regCustomFunc(c); err != nil {
+			if _, err = c.Exec("PRAGMA read_uncommitted=1", nil); err != nil {
 				return
 			}
 			return
 		},
 	})
 	sql.Register(serializableDriver, &sqlite3.SQLiteDriver{
+		SingleStatement: true,
 		ConnectHook: func(c *sqlite3.SQLiteConn) (err error) {
 			if err = regCustomFunc(c); err != nil {
 				return

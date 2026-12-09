@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pkg/errors"
 	. "github.com/smartystreets/goconvey/convey"
 
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
@@ -32,9 +31,11 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
+	"github.com/CovenantSQL/CovenantSQL/utils"
 )
 
 func newTransfer(
@@ -51,6 +52,21 @@ func newTransfer(
 	})
 	err = t.Sign(signer)
 	return
+}
+
+// changeFirstTransfer returns a copy of bl, decoded as a node that relays it decodes it, in which
+// the amount of the first transfer is changed.
+func changeFirstTransfer(bl *types.BPBlock) (*types.BPBlock, error) {
+	enc, err := utils.EncodeMsgPack(bl)
+	if err != nil {
+		return nil, err
+	}
+	changed := &types.BPBlock{}
+	if err = utils.DecodeMsgPack(enc.Bytes(), changed); err != nil {
+		return nil, err
+	}
+	changed.Transactions[0].(*pi.TransactionWrapper).Unwrap().(*types.Transfer).Amount++
+	return changed, nil
 }
 
 func newCreateDatabase(
@@ -251,6 +267,23 @@ func TestChain(t *testing.T) {
 				_ = rpcService.QueryAccountSQLChainProfiles(&types.QueryAccountSQLChainProfilesReq{Addr: addr1}, profilesResp)
 				So(profilesResp.Profiles, ShouldNotBeEmpty)
 				So(profilesResp.Profiles[0].ID, ShouldEqual, dbid1)
+
+				// The nonce of addr2 is 0, so a block applying this unsigned transaction would
+				// add its balance to addr2: neither AddTx nor a restart should put it into the
+				// pool.
+				var tx = types.NewBaseAccount(&types.Account{
+					Address:      addr2,
+					TokenBalance: [types.SupportTokenNumber]uint64{100, 100, 100, 100, 100},
+				})
+				chain.processAddTxReq(&types.AddTxReq{Tx: tx})
+				So(chain.txPool, ShouldBeEmpty)
+				err = store(chain.storage, []storageProcedure{addTx(tx)}, nil)
+				So(err, ShouldBeNil)
+				err = chain.Stop()
+				So(err, ShouldBeNil)
+				chain, err = NewChain(config)
+				So(err, ShouldBeNil)
+				So(chain.txPool, ShouldBeEmpty)
 			})
 
 			Convey("Chain APIs should return correct result of tx state", func() {
@@ -349,7 +382,7 @@ func TestChain(t *testing.T) {
 				nonce          pi.AccountNonce
 				t1, t2, t3, t4 pi.Transaction
 				f0, f1         *branch
-				bl             *types.BPBlock
+				bl, sibling    *types.BPBlock
 			)
 
 			// Create transactions for testing
@@ -370,6 +403,11 @@ func TestChain(t *testing.T) {
 
 			err = chain.storeTx(t1)
 			So(err, ShouldBeNil)
+			// A sibling block holding t1, produced before the chain packs t1
+			var arena = f0.makeArena()
+			arena.addTx(t1)
+			_, sibling, err = arena.produceBlock(2, begin.Add(2*chain.period).UTC(), addr1, priv1)
+			So(err, ShouldBeNil)
 			Convey("The chain should report error on duplicated transaction", func() {
 				err = chain.storeTx(t1)
 				So(err, ShouldEqual, ErrExistedTx)
@@ -377,8 +415,23 @@ func TestChain(t *testing.T) {
 			err = chain.produceBlock(begin.Add(chain.period).UTC())
 			So(err, ShouldBeNil)
 
+			// A sibling block that names the block producer address but is signed with another
+			// key should be rejected
+			_, bl, err = f0.produceBlock(2, begin.Add(2*chain.period).UTC(), addr1, priv2)
+			So(err, ShouldBeNil)
+			So(chain.pushBlock(bl), ShouldEqual, ErrInvalidBlockSigner)
+
+			// So should a sibling block whose transfer was changed after it was signed, although
+			// the pool holds a transfer with the hash that it carries
+			bl, err = changeFirstTransfer(sibling)
+			So(err, ShouldBeNil)
+			So(chain.pushBlock(bl), ShouldWrap, types.ErrMerkleRootVerification)
+			// A BP signature cannot make the changed transaction valid.
+			So(bl.PackAndSignBlock(priv1), ShouldBeNil)
+			So(chain.pushBlock(bl), ShouldWrap, verifier.ErrHashValueNotMatch)
+
 			// Create a sibling block from fork#0 and apply
-			_, bl, err = f0.produceBlock(2, begin.Add(2*chain.period).UTC(), addr2, priv2)
+			_, bl, err = f0.produceBlock(2, begin.Add(2*chain.period).UTC(), addr1, priv1)
 			So(err, ShouldBeNil)
 			So(bl, ShouldNotBeNil)
 			err = chain.pushBlock(bl)
@@ -389,6 +442,17 @@ func TestChain(t *testing.T) {
 
 			err = chain.storeTx(t2)
 			So(err, ShouldBeNil)
+
+			// And a block on the head whose transfer was changed after it was signed
+			_, bl, err = chain.headBranch.makeArena().produceBlock(
+				2, begin.Add(2*chain.period).UTC(), addr1, priv1)
+			So(err, ShouldBeNil)
+			bl, err = changeFirstTransfer(bl)
+			So(err, ShouldBeNil)
+			So(chain.pushBlock(bl), ShouldWrap, types.ErrMerkleRootVerification)
+			So(bl.PackAndSignBlock(priv1), ShouldBeNil)
+			So(chain.pushBlock(bl), ShouldWrap, verifier.ErrHashValueNotMatch)
+
 			err = chain.produceBlock(begin.Add(2 * chain.period).UTC())
 			So(err, ShouldBeNil)
 
@@ -399,7 +463,7 @@ func TestChain(t *testing.T) {
 			err = chain.produceBlock(begin.Add(3 * chain.period).UTC())
 			So(err, ShouldBeNil)
 			// Create a sibling block from fork#1 and apply
-			f1, bl, err = f1.produceBlock(3, begin.Add(3*chain.period).UTC(), addr2, priv2)
+			f1, bl, err = f1.produceBlock(3, begin.Add(3*chain.period).UTC(), addr1, priv1)
 			So(err, ShouldBeNil)
 			So(bl, ShouldNotBeNil)
 			f1.preview.commit()
@@ -412,7 +476,7 @@ func TestChain(t *testing.T) {
 				So(err, ShouldBeNil)
 				// Create a sibling block from fork#1 and apply
 				f1, bl, err = f1.produceBlock(
-					i, begin.Add(time.Duration(i)*chain.period).UTC(), addr2, priv2)
+					i, begin.Add(time.Duration(i)*chain.period).UTC(), addr1, priv1)
 				So(err, ShouldBeNil)
 				So(bl, ShouldNotBeNil)
 				f1.preview.commit()
@@ -449,13 +513,13 @@ func TestChain(t *testing.T) {
 				f1.addTx(t2)
 				f1.addTx(t3)
 				f1.addTx(t4)
-				f1, bl, err = f1.produceBlock(7, begin.Add(8*chain.period).UTC(), addr2, priv2)
+				f1, bl, err = f1.produceBlock(7, begin.Add(8*chain.period).UTC(), addr1, priv1)
 				So(err, ShouldBeNil)
 				So(bl, ShouldNotBeNil)
 				f1.preview.commit()
 				err = chain.pushBlock(bl)
 				So(err, ShouldBeNil)
-				f1, bl, err = f1.produceBlock(8, begin.Add(9*chain.period).UTC(), addr2, priv2)
+				f1, bl, err = f1.produceBlock(8, begin.Add(9*chain.period).UTC(), addr1, priv1)
 				So(err, ShouldBeNil)
 				So(bl, ShouldNotBeNil)
 				f1.preview.commit()
@@ -491,7 +555,7 @@ func TestChain(t *testing.T) {
 						}),
 					)
 					chain, err = NewChain(config)
-					So(errors.Cause(err), ShouldEqual, types.ErrMerkleRootVerification)
+					So(err, ShouldWrap, types.ErrMerkleRootVerification)
 					So(chain, ShouldBeNil)
 				})
 

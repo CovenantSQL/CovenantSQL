@@ -21,17 +21,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
 	"net/rpc"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	mock_conn "github.com/jordwest/mock-conn"
-	"github.com/pkg/errors"
 	. "github.com/smartystreets/goconvey/convey"
 	"github.com/xtaci/smux"
 
@@ -79,7 +80,7 @@ func newSQLiteStorage(dsn string) (s *sqliteStorage, err error) {
 func (s *sqliteStorage) EncodePayload(request interface{}) (data []byte, err error) {
 	var buf *bytes.Buffer
 	if buf, err = utils.EncodeMsgPack(request); err != nil {
-		err = errors.Wrap(err, "encode payload failed")
+		err = fmt.Errorf("encode payload failed: %w", err)
 		return
 	}
 
@@ -90,7 +91,7 @@ func (s *sqliteStorage) EncodePayload(request interface{}) (data []byte, err err
 func (s *sqliteStorage) DecodePayload(data []byte) (request interface{}, err error) {
 	var req *queryStructure
 	if err = utils.DecodeMsgPack(data, &req); err != nil {
-		err = errors.Wrap(err, "decode payload failed")
+		err = fmt.Errorf("decode payload failed: %w", err)
 		return
 	}
 
@@ -163,12 +164,12 @@ func newFakeService(rt *kayak.Runtime) (fs *fakeService) {
 
 func (s *fakeService) Apply(req *kt.ApplyRequest, resp *interface{}) (err error) {
 	// add some delay for timeout test
-	return s.rt.FollowerApply(req.Log)
+	return s.rt.FollowerApply(req.GetNodeID().ToNodeID(), req.Log)
 }
 
 func (s *fakeService) Fetch(req *kt.FetchRequest, resp *kt.FetchResponse) (err error) {
 	var l *kt.Log
-	if l, err = s.rt.Fetch(req.GetContext(), req.Index); err != nil {
+	if l, err = s.rt.Fetch(req.GetContext(), req.GetNodeID().ToNodeID(), req.Index); err != nil {
 		return
 	}
 
@@ -176,9 +177,8 @@ func (s *fakeService) Fetch(req *kt.FetchRequest, resp *kt.FetchResponse) (err e
 	return
 }
 
-func (s *fakeService) serveConn(c net.Conn) {
-	var r proto.NodeID
-	s.s.ServeCodec(crpc.NewNodeAwareServerCodec(context.Background(), utils.GetMsgPackServerCodec(c), r.ToRawNodeID()))
+func (s *fakeService) serveConn(c net.Conn, remote proto.NodeID) {
+	s.s.ServeCodec(crpc.NewNodeAwareServerCodec(context.Background(), utils.GetMsgPackServerCodec(c), remote.ToRawNodeID()))
 }
 
 type fakeCaller struct {
@@ -187,7 +187,8 @@ type fakeCaller struct {
 	s      *smux.Session
 }
 
-func newFakeCaller(m *fakeMux, nodeID proto.NodeID) (c *fakeCaller) {
+// newFakeCaller returns a caller from node self to node nodeID.
+func newFakeCaller(m *fakeMux, self, nodeID proto.NodeID) (c *fakeCaller) {
 	fakeConn := mock_conn.NewConn()
 	cipher1 := etls.NewCipher([]byte("123"))
 	cipher2 := etls.NewCipher([]byte("123"))
@@ -202,7 +203,7 @@ func newFakeCaller(m *fakeMux, nodeID proto.NodeID) (c *fakeCaller) {
 				break
 			}
 
-			go c.m.get(c.target).serveConn(s)
+			go c.m.get(c.target).serveConn(s, self)
 		}
 	}()
 
@@ -304,8 +305,8 @@ func TestRuntime(t *testing.T) {
 		fs2 := newFakeService(rt2)
 		m.register(node2, fs2)
 
-		fakeCaller2Node1 := newFakeCaller(m, node1)
-		fakeCaller2Node2 := newFakeCaller(m, node2)
+		fakeCaller2Node1 := newFakeCaller(m, node2, node1)
+		fakeCaller2Node2 := newFakeCaller(m, node1, node2)
 		rt1.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller {
 			return fakeCaller2Node2
 		}
@@ -379,6 +380,20 @@ func TestRuntime(t *testing.T) {
 			_, _, err = rt1.Apply(context.Background(), q)
 			So(err, ShouldBeNil)
 		}
+
+		// only peers may fetch logs from the leader
+		l, err := rt1.Fetch(context.Background(), node2, 0)
+		So(err, ShouldBeNil)
+		So(l, ShouldNotBeNil)
+		stranger := proto.NodeID("000003f49592f83d0473bddb70d543f1096b4ffed5e5f942a3117e256b7052b8")
+		_, err = rt1.Fetch(context.Background(), stranger, 0)
+		So(err, ShouldEqual, kt.ErrNotInPeer)
+
+		// only the leader may send logs to a follower
+		injected := *l
+		injected.Index = 1 << 20
+		So(rt2.FollowerApply(stranger, &injected), ShouldEqual, kt.ErrNotFromLeader)
+		So(rt2.FollowerApply(node2, &injected), ShouldEqual, kt.ErrNotFromLeader)
 
 		// test rollback
 		q := &queryStructure{
@@ -545,6 +560,61 @@ func TestRuntime(t *testing.T) {
 		So(rt.Shutdown(), ShouldBeNil)
 		So(func() { rt.Shutdown() }, ShouldNotPanic)
 	})
+	Convey("test log loading checks the last commit of each commit", t, func() {
+		node1 := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
+		peers := &proto.Peers{
+			PeersHeader: proto.PeersHeader{
+				Leader:  node1,
+				Servers: []proto.NodeID{node1},
+			},
+		}
+		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privKey), ShouldBeNil)
+
+		producer := proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
+		commitData := func(prepareIndex, lastCommit uint64) []byte {
+			data := make([]byte, 16)
+			binary.BigEndian.PutUint64(data, prepareIndex)
+			binary.BigEndian.PutUint64(data[8:], lastCommit)
+			return data
+		}
+		// load replays a WAL whose second commit names lastCommit as the previous one.
+		load := func(lastCommit uint64) error {
+			dir := filepath.Join(t.TempDir(), "wal.db")
+			w, err := kl.NewLevelDBWal(dir)
+			So(err, ShouldBeNil)
+			for _, l := range []*kt.Log{
+				{LogHeader: kt.LogHeader{Index: 0, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy1")},
+				{LogHeader: kt.LogHeader{Index: 1, Type: kt.LogCommit, Producer: producer}, Data: commitData(0, 0)},
+				{LogHeader: kt.LogHeader{Index: 2, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy2")},
+				{LogHeader: kt.LogHeader{Index: 3, Type: kt.LogCommit, Producer: producer}, Data: commitData(2, lastCommit)},
+			} {
+				So(w.Write(l), ShouldBeNil)
+			}
+			w.Close()
+
+			w, err = kl.NewLevelDBWal(dir)
+			So(err, ShouldBeNil)
+			defer w.Close()
+			_, err = kayak.NewRuntime(&kt.RuntimeConfig{
+				PrepareThreshold: 1.0,
+				CommitThreshold:  1.0,
+				PrepareTimeout:   time.Second,
+				CommitTimeout:    10 * time.Second,
+				LogWaitTimeout:   10 * time.Second,
+				Peers:            peers,
+				Wal:              w,
+				NodeID:           node1,
+				ServiceName:      "Test",
+				ApplyMethodName:  "Apply",
+			})
+			return err
+		}
+
+		So(load(1), ShouldBeNil)
+		So(load(0), ShouldWrap, kt.ErrInvalidLog)
+	})
 }
 
 func BenchmarkRuntime(b *testing.B) {
@@ -628,8 +698,8 @@ func BenchmarkRuntime(b *testing.B) {
 		fs2 := newFakeService(rt2)
 		m.register(node2, fs2)
 
-		fakeCaller2Node1 := newFakeCaller(m, node1)
-		fakeCaller2Node2 := newFakeCaller(m, node2)
+		fakeCaller2Node1 := newFakeCaller(m, node2, node1)
+		fakeCaller2Node2 := newFakeCaller(m, node1, node2)
 		rt1.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller {
 			return fakeCaller2Node2
 		}

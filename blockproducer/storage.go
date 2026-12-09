@@ -20,8 +20,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
-
-	"github.com/pkg/errors"
+	"fmt"
 
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
@@ -165,7 +164,7 @@ func openStorage(path string) (st xi.Storage, err error) {
 	}
 	for _, v := range ddls {
 		if _, ierr = st.Writer().Exec(v); ierr != nil {
-			err = errors.Wrap(ierr, v)
+			err = fmt.Errorf("%s: %w", v, ierr)
 			return
 		}
 	}
@@ -446,6 +445,13 @@ func loadTxPool(st xi.Storage) (txPool map[hash.Hash]pi.Transaction, err error) 
 		if err = utils.DecodeMsgPack(enc, &dec); err != nil {
 			return
 		}
+		// Keep only the transactions that verify, as AddTx does: block producing packs the
+		// transactions of the pool without verifying them again.
+		if ierr := dec.Verify(); ierr != nil {
+			log.WithField("hash", th.Short(4)).WithError(ierr).Warning(
+				"drop transaction that fails verification from pool")
+			continue
+		}
 		pool[th] = dec
 	}
 
@@ -538,7 +544,7 @@ func loadBlocks(
 		}
 		// Add normal block
 		if pn, ok = index[ph]; !ok {
-			err = errors.Wrapf(ErrParentNotFound, "parent %s not found", ph.Short(4))
+			err = fmt.Errorf("parent %s not found: %w", ph.Short(4), ErrParentNotFound)
 			return
 		}
 		bn = newNonCacheBlockNode(height, dec, pn)
@@ -550,7 +556,7 @@ func loadBlocks(
 	}
 
 	if lastIrre, ok = index[irreHash]; !ok {
-		err = errors.Wrapf(ErrParentNotFound, "irreversible block %s not found", ph.Short(4))
+		err = fmt.Errorf("irreversible block %s not found: %w", ph.Short(4), ErrParentNotFound)
 		return
 	}
 

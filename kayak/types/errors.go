@@ -16,11 +16,13 @@
 
 package types
 
-import "github.com/pkg/errors"
+import "errors"
 
 var (
 	// ErrNotLeader represents current node is not a peer leader.
 	ErrNotLeader = errors.New("not leader")
+	// ErrNotFromLeader represents a log that is not sent by the leader.
+	ErrNotFromLeader = errors.New("log not sent by leader")
 	// ErrNotFollower represents current node is not a peer follower.
 	ErrNotFollower = errors.New("not follower")
 	// ErrPrepareTimeout represents timeout failure for prepare operation.
@@ -29,7 +31,7 @@ var (
 	ErrPrepareFailed = errors.New("prepare failed")
 	// ErrInvalidLog represents log is invalid.
 	ErrInvalidLog = errors.New("invalid log")
-	// ErrNotInPeer represents current node does not exists in peer list.
+	// ErrNotInPeer represents that the current node or a caller does not exist in peer list.
 	ErrNotInPeer = errors.New("node not in peer")
 	// ErrInvalidConfig represents invalid kayak runtime config.
 	ErrInvalidConfig = errors.New("invalid runtime config")

@@ -90,6 +90,19 @@ func TestStorage(t *testing.T) {
 				_, err = w.Exec(`SELECT sqlite_compileoption_used('ENABLE_ICU')`)
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "not authorized")
+				// There is no such function without the miner's sqlite_fts5 tag.
+				_, err = w.Exec(`SELECT fts5_source_id()`)
+				So(err, ShouldNotBeNil)
+			})
+			Convey("In a query that handles memory addresses", func() {
+				_, err = w.Exec(`SELECT fts3_tokenizer('simple')`)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "not authorized")
+			})
+			Convey("In a query that copies one attached database to another", func() {
+				_, err = w.Exec(`SELECT sqlcipher_export('temp')`)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
 			Convey("In a column default", func() {
 				_, err = w.Exec(`CREATE TABLE "d" ("a" INT, "b" INT DEFAULT (RANDOM()))`)
@@ -129,6 +142,52 @@ func TestStorage(t *testing.T) {
 				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
 		})
+		Convey("Statements that leave the database file or change a connection should be denied", func() {
+			w := st.Writer()
+			_, err = w.Exec(`CREATE TABLE "o" ("a" INT, "b" INT)`)
+			So(err, ShouldBeNil)
+			for _, q := range []string{
+				`ATTACH DATABASE ':memory:' AS "m"`,
+				`VACUUM`,
+				`CREATE TEMP TABLE "x" ("a" INT)`,
+				`CREATE TABLE temp."o" ("a" INT)`,
+				`CREATE VIRTUAL TABLE temp."f" USING fts4("a")`,
+				`CREATE TEMP VIEW "v" AS SELECT 1`,
+				`CREATE TEMP TRIGGER "tr" AFTER INSERT ON "o" BEGIN DELETE FROM "o"; END`,
+				`ANALYZE`,
+			} {
+				Convey(q, func() {
+					_, err = w.Exec(q)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldBeIn, "not authorized", "authorization denied")
+				})
+			}
+			Convey("ANALYZE in an empty database", func() {
+				_, err = w.Exec(`DROP TABLE "o"`)
+				So(err, ShouldBeNil)
+				_, err = w.Exec(`ANALYZE`)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldEqual, "not authorized")
+			})
+			Convey("But not the statements SQLite runs for ALTER TABLE and full-text tables", func() {
+				for _, q := range []string{
+					`ALTER TABLE "o" RENAME TO "o2"`,
+					`ALTER TABLE "o2" ADD COLUMN "c" INT`,
+					`ALTER TABLE "o2" RENAME COLUMN "b" TO "d"`,
+					`ALTER TABLE "o2" DROP COLUMN "d"`,
+					`INSERT INTO "o2" ("a", "c") VALUES (1, 2)`,
+					`CREATE VIRTUAL TABLE "f" USING fts4("a")`,
+					`INSERT INTO "f" VALUES ('one two')`,
+				} {
+					_, err = w.Exec(q)
+					So(err, ShouldBeNil)
+				}
+				var n int
+				err = st.Reader().QueryRow(`SELECT count(*) FROM "f", "o2" WHERE "f" MATCH 'two' AND "c" = 2`).Scan(&n)
+				So(err, ShouldBeNil)
+				So(n, ShouldEqual, 1)
+			})
+		})
 		Convey("PRAGMAs other than the ones CovenantSQL runs should be denied", func() {
 			w := st.Writer()
 			Convey("Even under EXPLAIN, where SQLite still acts on them when it compiles", func() {
@@ -138,6 +197,11 @@ func TestStorage(t *testing.T) {
 			})
 			Convey("Through a pragma table", func() {
 				err = w.QueryRow(`SELECT count(*) FROM pragma_compile_options`).Scan(new(int))
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "not authorized")
+			})
+			Convey("Also read_uncommitted, which would change what later dirty reads see", func() {
+				_, err = st.DirtyReader().Exec(`EXPLAIN PRAGMA read_uncommitted = 0`)
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})

@@ -300,6 +300,21 @@ func TestState(t *testing.T) {
 				So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 			})
 		})
+		Convey("A read that fails while it returns rows should report the error", func() {
+			for _, vals := range []string{"(-9223372036854775808)", "(1), (-9223372036854775808)"} {
+				_, _, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
+					buildQuery(`DROP TABLE IF EXISTS n`),
+					buildQuery(`CREATE TABLE n (a INT)`),
+					buildQuery(`INSERT INTO n VALUES ` + vals),
+				}), true)
+				So(err, ShouldBeNil)
+				_, _, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
+					buildQuery(`SELECT abs(a) FROM n`),
+				}), true)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "integer overflow")
+			}
+		})
 		Convey("When a basic KV table is created", func() {
 			var (
 				values = [][]interface{}{
@@ -327,9 +342,11 @@ func TestState(t *testing.T) {
 					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, 1, "v1"),
 					buildQuery(`SELECT v FROM t1 WHERE k=?`, 1),
 				}), true)
-				// The use of Query instead of Exec won't produce an "attempt to write" error
-				// like Exec, but it should still keep it readonly -- which means writes will
-				// be ignored in this case.
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "attempt to write a readonly database")
+				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
+					buildQuery(`SELECT v FROM t1 WHERE k=?`, 1),
+				}), true)
 				So(err, ShouldBeNil)
 				So(resp.Header.RowCount, ShouldEqual, 0)
 			})

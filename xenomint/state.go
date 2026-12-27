@@ -188,6 +188,7 @@ func readSingle(
 		}
 		data = append(data, row)
 	}
+	err = rows.Err()
 	return
 }
 

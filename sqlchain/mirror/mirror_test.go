@@ -32,7 +32,10 @@ import (
 
 	"github.com/CovenantSQL/CovenantSQL/client"
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/route"
+	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/test"
+	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
@@ -207,6 +210,46 @@ func waitForMirrorComplete(ctx context.Context, dbID string, tick time.Duration,
 			}
 		}
 	}
+}
+
+// noMinersBPService is a block producer that knows every database but no miner of it.
+type noMinersBPService struct{}
+
+func (s *noMinersBPService) QuerySQLChainProfile(req *types.QuerySQLChainProfileReq,
+	resp *types.QuerySQLChainProfileResp) (err error) {
+	resp.Profile.ID = req.DBID
+	return
+}
+
+func TestStartMirrorWithoutMiners(t *testing.T) {
+	Convey("test start mirror of a database without miners", t, func() {
+		// The block producer runs as the client node of TestFullProcess, because the key pair
+		// must stay the same for the whole process.
+		var err error
+		conf.GConf, err = conf.LoadConfig(FJ(testWorkingDir, "./mirror/node_c/config.yaml"))
+		So(err, ShouldBeNil)
+		route.InitKMS(conf.GConf.PubKeyStoreFile)
+
+		server, err := rpc.NewServerWithService(rpc.ServiceMap{
+			route.BlockProducerRPCName: &noMinersBPService{},
+		})
+		So(err, ShouldBeNil)
+		err = server.InitRPCServer("127.0.0.1:0", conf.GConf.PrivateKeyFile, []byte(""))
+		So(err, ShouldBeNil)
+		go server.Serve()
+		defer server.Stop()
+
+		nodeID := conf.GConf.ThisNodeID
+		err = route.SetNodeAddrCache(nodeID.ToRawNodeID(), server.Listener.Addr().String())
+		So(err, ShouldBeNil)
+		rpc.SetCurrentBP(nodeID)
+		defer rpc.SetCurrentBP("")
+		defer rpc.GetSessionPoolInstance().Remove(nodeID)
+
+		service, err := StartMirror("db", "127.0.0.1:0")
+		defer StopMirror(service)
+		So(err, ShouldBeError, "database has no miners")
+	})
 }
 
 func TestFullProcess(t *testing.T) {

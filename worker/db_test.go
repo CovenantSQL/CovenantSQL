@@ -746,7 +746,7 @@ func TestDatabaseRecycle(t *testing.T) {
 }
 
 func TestDatabase_EncodePayload(t *testing.T) {
-	Convey("encode payload cache", t, func() {
+	Convey("encode and decode payload", t, func() {
 		db := &Database{}
 		req := &types.Request{
 			Envelope: proto.Envelope{
@@ -788,6 +788,17 @@ func TestDatabase_EncodePayload(t *testing.T) {
 		encoded2, err := db.EncodePayload(req)
 		So(err, ShouldBeNil)
 		So(encoded2, ShouldResemble, encoded)
+	})
+}
+
+func TestDatabase_DecodeNilPayload(t *testing.T) {
+	Convey("a nil payload is a nil request, which is neither checked nor committed", t, func() {
+		db := &Database{}
+		req, err := db.DecodePayload([]byte{0xc0}) // msgpack nil
+		So(err, ShouldBeNil)
+		So(db.Check(req), ShouldWrap, ErrInvalidRequest)
+		_, err = db.Commit(req, false)
+		So(err, ShouldWrap, ErrInvalidRequest)
 	})
 }
 

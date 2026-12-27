@@ -30,13 +30,6 @@ import (
 
 // EncodePayload implements kayak.types.Handler.EncodePayload.
 func (db *Database) EncodePayload(request interface{}) (data []byte, err error) {
-	if req, ok := request.(*types.Request); ok {
-		data = req.GetMarshalCache()
-		if data != nil {
-			return
-		}
-	}
-
 	var buf *bytes.Buffer
 
 	if buf, err = utils.EncodeMsgPack(request); err != nil {
@@ -57,7 +50,7 @@ func (db *Database) DecodePayload(data []byte) (request interface{}, err error) 
 		return
 	}
 
-	req.SetMarshalCache(data)
+	// nil if data is a msgpack nil, which Check and Commit refuse
 	request = req
 
 	return

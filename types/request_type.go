@@ -99,9 +99,8 @@ type SignedRequestHeader struct {
 // Request defines a complete query request.
 type Request struct {
 	proto.Envelope
-	Header        SignedRequestHeader `json:"h"`
-	Payload       RequestPayload      `json:"p"`
-	_marshalCache []byte              `json:"-"`
+	Header  SignedRequestHeader `json:"h"`
+	Payload RequestPayload      `json:"p"`
 }
 
 // String implements fmt.Stringer for logging purpose.
@@ -157,14 +156,4 @@ func (r *Request) Sign(signer *asymmetric.PrivateKey) (err error) {
 	}
 
 	return r.Header.Sign(signer)
-}
-
-// SetMarshalCache sets _marshalCache.
-func (r *Request) SetMarshalCache(buf []byte) {
-	r._marshalCache = buf
-}
-
-// GetMarshalCache gets _marshalCache.
-func (r *Request) GetMarshalCache() (buf []byte) {
-	return r._marshalCache
 }

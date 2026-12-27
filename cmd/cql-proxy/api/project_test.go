@@ -58,6 +58,35 @@ func (droppedTableNode) Query(_ *types.Request, resp *types.Response) error {
 	return nil
 }
 
+// startNode runs node as the block producer and the miner of all projects.
+func startNode(t *testing.T, node interface{}) (err error) {
+	conf.GConf, err = conf.LoadConfig("../../../test/node_standalone/config.yaml")
+	if err != nil {
+		return
+	}
+	server, err := mux.NewServerWithService(mux.ServiceMap{
+		route.BlockProducerRPCName: node,
+		route.DBRPCName:            node,
+	})
+	if err != nil {
+		return
+	}
+	if err = server.InitRPCServer("127.0.0.1:0", conf.GConf.PrivateKeyFile, nil); err != nil {
+		return
+	}
+	go server.Serve()
+	conf.GConf.KnownNodes[0].Addr = server.Listener.Addr().String()
+	route.InitKMS(filepath.Join(t.TempDir(), "public.keystore"))
+	mux.SetCurrentBP(conf.GConf.ThisNodeID)
+	t.Cleanup(func() {
+		kms.ClosePublicKeyStore()
+		server.Stop()
+		// the server of another test has the same node ID
+		_ = mux.GetSessionPoolInstance().Close()
+	})
+	return
+}
+
 func TestRejectedProjectRequests(t *testing.T) {
 	noError := func(err error) {
 		t.Helper()
@@ -65,31 +94,11 @@ func TestRejectedProjectRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dir := t.TempDir()
-
-	var err error
-	conf.GConf, err = conf.LoadConfig("../../../test/node_standalone/config.yaml")
-	noError(err)
-	server, err := mux.NewServerWithService(mux.ServiceMap{
-		route.BlockProducerRPCName: droppedTableNode{},
-		route.DBRPCName:            droppedTableNode{},
-	})
-	noError(err)
-	noError(server.InitRPCServer("127.0.0.1:0", conf.GConf.PrivateKeyFile, nil))
-	go server.Serve()
-	defer func() {
-		server.Stop()
-		// the server of another run has the same node ID
-		_ = mux.GetSessionPoolInstance().Close()
-	}()
-	conf.GConf.KnownNodes[0].Addr = server.Listener.Addr().String()
-	route.InitKMS(filepath.Join(dir, "public.keystore"))
-	defer kms.ClosePublicKeyStore()
-	mux.SetCurrentBP(conf.GConf.ThisNodeID)
+	noError(startNode(t, droppedTableNode{}))
 
 	db, err := storage.NewDatabase(&config.StorageConfig{
 		UseLocalDatabase: true,
-		DatabaseID:       filepath.Join(dir, "proxy.db"),
+		DatabaseID:       filepath.Join(t.TempDir(), "proxy.db"),
 	})
 	noError(err)
 	defer db.Db.Close()

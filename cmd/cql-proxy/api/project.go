@@ -1231,7 +1231,7 @@ func initProjectDB(dbID proto.DatabaseID, key *asymmetric.PrivateKey) (db *gorp.
 
 	db = storage.NewImpersonatedDB(
 		conf.GConf.ThisNodeID,
-		getNodePCaller(nodeID),
+		nodeID,
 		dbID,
 		key,
 	)

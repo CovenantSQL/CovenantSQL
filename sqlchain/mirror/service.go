@@ -191,8 +191,8 @@ func (s *Service) pull(count int32) (err error) {
 		return
 	}
 
-	if err = s.saveBlock(resp.Block); err != nil {
-		err = errors.New("save block failed")
+	if err = s.saveBlock(count, resp.Block); err != nil {
+		log.WithField("count", count).WithError(err).Warning("save block failed")
 		return
 	}
 
@@ -209,8 +209,17 @@ func (s *Service) pull(count int32) (err error) {
 	return
 }
 
-func (s *Service) saveBlock(b *types.Block) (err error) {
-	// save block
+func (s *Service) saveBlock(count int32, b *types.Block) (err error) {
+	// The genesis block has no signature to verify and no queries to replay.
+	if count == 0 {
+		return
+	}
+	if err = b.Verify(); err != nil {
+		return
+	}
+	if err = b.VerifyMembers(s.dbID); err != nil {
+		return
+	}
 	return s.st.ReplayBlock(b)
 }
 

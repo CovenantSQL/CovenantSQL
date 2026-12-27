@@ -26,7 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
@@ -68,7 +67,6 @@ type DBMS struct {
 	chainMux   *sqlchain.MuxService
 	rpc        *DBMSRPCService
 	busService *BusService
-	address    proto.AccountAddress
 	privKey    *asymmetric.PrivateKey
 }
 
@@ -90,7 +88,7 @@ func NewDBMS(cfg *DBMSConfig) (dbms *DBMS, err error) {
 		return
 	}
 
-	// cache address of node
+	// get address of node
 	var (
 		pk   *asymmetric.PublicKey
 		addr proto.AccountAddress
@@ -103,7 +101,6 @@ func NewDBMS(cfg *DBMSConfig) (dbms *DBMS, err error) {
 		err = fmt.Errorf("generate address failed: %w", err)
 		return
 	}
-	dbms.address = addr
 
 	// init chain bus service
 	ctx := context.Background()
@@ -187,99 +184,43 @@ func (dbms *DBMS) Init() (err error) {
 		return
 	}
 
-	if err = dbms.busService.Subscribe("/CreateDatabase/", dbms.createDatabase); err != nil {
-		err = fmt.Errorf("init chain bus failed: %w", err)
-		return
-	}
-	if err = dbms.busService.Subscribe("/UpdateBilling/", dbms.updateBilling); err != nil {
-		err = fmt.Errorf("init chain bus failed: %w", err)
-		return
-	}
-	dbms.busService.Start()
+	dbms.busService.Start(func() {
+		dbms.syncDatabases(dbms.busService.GetCurrentDBMapping(), dbms.cfg.OnCreateDatabase)
+	})
 
 	return
 }
 
-func (dbms *DBMS) updateBilling(itx interfaces.Transaction, count uint32) {
-	var (
-		tx *types.UpdateBilling
-		ok bool
-	)
-	if tx, ok = itx.(*types.UpdateBilling); !ok {
-		log.WithFields(log.Fields{
-			"type": itx.GetTransactionType(),
-		}).WithError(ErrInvalidTransactionType).Warn("invalid tx type in update billing")
-		return
-	}
-	// Get profile and database instance
-	var (
-		id       = tx.Receiver.DatabaseID()
-		profile  *types.SQLChainProfile
-		database *Database
-	)
-	le := log.WithFields(log.Fields{
-		"id": id,
-	})
-	if database, ok = dbms.getMeta(id); !ok {
-		le.Warn("cannot find database")
-		return
-	}
-	if profile, ok = dbms.busService.RequestSQLProfile(id); !ok {
-		le.Warn("cannot find profile")
-		return
-	}
-	database.chain.SetLastBillingHeight(int32(profile.LastUpdatedHeight))
-}
+// syncDatabases sets the billing heights of the running databases to those of their profiles and
+// starts the databases that do not run. A database that cannot be started keeps its data and is
+// tried again with the next profiles.
+func (dbms *DBMS) syncDatabases(
+	profiles map[proto.DatabaseID]*types.SQLChainProfile, onCreate func(),
+) {
+	wg := &sync.WaitGroup{}
 
-func (dbms *DBMS) createDatabase(tx interfaces.Transaction, count uint32) {
-	cd, ok := tx.(*types.CreateDatabase)
-	if !ok {
-		log.WithError(ErrInvalidTransactionType).Warningf("invalid tx type in createDatabase: %s",
-			tx.GetTransactionType().String())
-		return
-	}
-
-	var (
-		dbID          = proto.FromAccountAndNonce(cd.Owner, uint32(cd.Nonce))
-		isTargetMiner = false
-	)
-	log.WithFields(log.Fields{
-		"databaseid": dbID,
-		"owner":      cd.Owner.String(),
-		"nonce":      cd.Nonce,
-	}).Debug("in createDatabase")
-	p, ok := dbms.busService.RequestSQLProfile(dbID)
-	if !ok {
-		log.WithFields(log.Fields{
-			"databaseid": dbID,
-		}).Warning("database profile not found")
-		return
-	}
-
-	nodeIDs := make([]proto.NodeID, len(p.Miners))
-
-	for i, mi := range p.Miners {
-		if mi.Address == dbms.address {
-			isTargetMiner = true
+	for id, profile := range profiles {
+		if db, ok := dbms.getMeta(id); ok {
+			db.chain.SetLastBillingHeight(int32(profile.LastUpdatedHeight))
+			continue
 		}
-		nodeIDs[i] = mi.NodeID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			instance, err := dbms.buildSQLChainServiceInstance(profile)
+			if err == nil {
+				err = dbms.Create(instance, false)
+			}
+			if err != nil {
+				log.WithField("id", id).WithError(err).Error("failed to create database instance")
+				return
+			}
+			if onCreate != nil {
+				go onCreate()
+			}
+		}()
 	}
-	if !isTargetMiner {
-		return
-	}
-
-	var si, err = dbms.buildSQLChainServiceInstance(p)
-	if err != nil {
-		log.WithError(err).Warn("failed to build sqlchain service instance from profile")
-	}
-	err = dbms.Create(si, true)
-	if err != nil {
-		log.WithError(err).Error("create database error")
-	}
-
-	if dbms.cfg.OnCreateDatabase != nil {
-		go dbms.cfg.OnCreateDatabase()
-	}
+	wg.Wait()
 }
 
 func (dbms *DBMS) buildSQLChainServiceInstance(
@@ -368,40 +309,14 @@ func (dbms *DBMS) UpdatePermission(dbID proto.DatabaseID, user proto.AccountAddr
 func (dbms *DBMS) initDatabases(
 	meta *DBMSMeta, profiles map[proto.DatabaseID]*types.SQLChainProfile) (err error,
 ) {
-	currentInstance := make(map[proto.DatabaseID]bool)
-	wg := &sync.WaitGroup{}
+	dbms.syncDatabases(profiles, nil)
 
-	for id, profile := range profiles {
-		currentInstance[id] = true
-		var instance *types.ServiceInstance
-		if instance, err = dbms.buildSQLChainServiceInstance(profile); err != nil {
-			return
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := dbms.Create(instance, false); err != nil {
-				log.WithFields(log.Fields{
-					"id": instance.DatabaseID,
-				}).WithError(err).Error("failed to create database instance")
-			}
-		}()
-	}
-	wg.Wait()
-
-	// calculate to drop databases
-	toDropInstance := make(map[proto.DatabaseID]bool)
-
+	// a database without a profile does not run, so Drop fails and ends the start
 	for dbID := range meta.DBS {
-		if _, exists := currentInstance[dbID]; !exists {
-			toDropInstance[dbID] = true
-		}
-	}
-
-	// drop database
-	for dbID := range toDropInstance {
-		if err = dbms.Drop(dbID); err != nil {
-			return
+		if _, exists := profiles[dbID]; !exists {
+			if err = dbms.Drop(dbID); err != nil {
+				return
+			}
 		}
 	}
 
@@ -464,7 +379,9 @@ func (dbms *DBMS) Create(instance *types.ServiceInstance, cleanup bool) (err err
 	}
 
 	// add to meta
-	err = dbms.addMeta(instance.DatabaseID, db)
+	if err = dbms.addMeta(instance.DatabaseID, db); err != nil {
+		return
+	}
 
 	// update metrics
 	dbCount.Add(1)
@@ -646,6 +563,9 @@ func (dbms *DBMS) checkPermission(addr proto.AccountAddress,
 
 // Shutdown defines dbms shutdown logic.
 func (dbms *DBMS) Shutdown() (err error) {
+	// stop first, because the bus service starts databases
+	dbms.busService.Stop()
+
 	dbms.dbMap.Range(func(_, rawDB interface{}) bool {
 		db := rawDB.(*Database)
 
@@ -658,8 +578,6 @@ func (dbms *DBMS) Shutdown() (err error) {
 
 	// persist meta
 	err = dbms.writeMeta()
-
-	dbms.busService.Stop()
 
 	return
 }

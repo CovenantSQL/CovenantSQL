@@ -20,11 +20,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
-	"github.com/CovenantSQL/CovenantSQL/chainbus"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
@@ -32,10 +29,8 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
-// BusService defines the man chain bus service type.
+// BusService keeps the profiles of the databases of this miner as the main chain has them.
 type BusService struct {
-	chainbus.Bus
-
 	caller *rpc.Caller
 
 	wg     sync.WaitGroup
@@ -44,9 +39,9 @@ type BusService struct {
 
 	checkInterval time.Duration
 	localAddress  proto.AccountAddress
+	blockCount    uint32 // the block count of the last answer of the block producer
 
 	lock             sync.RWMutex // a lock for the map
-	blockCount       uint32
 	sqlChainProfiles map[proto.DatabaseID]*types.SQLChainProfile
 	sqlChainState    map[proto.DatabaseID]map[proto.AccountAddress]*types.PermStat
 }
@@ -57,7 +52,6 @@ func NewBusService(
 ) {
 	ctd, ccl := context.WithCancel(ctx)
 	bs := &BusService{
-		Bus:           chainbus.New(),
 		wg:            sync.WaitGroup{},
 		caller:        rpc.NewCaller(),
 		ctx:           ctd,
@@ -65,9 +59,12 @@ func NewBusService(
 		checkInterval: checkInterval,
 		localAddress:  addr,
 	}
-	// State initialization: fetch last block and update fields `blockCount` and `sqlChainProfiles`
-	var _, profiles, count = bs.requestLastBlock()
-	bs.updateState(count, profiles)
+	// State initialization: no profiles if the block producer does not answer
+	profiles, err := bs.requestProfiles()
+	if err != nil {
+		log.WithError(err).Warning("fetch database profiles failed")
+	}
+	bs.updateState(profiles)
 	return bs
 }
 
@@ -82,7 +79,7 @@ func (bs *BusService) GetCurrentDBMapping() (dbMap map[proto.DatabaseID]*types.S
 	return
 }
 
-func (bs *BusService) updateState(count uint32, profiles []*types.SQLChainProfile) {
+func (bs *BusService) updateState(profiles []*types.SQLChainProfile) {
 	bs.lock.Lock()
 	defer bs.lock.Unlock()
 	var (
@@ -99,93 +96,53 @@ func (bs *BusService) updateState(count uint32, profiles []*types.SQLChainProfil
 			}
 		}
 	}
-	atomic.StoreUint32(&bs.blockCount, count)
 	bs.sqlChainProfiles = rebuilt
 	bs.sqlChainState = sqlchainState
 }
 
-func (bs *BusService) subscribeBlock(ctx context.Context) {
+func (bs *BusService) pollProfiles(onUpdate func()) {
 	defer bs.wg.Done()
 
-	log.Info("start to subscribe blocks")
+	log.Info("start to poll database profiles")
 	for {
 		select {
-		case <-ctx.Done():
-			log.Info("exit subscription service")
+		case <-bs.ctx.Done():
+			log.Info("exit database profile polling")
 			return
 		case <-time.After(bs.checkInterval):
-			// fetch block from remote block producer
-			c := atomic.LoadUint32(&bs.blockCount)
-			log.Debugf("fetch block in count: %d", c)
-			b, profiles, newCount := bs.requestLastBlock()
-			if b == nil {
+			profiles, err := bs.requestProfiles()
+			if err != nil {
+				log.WithError(err).Warning("fetch database profiles failed")
 				continue
 			}
-			if newCount <= c {
-				continue
-			}
-
-			log.WithFields(log.Fields{
-				"last_count": c,
-				"new_count":  newCount,
-				"block_hash": b.BlockHash().Short(4),
-				"tx_num":     len(b.Transactions),
-			}).Debug("success fetch block")
-
-			// Write sqlchain profile state first (bound to the last irreversible block)
-			bs.updateState(newCount, profiles)
-
-			// Fetch any intermediate irreversible blocks and extract txs
-			for i := c + 1; i < newCount; i++ {
-				var (
-					block *types.BPBlock
-					err   error
-				)
-				if block, err = bs.fetchBlockByCount(i); err != nil {
-					log.WithError(err).WithFields(log.Fields{
-						"count": i,
-					}).Warn("failed to fetch block")
-					continue
-				}
-				bs.extractTxs(block, i)
-			}
-
-			// Extract txs in last irreversible block
-			bs.extractTxs(b, c)
+			bs.updateState(profiles)
+			onUpdate()
 		}
 	}
 }
 
-func (bs *BusService) fetchBlockByCount(count uint32) (block *types.BPBlock, err error) {
+// requestProfiles gets the profiles of all databases of this miner at the last irreversible block.
+// It refuses those of an older block than before, which a block producer has while it syncs again.
+func (bs *BusService) requestProfiles() (profiles []*types.SQLChainProfile, err error) {
 	var (
-		req = &types.FetchBlockByCountReq{
-			Count: count,
-		}
-		resp = &types.FetchBlockResp{}
+		bpNodeID proto.NodeID
+		req      = &types.FetchLastIrreversibleBlockReq{Address: bs.localAddress}
+		resp     = &types.FetchLastIrreversibleBlockResp{}
 	)
-	if err = bs.requestBP(route.MCCFetchBlockByCount.String(), req, resp); err != nil {
+	if bpNodeID, err = rpc.GetCurrentBP(); err != nil {
 		return
 	}
-	block = resp.Block
-	return
-}
-
-func (bs *BusService) requestLastBlock() (
-	block *types.BPBlock, profiles []*types.SQLChainProfile, count uint32,
-) {
-	req := &types.FetchLastIrreversibleBlockReq{
-		Address: bs.localAddress,
-	}
-	resp := &types.FetchLastIrreversibleBlockResp{}
-
-	if err := bs.requestBP(route.MCCFetchLastIrreversibleBlock.String(), req, resp); err != nil {
-		log.WithError(err).Warning("fetch last block failed")
+	if err = bs.caller.CallNodeWithContext(
+		bs.ctx, bpNodeID, route.MCCFetchLastIrreversibleBlock.String(), req, resp,
+	); err != nil {
 		return
 	}
-
-	block = resp.Block
+	if resp.Count < bs.blockCount {
+		err = fmt.Errorf("block producer went back from block %d to %d", bs.blockCount, resp.Count)
+		return
+	}
+	bs.blockCount = resp.Count
 	profiles = resp.SQLChains
-	count = resp.Count
 	return
 }
 
@@ -210,35 +167,10 @@ func (bs *BusService) RequestPermStat(
 	return
 }
 
-func (bs *BusService) requestBP(method string, request interface{}, response interface{}) (err error) {
-	var bpNodeID proto.NodeID
-	if bpNodeID, err = rpc.GetCurrentBP(); err != nil {
-		return
-	}
-	return bs.caller.CallNode(bpNodeID, method, request, response)
-}
-
-func (bs *BusService) extractTxs(blocks *types.BPBlock, count uint32) {
-	for _, tx := range blocks.Transactions {
-		t := bs.unwrapTx(tx)
-		eventName := fmt.Sprintf("/%s/", t.GetTransactionType().String())
-		bs.Publish(eventName, t, count)
-	}
-}
-
-func (bs *BusService) unwrapTx(tx interfaces.Transaction) interfaces.Transaction {
-	switch t := tx.(type) {
-	case *interfaces.TransactionWrapper:
-		return bs.unwrapTx(t.Unwrap())
-	default:
-		return tx
-	}
-}
-
-// Start starts a chain bus service.
-func (bs *BusService) Start() {
+// Start starts a chain bus service. It calls onUpdate after each update of the profiles.
+func (bs *BusService) Start(onUpdate func()) {
 	bs.wg.Add(1)
-	go bs.subscribeBlock(bs.ctx)
+	go bs.pollProfiles(onUpdate)
 }
 
 // Stop stops the chain bus service.

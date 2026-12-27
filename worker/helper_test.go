@@ -22,7 +22,6 @@ import (
 	"runtime"
 	"sync/atomic"
 
-	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
@@ -80,28 +79,6 @@ var (
 			},
 		},
 	}
-	testEventBlocks = types.BPBlock{
-		SignedHeader: types.BPSignedHeader{
-			BPHeader: types.BPHeader{
-				Version: 1,
-			},
-		},
-		Transactions: []interfaces.Transaction{
-			types.NewTransfer(&types.TransferHeader{}),
-			types.NewTransfer(&types.TransferHeader{}),
-			types.NewTransfer(&types.TransferHeader{}),
-		},
-	}
-	testOddBlocks = types.BPBlock{
-		SignedHeader: types.BPSignedHeader{
-			BPHeader: types.BPHeader{
-				Version: 1,
-			},
-		},
-		Transactions: []interfaces.Transaction{
-			types.NewTransfer(&types.TransferHeader{}),
-		},
-	}
 	testID           = proto.DatabaseID("111")
 	testNotExistID   = proto.DatabaseID("not exist")
 	testAddr         = proto.AccountAddress(hash.THashH([]byte{'a', 'd', 'd', 'r', '1'}))
@@ -128,58 +105,19 @@ var (
 	}
 )
 
-type blockInfo struct {
-	c, h    uint32
-	block   *types.BPBlock
-	profile []*types.SQLChainProfile
-}
-
+// stubBPService answers with testEventProfiles and testOddProfiles in turn.
 type stubBPService struct {
-	blockMap map[uint32]*blockInfo
-	count    uint32
+	count uint32
 }
 
 func (s *stubBPService) FetchLastIrreversibleBlock(
 	req *types.FetchLastIrreversibleBlockReq, resp *types.FetchLastIrreversibleBlockResp) (err error) {
-	count := atomic.LoadUint32(&s.count)
-	if bi, ok := s.blockMap[count%2]; ok {
-		resp.Height = bi.h
-		resp.Count = bi.c
-		resp.Block = bi.block
-		resp.SQLChains = bi.profile
-	}
-	atomic.AddUint32(&s.count, 1)
-	return
-}
-
-func (s *stubBPService) FetchBlockByCount(req *types.FetchBlockByCountReq, resp *types.FetchBlockResp) (err error) {
-	count := atomic.LoadUint32(&s.count)
-	if req.Count > count {
-		return ErrNotExists
-	}
-	if bi, ok := s.blockMap[req.Count%2]; ok {
-		resp.Count = bi.c
-		resp.Height = bi.h
-		resp.Block = bi.block
+	if atomic.AddUint32(&s.count, 1)%2 == 1 {
+		resp.SQLChains = testEventProfiles
+	} else {
+		resp.SQLChains = testOddProfiles
 	}
 	return
-}
-
-func (s *stubBPService) Init() {
-	s.blockMap = make(map[uint32]*blockInfo)
-	s.blockMap[0] = &blockInfo{
-		c:       0,
-		h:       0,
-		block:   &testEventBlocks,
-		profile: testEventProfiles,
-	}
-	s.blockMap[1] = &blockInfo{
-		c:       1,
-		h:       1,
-		block:   &testOddBlocks,
-		profile: testOddProfiles,
-	}
-	atomic.StoreUint32(&s.count, 0)
 }
 
 func initNode() (cleanupFunc func(), server *rpc.Server, err error) {

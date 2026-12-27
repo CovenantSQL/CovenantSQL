@@ -18,17 +18,14 @@ package worker
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 
-	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
 	"github.com/CovenantSQL/CovenantSQL/crypto"
@@ -37,6 +34,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
+	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
 )
 
@@ -53,8 +51,7 @@ func TestNewBusService(t *testing.T) {
 			privKey           *asymmetric.PrivateKey
 			pubKey            *asymmetric.PublicKey
 			addr              proto.AccountAddress
-			testCheckInterval = 30 * time.Second
-			count             uint32
+			testCheckInterval = 100 * time.Millisecond
 		)
 		privKey, err = kms.GetLocalPrivateKey()
 		So(err, ShouldBeNil)
@@ -64,75 +61,38 @@ func TestNewBusService(t *testing.T) {
 		ctx, cancelFunc := context.WithCancel(context.Background())
 		defer cancelFunc()
 		bs := NewBusService(ctx, addr, testCheckInterval)
-		topic := fmt.Sprintf("/%s/", testOddBlocks.Transactions[0].GetTransactionType().String())
-		err = bs.Subscribe(topic, func(tx interfaces.Transaction, c uint32) {
-			atomic.AddUint32(&count, 1)
-		})
-		So(err, ShouldBeNil)
-		bs.extractTxs(&testEventBlocks, 1)
-		So(count, ShouldEqual, len(testEventBlocks.Transactions))
+		for _, profile := range testEventProfiles {
+			// test RequestSQLProfile
+			p, ok := bs.RequestSQLProfile(profile.ID)
+			So(ok, ShouldBeTrue)
+			So(p, ShouldResemble, profile)
 
-		bs.Start()
-
-		time.Sleep(4 * time.Second)
-
-		c := atomic.LoadUint32(&bs.blockCount)
-		if c%2 == 0 {
-			dbMap := bs.GetCurrentDBMapping()
-			for _, profile := range testEventProfiles {
-				// test RequestSQLProfile
-				p, ok := bs.RequestSQLProfile(profile.ID)
-				So(ok, ShouldBeTrue)
-				So(p, ShouldResemble, profile)
-
-				// test GetCurrentDBMapping
-				p, ok = dbMap[profile.ID]
-				So(ok, ShouldBeTrue)
-				So(profile, ShouldResemble, p)
-
-				// test RequestPermStat
-				permStat, ok := bs.RequestPermStat(profile.ID, testAddr)
-				So(ok, ShouldBeTrue)
-				So(permStat.Status, ShouldEqual, profile.Users[0].Status)
-				So(permStat.Permission, ShouldResemble, profile.Users[0].Permission)
-				permStat, ok = bs.RequestPermStat(profile.ID, testNotExistAddr)
-			}
-			p, ok := bs.RequestSQLProfile(testNotExistID)
+			// test RequestPermStat
+			permStat, ok := bs.RequestPermStat(profile.ID, testAddr)
+			So(ok, ShouldBeTrue)
+			So(permStat.Status, ShouldEqual, profile.Users[0].Status)
+			So(permStat.Permission, ShouldResemble, profile.Users[0].Permission)
+			_, ok = bs.RequestPermStat(profile.ID, testNotExistAddr)
 			So(ok, ShouldBeFalse)
-			So(p, ShouldBeNil)
-		} else {
-			dbMap := bs.GetCurrentDBMapping()
-			for _, profile := range testOddProfiles {
-				p, ok := bs.RequestSQLProfile(profile.ID)
-				So(ok, ShouldBeTrue)
-				So(p, ShouldResemble, profile)
-
-				// test GetCurrentDBMapping
-				p, ok = dbMap[profile.ID]
-				So(ok, ShouldBeTrue)
-				So(profile, ShouldResemble, p)
-
-				// test RequestPermStat
-				permStat, ok := bs.RequestPermStat(profile.ID, testAddr)
-				So(ok, ShouldBeTrue)
-				So(permStat.Status, ShouldEqual, profile.Users[0].Status)
-				So(permStat.Permission, ShouldResemble, profile.Users[0].Permission)
-				permStat, ok = bs.RequestPermStat(profile.ID, testNotExistAddr)
-			}
-			p, ok := bs.RequestSQLProfile(testNotExistID)
-			So(ok, ShouldBeFalse)
-			So(p, ShouldBeNil)
 		}
+		p, ok := bs.RequestSQLProfile(testNotExistID)
+		So(ok, ShouldBeFalse)
+		So(p, ShouldBeNil)
 
-		b, err := bs.fetchBlockByCount(1)
-		So(err, ShouldBeNil)
-		So(len(b.Transactions), ShouldEqual, len(testOddBlocks.Transactions))
-		b, err = bs.fetchBlockByCount(0)
-		So(err, ShouldBeNil)
-		So(len(b.Transactions), ShouldEqual, len(testEventBlocks.Transactions))
-		b, err = bs.fetchBlockByCount(10000)
-		So(err.Error(), ShouldEqual, ErrNotExists.Error())
-		So(b, ShouldBeNil)
+		updates := make(chan map[proto.DatabaseID]*types.SQLChainProfile, 2)
+		bs.Start(func() {
+			select {
+			case updates <- bs.GetCurrentDBMapping():
+			default:
+			}
+		})
+		for _, profiles := range [][]*types.SQLChainProfile{testOddProfiles, testEventProfiles} {
+			dbMap := <-updates
+			So(dbMap, ShouldHaveLength, len(profiles))
+			for _, profile := range profiles {
+				So(dbMap[profile.ID], ShouldResemble, profile)
+			}
+		}
 
 		bs.Stop()
 
@@ -178,9 +138,7 @@ func initNodeChainBusService() (cleanupFunc func(), server *rpc.Server, err erro
 	}
 
 	// register fake chain service
-	s := &stubBPService{}
-	s.Init()
-	if err = server.RegisterService(route.BlockProducerRPCName, s); err != nil {
+	if err = server.RegisterService(route.BlockProducerRPCName, &stubBPService{}); err != nil {
 		return
 	}
 

@@ -17,22 +17,30 @@
 package worker
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 
+	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
+	kl "github.com/CovenantSQL/CovenantSQL/kayak/wal"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
+	"github.com/CovenantSQL/CovenantSQL/utils"
+	xs "github.com/CovenantSQL/CovenantSQL/xenomint/sqlite"
 )
 
 func TestDBMS(t *testing.T) {
@@ -625,6 +633,149 @@ func TestDBMS(t *testing.T) {
 			// cleanup
 			os.RemoveAll(rootDir)
 			cleanup()
+		})
+	})
+}
+
+// profileBPService is a block producer that serves the last block, but none of those before it.
+type profileBPService struct {
+	sync.Mutex
+	requests int
+	count    uint32
+	profiles []*types.SQLChainProfile
+	err      error
+}
+
+func (s *profileBPService) FetchLastIrreversibleBlock(
+	req *types.FetchLastIrreversibleBlockReq, resp *types.FetchLastIrreversibleBlockResp) error {
+	s.Lock()
+	defer s.Unlock()
+	s.requests++
+	resp.Block, resp.Count, resp.SQLChains = &types.BPBlock{}, s.count, s.profiles
+	return s.err
+}
+
+func (s *profileBPService) set(
+	count uint32, err error, profiles ...*types.SQLChainProfile) (requests int) {
+	s.Lock()
+	defer s.Unlock()
+	s.count, s.err, s.profiles = count, err, profiles
+	return s.requests
+}
+
+// update changes the answer and waits until the miner has handled it.
+func (s *profileBPService) update(count uint32, err error, profiles ...*types.SQLChainProfile) {
+	for before, now := s.set(count, err, profiles...), 0; now < before+2; {
+		time.Sleep(10 * time.Millisecond)
+		s.Lock()
+		now = s.requests
+		s.Unlock()
+	}
+}
+
+func TestSyncDatabases(t *testing.T) {
+	Convey("Given a miner and the profile of a database", t, func() {
+		cleanup, server, err := initNode()
+		So(err, ShouldBeNil)
+		conf.GConf.ChainBusPeriod = 50 * time.Millisecond
+		bp := &profileBPService{}
+		So(server.RegisterService(route.BlockProducerRPCName, bp), ShouldBeNil)
+
+		pubKey, err := kms.GetLocalPublicKey()
+		So(err, ShouldBeNil)
+		addr, err := crypto.PubKeyHash(pubKey)
+		So(err, ShouldBeNil)
+		nodeID, err := kms.GetLocalNodeID()
+		So(err, ShouldBeNil)
+		genesis, err := types.CreateRandomBlock(rootHash, true)
+		So(err, ShouldBeNil)
+		encodedGenesis, err := utils.EncodeMsgPack(genesis)
+		So(err, ShouldBeNil)
+		dbID := proto.FromAccountAndNonce(addr, uint32(time.Now().UnixNano()))
+		profile := func(billingHeight uint32) *types.SQLChainProfile {
+			return &types.SQLChainProfile{
+				ID:                dbID,
+				LastUpdatedHeight: billingHeight,
+				Miners:            []*types.MinerInfo{{Address: addr, NodeID: nodeID}},
+				Users: []*types.SQLChainUser{
+					{Address: addr, Permission: types.UserPermissionFromRole(types.Admin), Status: types.Normal},
+				},
+				EncodedGenesis: encodedGenesis.Bytes(),
+			}
+		}
+
+		rootDir := t.TempDir()
+		created := make(chan struct{}, 10)
+		var dbms *DBMS
+		start := func() {
+			dbms, err = NewDBMS(&DBMSConfig{
+				RootDir:          rootDir,
+				Server:           server,
+				MaxReqTimeGap:    time.Minute,
+				OnCreateDatabase: func() { created <- struct{}{} },
+			})
+			So(err, ShouldBeNil)
+			So(dbms.Init(), ShouldBeNil)
+		}
+		var seqNo uint64
+		query := func(pattern string) error {
+			seqNo++
+			req, err := buildQueryWithDatabaseID(types.ReadQuery, 1, seqNo, dbID, []string{pattern})
+			So(err, ShouldBeNil)
+			_, err = dbms.Query(req)
+			return err
+		}
+		Reset(func() {
+			So(dbms.Shutdown(), ShouldBeNil)
+			cleanup()
+		})
+
+		Convey("It should follow the profiles without the blocks between two answers", func() {
+			start()
+			bp.update(2, nil, profile(0))
+			So(query("SELECT 1"), ShouldBeNil)
+			<-created
+
+			bp.update(4, errors.New("unavailable"))
+			So(query("SELECT 1"), ShouldBeNil)
+
+			bp.update(6, nil, profile(77))
+			bp.update(4, nil, profile(0)) // an older answer
+			dbms.busService.Stop()
+			db, ok := dbms.getMeta(dbID)
+			So(ok, ShouldBeTrue)
+			chain := reflect.ValueOf(db.chain).Elem()
+			So(chain.FieldByName("rt").Elem().FieldByName("lastBillingHeight").Int(), ShouldEqual, 77)
+			So(created, ShouldBeEmpty)
+		})
+
+		Convey("It should not report a database that runs since the start", func() {
+			bp.set(2, nil, profile(0))
+			start()
+			So(query("SELECT 1"), ShouldBeNil)
+			bp.update(2, nil, profile(0))
+			So(created, ShouldBeEmpty)
+		})
+
+		Convey("It should keep the data of a database that cannot be opened and try it again", func() {
+			dataDir := filepath.Join(rootDir, string(dbID))
+			So(os.Mkdir(dataDir, 0755), ShouldBeNil)
+			strg, err := xs.NewSqlite(filepath.Join(dataDir, StorageFileName))
+			So(err, ShouldBeNil)
+			_, err = strg.Writer().Exec("CREATE TABLE kept (v INT)")
+			So(err, ShouldBeNil)
+			So(strg.Close(), ShouldBeNil)
+			lock, err := kl.NewLevelDBWal(filepath.Join(dataDir, KayakWalFileName))
+			So(err, ShouldBeNil)
+
+			bp.set(2, nil, profile(0))
+			start()
+			bp.update(2, nil, profile(0))
+			So(query("SELECT v FROM kept"), ShouldEqual, ErrNotExists)
+
+			lock.Close()
+			bp.update(2, nil, profile(0))
+			So(query("SELECT v FROM kept"), ShouldBeNil)
 		})
 	})
 }

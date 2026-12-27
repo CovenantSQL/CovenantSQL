@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 	. "github.com/smartystreets/goconvey/convey"
@@ -32,6 +33,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
+	"github.com/CovenantSQL/CovenantSQL/utils"
 	xi "github.com/CovenantSQL/CovenantSQL/xenomint/interfaces"
 	xs "github.com/CovenantSQL/CovenantSQL/xenomint/sqlite"
 )
@@ -92,6 +94,37 @@ func TestState(t *testing.T) {
 				_, _, err = st1.Query(req, true)
 				So(err, ShouldWrap, sql.ErrTxDone)
 			})
+		})
+		Convey("A zero time argument should be NULL at the producer and at a peer", func() {
+			var (
+				create = buildRequest(types.WriteQuery, []types.Query{
+					buildQuery(`CREATE TABLE t1 (zero TEXT, epoch TEXT)`),
+				})
+				insert = buildRequest(types.WriteQuery, []types.Query{
+					buildQuery(`INSERT INTO t1 VALUES (?, ?)`, time.Time{}, time.Unix(0, 0).UTC()),
+				})
+				read = buildRequest(types.ReadQuery, []types.Query{
+					buildQuery(`SELECT zero, epoch FROM t1`),
+				})
+				received = &types.Request{}
+			)
+			enc, err := utils.EncodeMsgPack(insert)
+			So(err, ShouldBeNil)
+			So(utils.DecodeMsgPack(enc.Bytes(), received), ShouldBeNil)
+			for _, miner := range []struct {
+				st     *State
+				insert *types.Request
+			}{{st1, insert}, {st2, received}} {
+				_, _, err = miner.st.Query(create, true)
+				So(err, ShouldBeNil)
+				_, _, err = miner.st.Query(miner.insert, true)
+				So(err, ShouldBeNil)
+				_, resp, err := miner.st.Query(read, true)
+				So(err, ShouldBeNil)
+				So(resp.Payload.Rows, ShouldResemble, []types.ResponseRow{
+					{Values: []interface{}{nil, "1970-01-01 00:00:00+00:00"}},
+				})
+			}
 		})
 		Convey("The state will report error on read with uncommitted schema change", func() {
 			var (

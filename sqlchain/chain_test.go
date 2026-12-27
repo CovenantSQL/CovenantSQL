@@ -25,8 +25,12 @@ import (
 	"math/rand"
 	"path"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	. "github.com/smartystreets/goconvey/convey"
+	"github.com/syndtr/goleveldb/leveldb"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
@@ -90,6 +94,56 @@ func TestIndexKey(t *testing.T) {
 				bi1.height, bi2.height, hex.EncodeToString(k1), hex.EncodeToString(k2))
 		}
 	}
+}
+
+func TestNewChainAfterFailedOpen(t *testing.T) {
+	Convey("Given a chain and no open databases", t, func() {
+		// All chains of a process share the databases, so set those of the other tests aside
+		blk, tx := blkDB, txDB
+		blkDB, txDB = nil, nil
+		Reset(func() {
+			for _, db := range []*leveldb.DB{blkDB, txDB} {
+				if db != nil {
+					_ = db.Close()
+				}
+			}
+			blkDB, txDB = blk, tx
+		})
+
+		_, peers, err := createTestPeers(1)
+		So(err, ShouldBeNil)
+		genesis, err := createRandomBlock(genesisHash, true)
+		So(err, ShouldBeNil)
+		prefix := path.Join(testDataDir, t.Name())
+		config := &Config{
+			DatabaseID:      proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			ChainFilePrefix: prefix,
+			DataFile:        prefix,
+			Genesis:         genesis,
+			Period:          testPeriod,
+			Tick:            testTick,
+			MuxService:      &MuxService{},
+			Server:          peers.Servers[0],
+			Peers:           peers,
+			QueryTTL:        testQueryTTL,
+			UpdatePeriod:    testUpdatePeriod,
+		}
+
+		Convey("It should fail while one of them is locked and work after that", func() {
+			for _, suffix := range []string{"-block-state.ldb", "-ack-req-resp.ldb"} {
+				lock, err := leveldb.OpenFile(prefix+suffix, nil)
+				So(err, ShouldBeNil)
+				for i := 0; i < 2; i++ {
+					_, err = NewChain(config)
+					So(err, ShouldWrap, syscall.EAGAIN)
+				}
+				So(lock.Close(), ShouldBeNil)
+			}
+			chain, err := NewChain(config)
+			So(err, ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
+		})
+	})
 }
 
 func TestCheckAndPushNewBlockSigner(t *testing.T) {

@@ -322,6 +322,8 @@ func TestAck_Sign(t *testing.T) {
 			So(key.SeqNo, ShouldEqual, ack.Header.GetQueryKey().SeqNo)
 		})
 
+		So(buildHash(&ack.Header.Response.Request, &ack.Header.Response.RequestHash), ShouldBeNil)
+		So(buildHash(&ack.Header.Response, &ack.Header.ResponseHash), ShouldBeNil)
 		err = ack.Sign(privKey)
 		So(err, ShouldBeNil)
 

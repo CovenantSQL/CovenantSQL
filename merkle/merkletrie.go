@@ -59,8 +59,9 @@ func NewMerkle(items []*hash.Hash) *Merkle {
 		if hashArray[i] != nil && hashArray[i+1] != nil {
 			hashArray[offset] = MergeTwoHash(hashArray[i], hashArray[i+1])
 		} else if hashArray[i] != nil {
-			// only left node
-			hashArray[offset] = MergeTwoHash(hashArray[i], hashArray[i])
+			// only left node: merged with itself, it would give a list that repeats its last
+			// items the same root
+			hashArray[offset] = MergeTwoHash(hashArray[i], &hash.Hash{})
 		} else {
 			// left and right are both nil
 			hashArray[offset] = nil

@@ -98,17 +98,15 @@ func TestIndexKey(t *testing.T) {
 }
 
 func TestNewChainAfterFailedOpen(t *testing.T) {
-	Convey("Given a chain and no open databases", t, func() {
-		// All chains of a process share the databases, so set those of the other tests aside
-		blk, tx := blkDB, txDB
-		blkDB, txDB = nil, nil
+	Convey("Given a chain and no open database", t, func() {
+		// All chains of a process share the database, so set that of the other tests aside
+		blk := blkDB
+		blkDB = nil
 		Reset(func() {
-			for _, db := range []*leveldb.DB{blkDB, txDB} {
-				if db != nil {
-					_ = db.Close()
-				}
+			if blkDB != nil {
+				_ = blkDB.Close()
 			}
-			blkDB, txDB = blk, tx
+			blkDB = blk
 		})
 
 		_, peers, err := createTestPeers(1)
@@ -130,16 +128,14 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			UpdatePeriod:    testUpdatePeriod,
 		}
 
-		Convey("It should fail while one of them is locked and work after that", func() {
-			for _, suffix := range []string{"-block-state.ldb", "-ack-req-resp.ldb"} {
-				lock, err := leveldb.OpenFile(prefix+suffix, nil)
-				So(err, ShouldBeNil)
-				for i := 0; i < 2; i++ {
-					_, err = NewChain(config)
-					So(err, ShouldWrap, syscall.EAGAIN)
-				}
-				So(lock.Close(), ShouldBeNil)
+		Convey("It should fail while the database is locked and work after that", func() {
+			lock, err := leveldb.OpenFile(prefix+"-block-state.ldb", nil)
+			So(err, ShouldBeNil)
+			for i := 0; i < 2; i++ {
+				_, err = NewChain(config)
+				So(err, ShouldWrap, syscall.EAGAIN)
 			}
+			So(lock.Close(), ShouldBeNil)
 			chain, err := NewChain(config)
 			So(err, ShouldBeNil)
 			So(chain.Stop(), ShouldBeNil)

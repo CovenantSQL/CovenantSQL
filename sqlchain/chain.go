@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"expvar"
 	"fmt"
@@ -58,42 +57,16 @@ const (
 )
 
 var (
-	metaBlockIndex    = [4]byte{'B', 'L', 'C', 'K'}
-	metaResponseIndex = [4]byte{'R', 'E', 'S', 'P'}
-	metaAckIndex      = [4]byte{'Q', 'A', 'C', 'K'}
+	metaBlockIndex = [4]byte{'B', 'L', 'C', 'K'}
 
 	leveldbConf = opt.Options{
 		Compression: opt.SnappyCompression,
 	}
 	leveldbLock sync.Mutex
 	blkDB       *leveldb.DB
-	txDB        *leveldb.DB
 
 	chainVars = expvar.NewMap(mwMinerChain)
 )
-
-// heightToKey converts a height in int32 to a key in bytes.
-func heightToKey(h int32) (key []byte) {
-	key = make([]byte, 4)
-	binary.BigEndian.PutUint32(key, uint32(h))
-	return
-}
-
-// keyWithSymbolToHeight converts a height back from a key(ack/resp/req/block) in bytes.
-// ack key:
-// ['Q', 'A', 'C', 'K', height, hash]
-// resp key:
-// ['R', 'E', 'S', 'P', height, hash]
-// req key:
-// ['R', 'E', 'Q', 'U', height, hash]
-// block key:
-// ['B', 'L', 'C', 'K', height, hash].
-func keyWithSymbolToHeight(k []byte) int32 {
-	if len(k) < 8 {
-		return -1
-	}
-	return int32(binary.BigEndian.Uint32(k[4:]))
-}
 
 // Chain represents a sql-chain.
 type Chain struct {
@@ -120,29 +93,14 @@ type Chain struct {
 	pk *asymmetric.PrivateKey
 	// addr is the AccountAddress generate from public key.
 	addr *proto.AccountAddress
-	// key prefixes
-	metaBlockIndex    []byte
-	metaResponseIndex []byte
-	metaAckIndex      []byte
+	// key prefix
+	metaBlockIndex []byte
 
 	// Atomic counters for stats
 	cachedBlockCount int32
 
 	// Metric vars to collect
 	expVars *expvar.Map
-}
-
-// openLevelDB opens a database that all chains share, unless it is open already.
-func openLevelDB(db **leveldb.DB, file string) (err error) {
-	leveldbLock.Lock()
-	defer leveldbLock.Unlock()
-	if *db != nil {
-		return
-	}
-	if *db, err = leveldb.OpenFile(file, &leveldbConf); err != nil {
-		err = fmt.Errorf("open leveldb %s: %w", file, err)
-	}
-	return
 }
 
 // NewChain creates a new sql-chain struct.
@@ -154,12 +112,15 @@ func NewChain(c *Config) (chain *Chain, err error) {
 func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err error) {
 	le := log.WithField("db", c.DatabaseID)
 
-	// Open LevelDB for block and state
-	if err = openLevelDB(&blkDB, c.ChainFilePrefix+"-block-state.ldb"); err != nil {
-		return
+	// Open LevelDB for the blocks of all chains, unless it is open already
+	blkFile := c.ChainFilePrefix + "-block-state.ldb"
+	leveldbLock.Lock()
+	if blkDB == nil {
+		blkDB, err = leveldb.OpenFile(blkFile, &leveldbConf)
 	}
-	// Open LevelDB for ack/request/response
-	if err = openLevelDB(&txDB, c.ChainFilePrefix+"-ack-req-resp.ldb"); err != nil {
+	leveldbLock.Unlock()
+	if err != nil {
+		err = fmt.Errorf("open leveldb %s: %w", blkFile, err)
 		return
 	}
 
@@ -215,11 +176,9 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		updatePeriod: c.UpdatePeriod,
 		databaseID:   c.DatabaseID,
 
-		pk:                pk,
-		addr:              &addr,
-		metaBlockIndex:    utils.ConcatAll(metaKeyPrefix[:], metaBlockIndex[:]),
-		metaResponseIndex: utils.ConcatAll(metaKeyPrefix[:], metaResponseIndex[:]),
-		metaAckIndex:      utils.ConcatAll(metaKeyPrefix[:], metaAckIndex[:]),
+		pk:             pk,
+		addr:           &addr,
+		metaBlockIndex: utils.ConcatAll(metaKeyPrefix[:], metaBlockIndex[:]),
 
 		expVars: new(expvar.Map).Init(),
 	}
@@ -249,8 +208,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		)
 
 		if err = utils.DecodeMsgPack(v, block); err != nil {
-			err = fmt.Errorf("decoding failed at height %d with key %s: %w",
-				keyWithSymbolToHeight(k), string(k), err)
+			err = fmt.Errorf("decoding failed with key %x: %w", k, err)
 			return
 		}
 		le.WithField("block", block.BlockHash().String()).Debug("loading block from database")
@@ -264,8 +222,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 			chain.rt.setGenesis(block)
 		} else if block.ParentHash().IsEqual(&last.hash) {
 			if err = block.Verify(); err != nil {
-				err = fmt.Errorf("block verification failed at height %d with key %s: %w",
-					keyWithSymbolToHeight(k), string(k), err)
+				err = fmt.Errorf("block verification failed with key %x: %w", k, err)
 				return
 			}
 			parent = last
@@ -308,51 +265,6 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 
 	// update metric
 	chain.updateMetrics()
-
-	// Read queries and rebuild memory index
-	respIter := txDB.NewIterator(util.BytesPrefix(chain.metaResponseIndex), nil)
-	defer respIter.Release()
-	for respIter.Next() {
-		k := respIter.Key()
-		v := respIter.Value()
-		h := keyWithSymbolToHeight(k)
-		var resp = &types.SignedResponseHeader{}
-		if err = utils.DecodeMsgPack(v, resp); err != nil {
-			err = fmt.Errorf("load resp, height %d, index %s: %w", h, string(k), err)
-			return
-		}
-		log.WithFields(log.Fields{
-			"height": h,
-			"header": resp.Hash().String(),
-			"db":     c.DatabaseID,
-		}).Debug("loaded new resp header")
-	}
-	if err = respIter.Error(); err != nil {
-		err = fmt.Errorf("load resp: %w", err)
-		return
-	}
-
-	ackIter := txDB.NewIterator(util.BytesPrefix(chain.metaAckIndex), nil)
-	defer ackIter.Release()
-	for ackIter.Next() {
-		k := ackIter.Key()
-		v := ackIter.Value()
-		h := keyWithSymbolToHeight(k)
-		var ack = &types.SignedAckHeader{}
-		if err = utils.DecodeMsgPack(v, ack); err != nil {
-			err = fmt.Errorf("load ack, height %d, index %s: %w", h, string(k), err)
-			return
-		}
-		log.WithFields(log.Fields{
-			"height": h,
-			"header": ack.Hash().String(),
-			"db":     c.DatabaseID,
-		}).Debug("loaded new ack header")
-	}
-	if err = respIter.Error(); err != nil {
-		err = fmt.Errorf("load ack: %w", err)
-		return
-	}
 
 	return
 }
@@ -441,32 +353,6 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 			}(), head.Head.String()[:8]),
 		"headHeight": c.rt.getHead().Height,
 	}).Info("pushed new block")
-	return
-}
-
-// pushAckedQuery pushes a acknowledged, signed and verified query into the chain.
-func (c *Chain) pushAckedQuery(ack *types.SignedAckHeader) (err error) {
-	log.WithField("db", c.databaseID).Debugf("push ack %s", ack.Hash().String())
-	h := c.rt.getHeightFromTime(ack.GetResponseTimestamp())
-	k := heightToKey(h)
-	var enc *bytes.Buffer
-
-	if enc, err = utils.EncodeMsgPack(ack); err != nil {
-		return
-	}
-
-	tdbKey := utils.ConcatAll(c.metaAckIndex, k, ack.Hash().AsBytes())
-
-	if err = c.register(ack); err != nil {
-		err = fmt.Errorf("register ack %v at height %d: %w", ack.Hash(), h, err)
-		return
-	}
-
-	if err = txDB.Put(tdbKey, enc.Bytes(), nil); err != nil {
-		err = fmt.Errorf("put ack %d %s: %w", h, ack.Hash().String(), err)
-		return
-	}
-
 	return
 }
 
@@ -1031,7 +917,10 @@ func (c *Chain) VerifyAndPushAckedQuery(ack *types.SignedAckHeader) (err error) 
 		return
 	}
 
-	return c.pushAckedQuery(ack)
+	if err = c.register(ack); err != nil {
+		err = fmt.Errorf("register ack %v: %w", ack.Hash(), err)
+	}
+	return
 }
 
 // UpdatePeers updates peer list of the sql-chain.

@@ -511,6 +511,11 @@ func (dbms *DBMS) Query(req *types.Request) (res *types.Response, err error) {
 	var db *Database
 	var exists bool
 
+	// the permission is that of the signee, which is only a claim until the signature is verified
+	if err = req.Verify(); err != nil {
+		return
+	}
+
 	// check permission
 	addr, err := crypto.PubKeyHash(req.Header.Signee)
 	if err != nil {

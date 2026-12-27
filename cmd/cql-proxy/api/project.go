@@ -19,7 +19,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -188,7 +190,10 @@ func CreateProjectTask(ctx context.Context, cfg *config.Config, db *gorp.DbMap, 
 	// wait for projectDB to ready deployed
 	time.Sleep(30 * time.Second)
 
-	_, err = initProjectDB(dbID, key)
+	projectDB, err := initProjectDB(dbID, key)
+	if err == nil {
+		err = projectDB.CreateTables()
+	}
 	if err != nil {
 		err = fmt.Errorf("init project database meta tables failed: %w", err)
 		return
@@ -508,7 +513,12 @@ func updateProjectOAuthConfig(c *gin.Context) {
 	)
 
 	p, poc, err = model.GetProjectOAuthConfig(projectDB, r.Provider)
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrGetProjectConfigFailed)
+		return
+	}
+	if p == nil {
 		// not exists, create
 		if cfg.ClientID == "" || cfg.ClientSecret == "" {
 			abortWithError(c, http.StatusBadRequest, ErrIncompleteOAuthConfig)
@@ -623,6 +633,13 @@ func updateProjectMiscConfig(c *gin.Context) {
 
 	cfg := &r.ProjectMiscConfig
 
+	p, pmc, err := model.GetProjectMiscConfig(projectDB)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrGetProjectConfigFailed)
+		return
+	}
+
 	// alias goes to project config, also set backup to project database
 	if cfg.Alias != "" {
 		// set alias to project database
@@ -635,12 +652,7 @@ func updateProjectMiscConfig(c *gin.Context) {
 	}
 
 	// other goes to config in project database
-	var (
-		p   *model.ProjectConfig
-		pmc *model.ProjectMiscConfig
-	)
-	p, pmc, err = model.GetProjectMiscConfig(projectDB)
-	if err != nil {
+	if p == nil {
 		// not exists, create
 		p, err = model.AddProjectConfig(projectDB, model.ProjectConfigMisc, "", cfg)
 		if err != nil {
@@ -1236,18 +1248,13 @@ func initProjectDB(dbID proto.DatabaseID, key *asymmetric.PrivateKey) (db *gorp.
 		key,
 	)
 
-	tblUser := db.AddTableWithName(model.ProjectUser{}, metaTableUserInfo).
-		SetKeys(true, "ID")
-	tblUser.AddIndex("____idx_user_1", "", []string{"provider", "email"}).SetUnique(true)
-	tblConfig := db.AddTableWithName(model.ProjectConfig{}, metaTableProjectConfig).
-		SetKeys(true, "ID")
-	tblConfig.AddIndex("____idx_config_1", "", []string{"type", "key"}).SetUnique(true)
+	db.AddTableWithName(model.ProjectUser{}, metaTableUserInfo).
+		SetKeys(true, "ID").
+		SetUniqueTogether("provider", "email")
+	db.AddTableWithName(model.ProjectConfig{}, metaTableProjectConfig).
+		SetKeys(true, "ID").
+		SetUniqueTogether("type", "key")
 	db.AddTableWithName(model.Session{}, metaTableSession).SetKeys(false, "ID")
-
-	err = db.CreateTablesIfNotExists()
-
-	// ignore index error
-	_ = db.CreateIndex()
 
 	if log.GetLevel() == log.DebugLevel {
 		db.TraceOn(string(dbID), log.StandardLogger())

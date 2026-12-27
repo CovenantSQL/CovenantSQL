@@ -17,16 +17,20 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-gorp/gorp/v3"
 	. "github.com/smartystreets/goconvey/convey"
 
+	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/proto"
@@ -35,10 +39,11 @@ import (
 
 // signedNode is the block producer and the miner of projects without data. It
 // has the public key of each project and accepts a query if the key belongs to
-// its database, and its argument, if any, is the ID of that database. It reports
-// the query "hang" on hanging and answers it when released.
+// its database, and its argument, if any, is the ID of that database. It counts
+// the queries, reports the query "hang" on hanging and answers it when released.
 type signedNode struct {
 	keys              map[proto.DatabaseID]*asymmetric.PublicKey
+	queries           *atomic.Int32
 	hanging, released chan struct{}
 }
 
@@ -49,6 +54,7 @@ func (signedNode) QuerySQLChainProfile(
 }
 
 func (n signedNode) Query(req *types.Request, _ *types.Response) error {
+	n.queries.Add(1)
 	id := req.Header.DatabaseID
 	if key := n.keys[id]; key == nil || !key.IsEqual(req.Header.Signee) {
 		return errors.New("signed with the key of another project")
@@ -71,6 +77,7 @@ func TestProjectDB(t *testing.T) {
 		keys = map[proto.DatabaseID]*asymmetric.PrivateKey{}
 		node = signedNode{
 			keys:     map[proto.DatabaseID]*asymmetric.PublicKey{},
+			queries:  new(atomic.Int32),
 			hanging:  make(chan struct{}),
 			released: make(chan struct{}),
 		}
@@ -85,9 +92,38 @@ func TestProjectDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	Convey("Opening a project database sends no query", t, func() {
+		_, err := initProjectDB(ids[0], keys[ids[0]])
+		So(err, ShouldBeNil)
+		So(node.queries.Load(), ShouldEqual, 0)
+	})
+
+	Convey("The tables of a project refuse duplicates", t, func() {
+		db, err := initProjectDB(ids[0], keys[ids[0]])
+		So(err, ShouldBeNil)
+		// the node has no database to create them in
+		db.Db, err = sql.Open("sqlite3", filepath.Join(t.TempDir(), "project.db"))
+		So(err, ShouldBeNil)
+		defer db.Db.Close()
+		So(db.CreateTables(), ShouldBeNil)
+
+		add := func() error {
+			_, err := model.AddProjectConfig(db, model.ProjectConfigMisc, "", nil)
+			_, userErr := model.PreRegisterUser(db, "github", "name", "name@example.com")
+			return errors.Join(err, userErr)
+		}
+		So(add(), ShouldBeNil)
+		err = add()
+		So(err, ShouldNotBeNil)
+		So(err.Error(), ShouldContainSubstring, "UNIQUE constraint failed: ____config.type, ____config.key")
+		So(err.Error(), ShouldContainSubstring, "UNIQUE constraint failed: ____user.provider, ____user.email")
+	})
+
 	Convey("Opening a project database for each request leaves nothing open", t, func() {
 		open := func() {
-			_, err := initProjectDB(ids[0], keys[ids[0]])
+			db, err := initProjectDB(ids[0], keys[ids[0]])
+			So(err, ShouldBeNil)
+			_, err = db.Exec(`DELETE FROM "t"`)
 			So(err, ShouldBeNil)
 		}
 

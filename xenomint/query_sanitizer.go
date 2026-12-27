@@ -84,7 +84,7 @@ var (
 	}
 )
 
-func convertQueryAndBuildArgs(pattern string, args []types.NamedArg) (containsDDL bool, p string, ifs []interface{}, err error) {
+func convertQueryAndBuildArgs(pattern string, args []types.NamedArg) (p string, ifs []interface{}, err error) {
 	var statements []sqlparser.Statement
 	if _, statements, err = sqlparser.ParseMultiple(sqlparser.NewStringTokenizer(pattern)); err != nil {
 		err = fmt.Errorf("parse sql failed: %w", err)
@@ -144,7 +144,6 @@ AND name NOT LIKE "sqlite%%"`, name)
 
 		p = query
 	case *sqlparser.DDL:
-		containsDDL = true
 		if stmt.TableSpec != nil {
 			// walk table default values for invalid stateful expressions
 			for _, c := range stmt.TableSpec.Columns {

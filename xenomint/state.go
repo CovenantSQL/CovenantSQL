@@ -92,7 +92,7 @@ func readSingle(
 		args    []interface{}
 	)
 
-	if _, pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
+	if pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
 		return
 	}
 	if rows, err = tx.QueryContext(ctx, pattern, args...); err != nil {
@@ -209,7 +209,7 @@ func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows,
 			args    []interface{}
 			res     sql.Result
 		)
-		if _, pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err == nil {
+		if pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err == nil {
 			res, err = tx.ExecContext(ctx, pattern, args...)
 		}
 		if err != nil {

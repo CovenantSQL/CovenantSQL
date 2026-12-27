@@ -28,6 +28,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
@@ -274,6 +275,57 @@ func TestDBMS(t *testing.T) {
 					So(err, ShouldBeNil)
 					So(queryRes.Header.RowCount, ShouldEqual, 0)
 				})
+			})
+
+			Convey("query should be signed by the user it names", func() {
+				// writes with eventual consistency don't go through kayak, which checks the signature
+				req.Header.Instance.DatabaseID = dbID2
+				req.Header.Instance.ResourceMeta.UseEventualConsistency = true
+				err = req.Sign(privateKey)
+				So(err, ShouldBeNil)
+				err = testRequest(route.DBSDeploy, req, &res)
+				So(err, ShouldBeNil)
+
+				// the user is not the node that sends the queries, as with cql-proxy
+				var user proto.AccountAddress
+				userKey, userPubKey, err := asymmetric.GenSecp256k1KeyPair()
+				So(err, ShouldBeNil)
+				user, err = crypto.PubKeyHash(userPubKey)
+				So(err, ShouldBeNil)
+				err = dbms.UpdatePermission(dbID2, user,
+					&types.PermStat{Permission: types.UserPermissionFromRole(types.ReadWrite), Status: types.Normal})
+				So(err, ShouldBeNil)
+
+				for _, queryType := range []types.QueryType{types.WriteQuery, types.ReadQuery} {
+					// each query is signed by the node first
+					var queries [3]*types.Request
+					for i := range queries {
+						queries[i], err = buildQueryWithDatabaseID(queryType,
+							1, atomic.AddUint64(&seqNo, 1), dbID2, []string{"select 1"})
+						So(err, ShouldBeNil)
+					}
+					var queryRes *types.Response
+
+					// signed by the user
+					err = queries[0].Sign(userKey)
+					So(err, ShouldBeNil)
+					err = testRequest(route.DBSQuery, queries[0], &queryRes)
+					So(err, ShouldBeNil)
+
+					// signed by the node
+					queries[1].Header.Signee = userPubKey
+					err = testRequest(route.DBSQuery, queries[1], &queryRes)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldContainSubstring, verifier.ErrSignatureNotMatch.Error())
+
+					// changed after the user signed it
+					err = queries[2].Sign(userKey)
+					So(err, ShouldBeNil)
+					queries[2].Payload.Queries[0].Pattern = "select 2"
+					err = testRequest(route.DBSQuery, queries[2], &queryRes)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldContainSubstring, verifier.ErrHashValueNotMatch.Error())
+				}
 			})
 
 			// grant invalid permission

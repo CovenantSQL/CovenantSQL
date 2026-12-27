@@ -212,11 +212,6 @@ func (db *Database) UpdatePeers(peers *proto.Peers) (err error) {
 
 // Query defines database query interface.
 func (db *Database) Query(request *types.Request) (response *types.Response, err error) {
-	// Just need to verify signature in db.saveAck
-	//if err = request.Verify(); err != nil {
-	//	return
-	//}
-
 	var (
 		isSlowQuery uint32
 		tmStart     = time.Now()

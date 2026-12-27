@@ -766,7 +766,7 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 		return
 	}
 
-	// Before the replay, which does not undo the queries that it has executed
+	// The replay executes the members of the block without checking them
 	if err = block.VerifyMembers(c.databaseID); err != nil {
 		le.WithError(err).Error("failed to verify block members")
 		return

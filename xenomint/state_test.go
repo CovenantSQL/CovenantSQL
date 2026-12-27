@@ -1246,6 +1246,59 @@ func TestWriteRequest(t *testing.T) {
 				So(queries, ShouldHaveLength, 1)
 			})
 		})
+		for _, c := range []struct {
+			name string
+			last *types.Block
+		}{
+			{"fails", blockOf(request(`INSERT INTO t VALUES (1)`), 3)},
+			{"has no parent", blockOf(request(`INSERT INTO t VALUES (4)`), 4)},
+			{"is not a write", blockOf(buildRequest(types.QueryType(0xff), nil), 3)},
+		} {
+			Convey("A block should change nothing if its last request "+c.name, func() {
+				block := blockOf(request(`INSERT INTO t VALUES (2)`), 2)
+				block.QueryTxs = append(block.QueryTxs, c.last.QueryTxs...)
+				So(follower.ReplayBlock(block), ShouldNotBeNil)
+				_, queries := follower.CommitEx()
+				So(queries, ShouldBeEmpty)
+				unchanged()
+			})
+		}
+		Convey("A refused block should keep the queries executed before it", func() {
+			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			block := blockOf(request(`INSERT INTO t VALUES (3)`), 2)
+			block.QueryTxs = append(block.QueryTxs, blockOf(request(`INSERT INTO t VALUES (4)`), 3).QueryTxs...)
+			refused := &types.Block{QueryTxs: append(block.QueryTxs[:2:2],
+				blockOf(request(`INSERT INTO t VALUES (1)`), 4).QueryTxs...)}
+			So(follower.ReplayBlock(refused), ShouldNotBeNil)
+			So(follower.getSeq(), ShouldEqual, 3)
+			So(read(follower, `SELECT a FROM t`), ShouldResemble, row3)
+			So(follower.ReplayBlock(block), ShouldBeNil)
+			So(follower.getSeq(), ShouldEqual, 4)
+			So(read(follower, `SELECT a FROM t`), ShouldHaveLength, 3)
+		})
+		for _, module := range []string{"fts3", "fts4"} {
+			Convey("A block should have the same effect as its requests on an "+module+" table", func() {
+				const seen = `INSERT INTO r SELECT last_insert_rowid(), changes()`
+				for _, qs := range [][]string{
+					{`CREATE VIRTUAL TABLE f USING ` + module + `(x)`, `CREATE TABLE r (id INT, n INT)`},
+					{`INSERT INTO f VALUES ('one')`}, {`INSERT INTO f VALUES ('two')`}, {seen},
+					{`INSERT INTO f VALUES ('three'), ('four')`}, {seen},
+					{`UPDATE f SET x = 'five' WHERE docid = 1`}, {seen},
+					{`DELETE FROM f WHERE docid = 2`}, {seen},
+					{`INSERT INTO f VALUES ('six')`}, {`INSERT INTO t VALUES (3)`}, {seen},
+					{`INSERT INTO f VALUES ('seven')`, seen, `INSERT INTO f VALUES ('eight')`}, {seen},
+				} {
+					So(write(ctx, qs...), ShouldBeNil)
+				}
+				replicate()
+				for _, q := range []string{`SELECT * FROM f_segdir`, `SELECT * FROM r`} {
+					rows := read(leader, q)
+					So(rows, ShouldNotBeEmpty)
+					So(read(follower, q), ShouldResemble, rows)
+					So(read(replica, q), ShouldResemble, rows)
+				}
+			})
+		}
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

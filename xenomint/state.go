@@ -198,7 +198,10 @@ func (s *State) readTx(
 	return
 }
 
-// execute runs the queries of a write request in tx.
+// execute runs the queries of a write request in tx. It ends with a savepoint, where full-text
+// tables write their buffered terms. Without it they would do that at the commit, which comes after
+// each request on some miners and after a whole block on others, and their shadow tables and
+// last_insert_rowid() would differ.
 func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error) {
 	for i, q := range req.Payload.Queries {
 		var (
@@ -217,6 +220,10 @@ func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows,
 		affectedRows += curAffectedRows
 		lastInsertID, _ = res.LastInsertId()
 	}
+	if _, err = tx.ExecContext(ctx, `SAVEPOINT "request"`); err != nil {
+		return
+	}
+	_, err = tx.ExecContext(ctx, `RELEASE "request"`)
 	return
 }
 
@@ -319,20 +326,30 @@ func (s *State) write(
 }
 
 // ReplayBlock replays the writes of block and skips those that this miner has already executed.
+// The block is one transaction, so a block that is refused leaves the database as it was.
 func (s *State) ReplayBlock(block *types.Block) (err error) {
 	s.Lock()
 	defer s.Unlock()
+	var (
+		tx  *sql.Tx
+		seq = s.getSeq()
+	)
+	if tx, err = s.strg.Writer().Begin(); err != nil {
+		return
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
 	for i, q := range block.QueryTxs {
 		if q.Request.Header.QueryType == types.ReadQuery {
 			continue
 		}
-		lastsp := s.getSeq()
-		if q.Response.ResponseHeader.LogOffset > lastsp {
+		if q.Response.ResponseHeader.LogOffset > seq {
 			err = ErrMissingParent
 			return
 		}
 		// Skip a write that this miner has already executed
-		if q.Response.ResponseHeader.LogOffset < lastsp {
+		if q.Response.ResponseHeader.LogOffset < seq {
 			// TODO(), recover logic after sqlchain forks by multiple write point
 			continue
 		}
@@ -341,15 +358,20 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 			err = fmt.Errorf("replay block at %d: %w", i, ErrInvalidRequest)
 			return
 		}
-		if _, _, err = s.executeRequest(context.Background(), q.Request); err != nil {
+		if _, _, err = execute(context.Background(), tx, q.Request); err != nil {
 			err = fmt.Errorf("replay block at %d: %w", i, err)
 			return
 		}
+		seq += uint64(len(q.Request.Payload.Queries))
+	}
+	if err = tx.Commit(); err != nil {
+		return
 	}
 	// Remove duplicate failed queries from local pool
 	for _, r := range block.FailedReqs {
 		s.pool.removeFailed(r)
 	}
+	s.SetSeq(seq)
 	return
 }
 

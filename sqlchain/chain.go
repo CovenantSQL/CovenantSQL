@@ -1159,7 +1159,7 @@ func (c *Chain) billing(h int32, node *blockNode) (ub *types.UpdateBilling, err 
 				le.WithError(err).Warning("billing fail: user addr")
 				return
 			}
-			if _, ok := minersMap[userAddr][minerAddr]; !ok {
+			if _, ok := minersMap[userAddr]; !ok {
 				minersMap[userAddr] = make(map[proto.AccountAddress]uint64)
 			}
 

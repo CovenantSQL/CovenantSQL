@@ -30,6 +30,7 @@ import (
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
+	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
@@ -261,6 +262,68 @@ func TestProcessBlocksBillingError(t *testing.T) {
 	c.heights <- 1
 	cancel()
 	<-done
+}
+
+func TestBillingFailedRequest(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &Chain{
+		databaseID: testDatabaseID,
+		rt: &runtime{
+			chainInitTime: time.Now(),
+			period:        time.Second,
+			head:          &state{},
+			server:        proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000"),
+			total:         1,
+		},
+	}
+	user, err := newRandomNode(c, true)
+	must(err)
+	minerA, err := newRandomNode(c, true)
+	must(err)
+	addrA, err := crypto.PubKeyHash(minerA.PublicKey)
+	must(err)
+	minerB, err := newRandomNode(c, false)
+	must(err)
+	addrB, err := crypto.PubKeyHash(minerB.PublicKey)
+	must(err)
+
+	// Miner B reports a failed request of the user, then miner A a write that it answered
+	failed, err := user.buildQuery(types.ReadQuery, []types.Query{buildQuery("SELECT * FROM missing")})
+	must(err)
+	older := &types.Block{FailedReqs: []*types.Request{failed}}
+	must(older.PackAndSignBlock(minerB.PrivateKey))
+	write, err := user.buildQuery(types.WriteQuery, []types.Query{buildQuery("INSERT INTO t VALUES (1), (2)")})
+	must(err)
+	newer := &types.Block{QueryTxs: []*types.QueryAsTx{{
+		Request: write,
+		Response: &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
+			ResponseAccount: addrA,
+			AffectedRows:    2,
+		}},
+	}}}
+	newer.SignedHeader.ParentHash = *older.BlockHash()
+	must(newer.PackAndSignBlock(minerA.PrivateKey))
+
+	ub, err := c.billing(2, newBlockNode(2, newer, newBlockNode(1, older, nil)))
+	must(err)
+	if len(ub.Users) != 1 {
+		t.Fatalf("unexpected number of users: %d", len(ub.Users))
+	}
+	if cost := ub.Users[0].Cost; cost != 3 {
+		t.Errorf("unexpected cost: %d", cost)
+	}
+	incomes := make(map[proto.AccountAddress]uint64)
+	for _, m := range ub.Users[0].Miners {
+		incomes[m.Miner] = m.Income
+	}
+	if len(incomes) != 2 || incomes[addrA] != 2 || incomes[addrB] != 1 {
+		t.Errorf("unexpected incomes: %v", incomes)
+	}
 }
 
 func TestMultiChain(t *testing.T) {

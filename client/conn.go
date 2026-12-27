@@ -22,6 +22,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
@@ -115,7 +116,7 @@ func newConn(cfg *Config) (c *conn, err error) {
 		// choose a random follower node
 		if cfg.UseFollower && len(peers.Servers) > 1 {
 			for {
-				node := peers.Servers[randSource.Intn(len(peers.Servers))]
+				node := peers.Servers[rand.IntN(len(peers.Servers))]
 				if node != peers.Leader {
 					var caller rpc.PCaller
 					if cfg.UseDirectRPC {

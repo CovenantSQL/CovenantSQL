@@ -21,7 +21,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,7 +63,6 @@ var (
 	connIDLock          sync.Mutex
 	connIDAvail         []uint64
 	globalSeqNo         uint64
-	randSource          = rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	// DefaultConfigFile is the default path of config file
 	DefaultConfigFile = "~/.cql/config.yaml"
@@ -677,7 +676,7 @@ func allocateConnAndSeq() (connID uint64, seqNo uint64) {
 
 	if len(connIDAvail) == 0 {
 		// generate one
-		connID = randSource.Uint64()
+		connID = rand.Uint64()
 		seqNo = atomic.AddUint64(&globalSeqNo, 1)
 		return
 	}

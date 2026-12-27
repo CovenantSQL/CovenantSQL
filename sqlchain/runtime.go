@@ -306,7 +306,7 @@ func (r *runtime) isMyTurn() (ret bool) {
 	r.stateMutex.Lock()
 	defer r.stateMutex.Unlock()
 
-	if r.total <= 0 {
+	if total <= 0 {
 		ret = false
 	} else {
 		ret = (r.nextTurn%total == index)
@@ -351,17 +351,5 @@ func (r *runtime) goFunc(f func(context.Context)) {
 	go func() {
 		defer r.wg.Done()
 		f(r.ctx)
-	}()
-}
-
-func (r *runtime) goFuncWithTimeout(f func(ctx context.Context), timeout time.Duration) {
-	r.wg.Add(1)
-	go func() {
-		var ctx, ccl = context.WithTimeout(r.ctx, timeout)
-		defer func() {
-			r.wg.Done()
-			ccl()
-		}()
-		f(ctx)
 	}()
 }

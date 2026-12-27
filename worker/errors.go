@@ -27,6 +27,8 @@ var (
 	ErrAlreadyExists = errors.New("database instance already exists")
 	// ErrNotExists defines errors on manipulating a non-exists database instance.
 	ErrNotExists = errors.New("database instance not exists")
+	// ErrNotCaughtUp indicates that the database still has to fetch blocks that this node has missed.
+	ErrNotCaughtUp = errors.New("database instance has not caught up yet")
 	// ErrInvalidDBConfig defines errors on received invalid db config from block producer.
 	ErrInvalidDBConfig = errors.New("invalid database configuration")
 	// ErrSpaceLimitExceeded defines errors on disk space exceeding limit.

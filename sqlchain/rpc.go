@@ -26,16 +26,6 @@ type ChainRPCService struct {
 	chain *Chain
 }
 
-// AdviseNewBlockReq defines a request of the AdviseNewBlock RPC method.
-type AdviseNewBlockReq struct {
-	Block *types.Block
-	Count int32
-}
-
-// AdviseNewBlockResp defines a response of the AdviseNewBlock RPC method.
-type AdviseNewBlockResp struct {
-}
-
 // FetchBlockReq defines a request of the FetchBlock RPC method.
 type FetchBlockReq struct {
 	Height int32
@@ -43,21 +33,15 @@ type FetchBlockReq struct {
 
 // FetchBlockResp defines a response of the FetchBlock RPC method.
 type FetchBlockResp struct {
-	Height int32
-	Block  *types.Block
-}
+	Block *types.Block
 
-// AdviseNewBlock takes a new block from caller, which must be a peer of the sql-chain.
-func (s *ChainRPCService) AdviseNewBlock(
-	caller proto.NodeID, req *AdviseNewBlockReq, resp *AdviseNewBlockResp) (err error) {
-	if _, found := s.chain.rt.getPeers().Find(caller); !found {
-		return ErrNotPeer
-	}
-	if req.Block == nil {
-		return ErrNilBlock
-	}
-	s.chain.blocks <- req.Block
-	return
+	// NextTurn is the next turn of the peer, or the one after its first block above the requested
+	// height. The peer has settled all turns before NextTurn-1, and has no block from the requested
+	// height up to there, except for Block. If NextTurn-1 was its own turn, it has made no other block
+	// in it.
+	NextTurn int32
+	// Producing tells whether the peer is making the block of its next turn.
+	Producing bool
 }
 
 // FetchBlock fetches a known block for caller, which must be a peer of the sql-chain.
@@ -66,10 +50,17 @@ func (s *ChainRPCService) FetchBlock(
 	if _, found := s.chain.rt.getPeers().Find(caller); !found {
 		return ErrNotPeer
 	}
-	resp.Height = req.Height
-	resp.Block, err = s.chain.FetchBlock(req.Height)
-	if err == nil && resp.Block == nil {
-		resp.Height = s.chain.getCurrentHeight()
+	// In this order, because a block is pushed before its turn ends
+	resp.NextTurn = s.chain.rt.getNextTurn()
+	resp.Producing = s.chain.producing.Load()
+	if !s.chain.caughtUp.Load() {
+		// This node may have made a block in its last turn and lost it with its data. It knows
+		// better once it has asked the others.
+		resp.NextTurn--
 	}
+	for n := s.chain.rt.getHead().node; n != nil && n.height > req.Height; n = n.parent {
+		resp.NextTurn = n.height + 1
+	}
+	resp.Block, err = s.chain.FetchBlock(req.Height)
 	return
 }

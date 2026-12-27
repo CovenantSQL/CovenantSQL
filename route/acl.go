@@ -81,8 +81,6 @@ const (
 	DBSObserverFetchBlock
 	// DBCCall is used by Miner for data consistency
 	DBCCall
-	// SQLCAdviseNewBlock is used by sqlchain to advise new block between adjacent node
-	SQLCAdviseNewBlock
 	// SQLCFetchBlock is used by sqlchain to fetch block from adjacent nodes
 	SQLCFetchBlock
 	// SQLCSignBilling is used by sqlchain to response billing signature for periodic billing request
@@ -154,8 +152,6 @@ func (s RemoteFunc) String() string {
 		return "DBS.ObserverFetchBlock"
 	case DBCCall:
 		return "DBC.Call"
-	case SQLCAdviseNewBlock:
-		return "SQLC.AdviseNewBlock"
 	case SQLCFetchBlock:
 		return "SQLC.FetchBlock"
 	case SQLCSignBilling:

@@ -47,20 +47,6 @@ func (s *MuxService) unregister(id proto.DatabaseID) {
 	s.serviceMap.Delete(id)
 }
 
-// MuxAdviseNewBlockReq defines a request of the AdviseNewBlock RPC method.
-type MuxAdviseNewBlockReq struct {
-	proto.Envelope
-	proto.DatabaseID
-	AdviseNewBlockReq
-}
-
-// MuxAdviseNewBlockResp defines a response of the AdviseNewBlock RPC method.
-type MuxAdviseNewBlockResp struct {
-	proto.Envelope
-	proto.DatabaseID
-	AdviseNewBlockResp
-}
-
 // MuxFetchBlockReq defines a request of the FetchBlock RPC method.
 type MuxFetchBlockReq struct {
 	proto.Envelope
@@ -73,18 +59,6 @@ type MuxFetchBlockResp struct {
 	proto.Envelope
 	proto.DatabaseID
 	FetchBlockResp
-}
-
-// AdviseNewBlock is the RPC method to advise a new produced block to the target server.
-func (s *MuxService) AdviseNewBlock(req *MuxAdviseNewBlockReq, resp *MuxAdviseNewBlockResp) error {
-	if v, ok := s.serviceMap.Load(req.DatabaseID); ok {
-		resp.Envelope = req.Envelope
-		resp.DatabaseID = req.DatabaseID
-		return v.(*ChainRPCService).AdviseNewBlock(
-			req.GetNodeID().ToNodeID(), &req.AdviseNewBlockReq, &resp.AdviseNewBlockResp)
-	}
-
-	return ErrUnknownMuxRequest
 }
 
 // FetchBlock is the RPC method to fetch a known block from the target server.

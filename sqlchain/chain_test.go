@@ -18,7 +18,6 @@ package sqlchain
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -32,6 +31,7 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 	"github.com/syndtr/goleveldb/leveldb"
 
+	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
 	"github.com/CovenantSQL/CovenantSQL/crypto"
@@ -148,26 +148,22 @@ func TestCheckAndPushNewBlockSigner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error occurred: %v", err)
 	}
-	pk, err := kms.GetLocalPrivateKey()
-	if err != nil {
-		t.Fatalf("error occurred: %v", err)
-	}
 	forger, _, err := asymmetric.GenSecp256k1KeyPair()
 	if err != nil {
 		t.Fatalf("error occurred: %v", err)
 	}
 	parent := hash.THashH([]byte("parent"))
-	c := &Chain{pk: pk, rt: &runtime{
-		chainInitTime: time.Now().Add(-time.Minute),
-		period:        time.Second,
-		nextTurn:      2, // the turn of peers.Servers[1]
-		head:          &state{Head: parent},
-		peers:         peers,
-		server:        peers.Servers[0],
+	c := &Chain{rt: &runtime{
+		period: time.Minute,
+		head:   &state{Head: parent},
+		peers:  peers,
+		server: peers.Servers[0],
 	}}
 
-	// Blocks signed by another key on behalf of this node and of the peer whose turn it is
-	for _, producer := range peers.Servers {
+	// Blocks signed by another key on behalf of this node and of the other peer, each in its turn
+	for i, producer := range peers.Servers {
+		c.rt.chainInitTime = time.Now().Add(-time.Duration(i+2) * time.Minute)
+		c.rt.nextTurn = int32(i + 3)
 		block := &types.Block{SignedHeader: types.SignedHeader{Header: types.Header{
 			Producer: producer, ParentHash: parent, Timestamp: time.Now().UTC(),
 		}}}
@@ -260,6 +256,10 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	otherDatabase := request(types.WriteQuery, "INSERT INTO t VALUES (4)")
 	otherDatabase.Header.DatabaseID = testDatabaseID
 	must(otherDatabase.Sign(user.PrivateKey))
+	// The producer made this block in its next turn
+	otherTurn := newBlock(create)
+	otherTurn.SignedHeader.Timestamp = otherTurn.Timestamp().Add(2 * testPeriod)
+	must(otherTurn.PackAndSignBlock(pk))
 
 	for _, test := range []struct {
 		name  string
@@ -269,6 +269,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		{"a changed write", changed, types.ErrMerkleRootVerification},
 		{"an unsigned write", newBlock(create, insert, unsigned), verifier.ErrSignatureNotMatch},
 		{"a write for another database", newBlock(create, insert, otherDatabase), types.ErrDatabaseNotMatch},
+		{"the time of another turn", otherTurn, ErrInvalidBlock},
 	} {
 		if err = c.CheckAndPushNewBlock(test.block); !errors.Is(err, test.err) {
 			t.Errorf("unexpected error for a block with %s: %v", test.name, err)
@@ -278,20 +279,24 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	}
 
 	// A client sent the same write twice
-	if err = c.CheckAndPushNewBlock(newBlock(create, insert, insert)); err != nil {
+	valid := newBlock(create, insert, insert)
+	if err = c.CheckAndPushNewBlock(valid); err != nil {
 		t.Errorf("unexpected error for a valid block: %v", err)
+	}
+	c.rt.SetNextTurn(3)
+	if err = c.CheckAndPushNewBlock(valid); err != ErrInvalidBlock {
+		t.Errorf("unexpected error for the head as the block of a later turn: %v", err)
 	}
 	expectRows("SELECT v FROM t", "[{[1]} {[1]}]")
 }
 
-func TestProcessBlocksBillingError(t *testing.T) {
+func TestBillError(t *testing.T) {
 	// The head block has a request without a signee, which billing cannot charge
 	block := &types.Block{QueryTxs: []*types.QueryAsTx{{
 		Request:  &types.Request{},
 		Response: &types.SignedResponseHeader{},
 	}}}
 	c := &Chain{
-		heights:      make(chan int32),
 		updatePeriod: 1,
 		addr:         &proto.AccountAddress{},
 		rt: &runtime{
@@ -302,16 +307,8 @@ func TestProcessBlocksBillingError(t *testing.T) {
 			total:         1,
 		},
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.processBlocks(ctx)
-	}()
 	// Height 1 is a billing height in the turn of this node
-	c.heights <- 1
-	cancel()
-	<-done
+	c.bill(1)
 }
 
 func TestBillingFailedRequest(t *testing.T) {
@@ -376,8 +373,10 @@ func TestBillingFailedRequest(t *testing.T) {
 	}
 }
 
-func TestMultiChain(t *testing.T) {
-	//log.SetLevel(log.InfoLevel)
+// newTestChains creates the chains of num peers, each with its own RPC server, which find each other.
+// It does not start them.
+func newTestChains(t *testing.T, databaseID proto.DatabaseID, num int) []*chainParams {
+	t.Helper()
 	// Create genesis block
 	genesis, err := createRandomBlock(genesisHash, true)
 
@@ -385,8 +384,8 @@ func TestMultiChain(t *testing.T) {
 		t.Fatalf("error occurred: %v", err)
 	}
 
-	// Create peer list: `testPeersNumber` miners + 1 block producer
-	nis, peers, err := createTestPeers(testPeersNumber + 1)
+	// Create peer list: num miners + 1 block producer
+	nis, peers, err := createTestPeers(num + 1)
 
 	if err != nil {
 		t.Fatalf("error occurred: %v", err)
@@ -399,16 +398,16 @@ func TestMultiChain(t *testing.T) {
 	// Create config info from created nodes
 	bpinfo := &conf.BPInfo{
 		PublicKey: testPubKey,
-		NodeID:    peers.Servers[testPeersNumber],
-		Nonce:     nis[testPeersNumber].Nonce,
+		NodeID:    peers.Servers[num],
+		Nonce:     nis[num].Nonce,
 	}
-	knownnodes := make([]proto.Node, 0, testPeersNumber+1)
+	knownnodes := make([]proto.Node, 0, num+1)
 
 	for i, v := range peers.Servers {
 		knownnodes = append(knownnodes, proto.Node{
 			ID: v,
 			Role: func() proto.ServerRole {
-				if i < testPeersNumber {
+				if i < num {
 					return proto.Miner
 				}
 				return proto.Leader
@@ -420,10 +419,10 @@ func TestMultiChain(t *testing.T) {
 	}
 
 	// Rip BP from peer list
-	peers.Servers = peers.Servers[:testPeersNumber]
+	peers.Servers = peers.Servers[:num]
 
 	// Create sql-chain instances
-	chains := make([]*chainParams, testPeersNumber)
+	chains := make([]*chainParams, num)
 
 	for i := range chains {
 		// Combine data file path
@@ -437,7 +436,7 @@ func TestMultiChain(t *testing.T) {
 		}
 
 		go server.Serve()
-		defer server.Stop()
+		t.Cleanup(server.Stop)
 
 		// Create multiplexing service from RPC server
 		mux, err := NewMuxService(route.SQLChainRPCName, server)
@@ -448,7 +447,7 @@ func TestMultiChain(t *testing.T) {
 
 		// Create chain instance
 		config := &Config{
-			DatabaseID:      testDatabaseID,
+			DatabaseID:      databaseID,
 			ChainFilePrefix: dbfile,
 			DataFile:        dbfile,
 			Genesis:         genesis,
@@ -481,14 +480,14 @@ func TestMultiChain(t *testing.T) {
 	bpsvr := rpc.NewServer()
 
 	if err = bpsvr.InitRPCServer("127.0.0.1:0", testPrivKeyFile, testMasterKey); err != nil {
-		return
+		t.Fatalf("error occurred: %v", err)
 	}
 
 	go bpsvr.Serve()
-	defer bpsvr.Stop()
+	t.Cleanup(bpsvr.Stop)
 
 	// Create global config and initialize route table
-	knownnodes[testPeersNumber].Addr = bpsvr.Listener.Addr().String()
+	knownnodes[num].Addr = bpsvr.Listener.Addr().String()
 
 	for i, v := range chains {
 		knownnodes[i].Addr = v.server.Listener.Addr().String()
@@ -521,6 +520,9 @@ func TestMultiChain(t *testing.T) {
 		KnownNodes: knownnodes,
 	}
 
+	// The nodes are the same in every test, but not their servers
+	_ = rpc.GetSessionPoolInstance().Close()
+
 	// Start BP
 	if dht, err := route.NewDHTService(testDHTStoreFile, new(consistent.KMSStorage), true); err != nil {
 		t.Fatalf("error occurred: %v", err)
@@ -545,6 +547,12 @@ func TestMultiChain(t *testing.T) {
 			t.Fatalf("error occurred: %v", err)
 		}
 	}
+	return chains
+}
+
+func TestMultiChain(t *testing.T) {
+	//log.SetLevel(log.InfoLevel)
+	chains := newTestChains(t, testDatabaseID, testPeersNumber)
 
 	// Test chain data reloading before exit
 	for _, v := range chains {
@@ -560,9 +568,7 @@ func TestMultiChain(t *testing.T) {
 
 	// Start all chain instances
 	for _, v := range chains {
-		if err = v.chain.Start(); err != nil {
-			t.Fatalf("error occurred: %v", err)
-		}
+		v.chain.Start(func() {})
 		defer func(c *Chain) {
 			// Stop chain main process before exit
 			_ = c.Stop()
@@ -668,4 +674,472 @@ func TestMultiChain(t *testing.T) {
 	}
 
 	time.Sleep(time.Duration(testPeriodNumber) * testPeriod)
+}
+
+// waitFor polls cond until it holds, and fails the test when that takes too long.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * testPeriod); !cond(); time.Sleep(testTick / 10) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
+}
+
+// TestSlowProducer checks that the chain does not fork if a producer needs longer for its block than
+// its turn lasts.
+func TestSlowProducer(t *testing.T) {
+	const num = 3
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), num)
+	for _, v := range chains {
+		v.chain.Start(func() {})
+		t.Cleanup(func() { _ = v.chain.Stop() })
+	}
+	slow, next := chains[0].chain, chains[1].chain
+	height := func() int32 { return slow.rt.getHeightFromTime(slow.rt.now()) }
+	// turnAfter returns the first turn of a peer after the current one
+	turnAfter := func(index int32) int32 {
+		h := height() + 1
+		return h + (index-h%num+num)%num
+	}
+	request := func(c *Chain) *types.Request {
+		user, err := newRandomNode(c, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := user.buildQuery(types.ReadQuery, []types.Query{buildQuery("SELECT 1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	// The slow producer takes this query into its block, but has to wait for the response
+	slowReq := request(slow)
+	tracker, resp, err := slow.st.Query(slowReq, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := turnAfter(0)
+	waitFor(t, "the turn of the slow producer", func() bool { return height() >= turn })
+	// The next producer has something for a block as well
+	nextReq := request(next)
+	if _, err = next.Query(nextReq, true); err != nil {
+		t.Fatal(err)
+	}
+	turn = turnAfter(1)
+	waitFor(t, "the end of the next turn", func() bool { return height() > turn })
+	if err = resp.BuildHash(); err != nil {
+		t.Fatal(err)
+	}
+	tracker.UpdateResp(resp)
+
+	for i, v := range chains {
+		waitFor(t, fmt.Sprintf("both blocks on chain %d", i), func() bool {
+			found := make(map[hash.Hash]bool)
+			for n := v.chain.rt.getHead().node; n != nil; n = n.parent {
+				b, err := v.chain.fetchBlockByIndexKey(n.indexKey())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, q := range b.QueryTxs {
+					found[q.Request.Header.Hash()] = true
+				}
+			}
+			return found[slowReq.Header.Hash()] && found[nextReq.Header.Hash()]
+		})
+	}
+}
+
+// stopClock lets the clock of c stand in the given turn, which must happen before c starts.
+func stopClock(c *Chain, turn int32) {
+	c.rt.period = time.Hour
+	c.rt.updateTime(c.rt.chainInitTime.Add(time.Duration(turn)*time.Hour + time.Minute))
+}
+
+// query runs a query of a new user on c.
+func query(t *testing.T, c *Chain, qt types.QueryType, patterns ...string) *types.Response {
+	t.Helper()
+	user, err := newRandomNode(c, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := make([]types.Query, len(patterns))
+	for i, pattern := range patterns {
+		queries[i] = buildQuery(pattern)
+	}
+	req, err := user.buildQuery(qt, queries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Query(req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// TestLateBlock checks that a peer takes the block of a producer that has told it before, in the same
+// turn, that it has none.
+func TestLateBlock(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	other, producer := chains[0].chain, chains[1].chain
+	settled := make(chan struct{}, 2)
+	for _, v := range []*Chain{producer, other} {
+		stopClock(v, 1)
+		v.Start(func() { settled <- struct{}{} })
+	}
+	for _, v := range chains {
+		t.Cleanup(func() { _ = v.chain.Stop() })
+	}
+	<-settled
+	<-settled
+	query(t, producer, types.ReadQuery, "SELECT 1")
+	if err := producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the late block", func() bool { return other.rt.getHead().Head == producer.rt.getHead().Head })
+}
+
+// TestStartAfterBlock checks that a peer runs no new write before those in the blocks of the turns that
+// have begun, also if the last one begins while the peer waits for an answer.
+func TestStartAfterBlock(t *testing.T) {
+	const create = "CREATE TABLE IF NOT EXISTS t (v INT)"
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	starting, silent, producer := chains[0].chain, chains[1].chain, chains[2].chain
+	for i, v := range []*Chain{starting, silent, producer} {
+		stopClock(v, max(1, int32(i)))
+		t.Cleanup(func() { _ = v.Stop() })
+	}
+	// There was no block in turn 1, and the producer has made that of turn 2
+	silent.rt.startService(silent)
+	silent.rt.SetNextTurn(2)
+	silent.caughtUp.Store(true)
+	producer.rt.startService(producer)
+	query(t, producer, types.WriteQuery, create, "INSERT INTO t VALUES (1)")
+	if err := producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	silent.rt.peersMutex.Lock() // holds up its answer
+	started := make(chan struct{})
+	starting.Start(func() {
+		query(t, starting, types.WriteQuery, create, "INSERT INTO t VALUES (2)")
+		close(started)
+	})
+	starting.rt.updateTime(starting.rt.now().Add(time.Hour))
+	silent.rt.peersMutex.Unlock()
+	<-started
+	waitFor(t, "the block", func() bool { return starting.rt.getHead().Height == 2 })
+	rows := fmt.Sprint(query(t, starting, types.ReadQuery, "SELECT v FROM t").Payload.Rows)
+	if rows != "[{[1]} {[2]}]" {
+		t.Errorf("unexpected rows: %s", rows)
+	}
+}
+
+// heldPeer is a peer that holds up its answers.
+type heldPeer struct {
+	called, release chan struct{}
+	billings        chan *types.UpdateBilling
+}
+
+// newHeldPeer starts a heldPeer in place of the given node.
+func newHeldPeer(t *testing.T, id proto.NodeID, service string) *heldPeer {
+	t.Helper()
+	p := &heldPeer{
+		called:   make(chan struct{}),
+		release:  make(chan struct{}),
+		billings: make(chan *types.UpdateBilling, 2),
+	}
+	server := rpc.NewServer()
+	if err := server.InitRPCServer("127.0.0.1:0", testPrivKeyFile, testMasterKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.RegisterService(service, p); err != nil {
+		t.Fatal(err)
+	}
+	go server.Serve()
+	t.Cleanup(server.Stop)
+	if err := route.SetNodeAddrCache(id.ToRawNodeID(), server.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func (p *heldPeer) hold() error {
+	select {
+	case p.called <- struct{}{}:
+	case <-p.release:
+	}
+	<-p.release
+	return nil
+}
+
+// FetchBlock is called by sql-chains.
+func (p *heldPeer) FetchBlock(*MuxFetchBlockReq, *MuxFetchBlockResp) error { return p.hold() }
+
+// NextAccountNonce is called for a billing.
+func (p *heldPeer) NextAccountNonce(*types.NextAccountNonceReq, *types.NextAccountNonceResp) error {
+	return p.hold()
+}
+
+// AddTx takes a billing.
+func (p *heldPeer) AddTx(req *types.AddTxReq, _ *types.AddTxResp) error {
+	p.billings <- req.Tx.(*interfaces.TransactionWrapper).Unwrap().(*types.UpdateBilling)
+	return nil
+}
+
+// TestBillOnce checks that a turn sends the billing up to the turn before, and that the next billing
+// does not wait for it.
+func TestBillOnce(t *testing.T) {
+	c := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 1)[0].chain
+	bp := newHeldPeer(t, conf.GConf.BP.NodeID, route.BlockProducerRPCName)
+	rpc.SetCurrentBP(conf.GConf.BP.NodeID)
+	t.Cleanup(func() { rpc.SetCurrentBP("") })
+	c.updatePeriod = 1
+	stopClock(c, 5)
+	c.rt.SetNextTurn(5)
+	c.runCurrentTurn()
+	<-bp.called
+	left := make(chan struct{})
+	go func() {
+		c.bill(5)
+		close(left)
+	}()
+	select {
+	case <-left:
+	case <-time.After(testPeriod):
+		t.Error("a second billing runs")
+	}
+	close(bp.release)
+	if to := (<-bp.billings).Range.To; to != 4 {
+		t.Errorf("unexpected end of the billing: %d", to)
+	}
+	<-left
+	_ = c.Stop()
+}
+
+// TestSilentPeer checks that neither Start nor Stop waits for a peer that does not answer a call.
+func TestSilentPeer(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	c := chains[0].chain
+	silent := newHeldPeer(t, chains[1].config.Server, route.SQLChainRPCName)
+	stopClock(c, 1)
+	stopped := make(chan struct{})
+	go func() {
+		c.Start(func() { t.Error("caught up without an answer") })
+		<-silent.called
+		_ = c.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * testPeriod):
+		t.Error("timeout waiting for Start and Stop")
+	}
+	close(silent.release)
+	<-stopped
+}
+
+// TestLostBlock checks that a peer that has lost its data runs the writes in its own blocks again, and
+// that the next producer does not go on without such a block meanwhile.
+func TestLostBlock(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	other, producer, next := chains[0].chain, chains[1].chain, chains[2].chain
+	config := *chains[1].config
+	config.DataFile += "-empty"
+	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []*Chain{other, producer, restarted} {
+		stopClock(v, 1)
+	}
+	producer.rt.startService(producer)
+	query(t, producer, types.WriteQuery, "CREATE TABLE t (v INT)", "INSERT INTO t VALUES (1)")
+	if err = producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	other.Start(func() {})
+	t.Cleanup(func() { _ = other.Stop() })
+	waitFor(t, "the block", func() bool { return other.rt.getHead().Height == 1 })
+	_ = producer.Stop()
+
+	// The producer runs its turn again, but has not asked the others yet
+	restarted.rt.startService(restarted)
+	restarted.runCurrentTurn()
+	stopClock(next, 2)
+	t.Cleanup(func() { _ = next.Stop() })
+	next.rt.startService(next)
+	next.runCurrentTurn()
+	if settled, err := next.settleTurn(); !settled || err != nil || next.rt.getHead().Height != 1 {
+		t.Errorf("settled = %v, err = %v, head = %d", settled, err, next.rt.getHead().Height)
+	}
+
+	started := make(chan struct{})
+	restarted.Start(func() { close(started) })
+	t.Cleanup(func() { _ = restarted.Stop() })
+	<-started
+	rows := fmt.Sprint(query(t, restarted, types.ReadQuery, "SELECT v FROM t").Payload.Rows)
+	if rows != "[{[1]}]" {
+		t.Errorf("unexpected rows: %s", rows)
+	}
+}
+
+// TestExpiredAfterStart checks that a chain that starts with the block of the present turn, so that it
+// has no turn to run, does not take the response to an expired query.
+func TestExpiredAfterStart(t *testing.T) {
+	turn := testQueryTTL + 2
+	p := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 1)[0]
+	stopClock(p.chain, turn)
+	query(t, p.chain, types.ReadQuery, "SELECT 1")
+	if err := p.chain.produceBlock(p.chain.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.chain.Stop()
+
+	p.config.Period = time.Hour
+	c, err := NewChain(p.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Stop() })
+	stopClock(c, turn)
+	expired := &types.SignedResponseHeader{}
+	expired.Request.Timestamp = c.rt.chainInitTime
+	started := make(chan struct{})
+	c.Start(func() {
+		err = c.AddResponse(expired)
+		close(started)
+	})
+	<-started
+	if !errors.Is(err, ErrQueryExpired) {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// TestSettleTurn asks two peers in different states for the block of height 3.
+func TestSettleTurn(t *testing.T) {
+	const period = time.Hour
+	type peer struct {
+		absent, down bool // does not know the chain, refuses the call
+		nextTurn     int32
+		producing    bool
+		starting     bool    // has not caught up
+		blocks       []int32 // of the producer
+		synced       bool    // has the blocks of the producer
+	}
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	for _, v := range chains {
+		t.Cleanup(func() { _ = v.chain.Stop() })
+	}
+	genesis := chains[0].chain.rt.getHead()
+	c := chains[2].chain
+	for _, test := range []struct {
+		name            string
+		current         int32
+		producer, other peer
+		settled         bool
+		err             bool
+		nextTurn, head  int32
+	}{
+		{name: "the producer has no block", current: 3, settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 4}, other: peer{nextTurn: 4}},
+		{name: "the producer has not begun", current: 3, nextTurn: 4,
+			producer: peer{nextTurn: 3}, other: peer{nextTurn: 4}},
+		{name: "the producer has not begun when its turn is over", current: 4, settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 3}, other: peer{nextTurn: 4}},
+		{name: "the producer is not done when its turn is over", current: 9, nextTurn: 4,
+			producer: peer{nextTurn: 3, producing: true}, other: peer{nextTurn: 4}},
+		{name: "the producer is behind", current: 4, settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 1}, other: peer{nextTurn: 4}},
+		{name: "the producer does not know the chain", current: 9, err: true, nextTurn: 4,
+			producer: peer{absent: true}, other: peer{nextTurn: 4}},
+		{name: "the producer does not know the chain, and the other peer knows that it had no block",
+			current: 9, settled: true, err: true, nextTurn: 4,
+			producer: peer{absent: true}, other: peer{nextTurn: 5}},
+		{name: "the producer is behind, and the other peer does not know the chain", current: 9,
+			err: true, nextTurn: 4,
+			producer: peer{nextTurn: 1}, other: peer{absent: true}},
+		{name: "the producer is down", current: 9, err: true, nextTurn: 4,
+			producer: peer{down: true}, other: peer{nextTurn: 4}},
+		{name: "the producer is down, and the other peer knows that it had no block", current: 9,
+			settled: true, err: true, nextTurn: 4,
+			producer: peer{down: true}, other: peer{nextTurn: 5}},
+		{name: "the producer is down, and the other peer has the block", current: 9,
+			settled: true, err: true, nextTurn: 4, head: 3,
+			producer: peer{down: true, blocks: []int32{3}}, other: peer{nextTurn: 4, synced: true}},
+		{name: "the producer has no block, and the other peer is down", current: 9,
+			settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 4}, other: peer{down: true}},
+		{name: "the producer is behind, and the other peer is down", current: 9, err: true, nextTurn: 4,
+			producer: peer{nextTurn: 1}, other: peer{down: true}},
+		{name: "the producer may have lost its block, and the other peer is down", current: 9,
+			err: true, nextTurn: 4,
+			producer: peer{nextTurn: 4, starting: true}, other: peer{down: true}},
+		{name: "the producer may have lost its block, and the other peer has none", current: 9,
+			settled: true, nextTurn: 9,
+			producer: peer{nextTurn: 4, starting: true}, other: peer{nextTurn: 4}},
+		{name: "the producer has asked the others", current: 9, settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 5, starting: true}, other: peer{down: true}},
+		{name: "the producer has the block", current: 9, settled: true, nextTurn: 4, head: 3,
+			producer: peer{nextTurn: 3, producing: true, blocks: []int32{3}}, other: peer{down: true}},
+		{name: "the producer has a block that does not fit", current: 3, nextTurn: 4,
+			producer: peer{nextTurn: 4, blocks: []int32{0, 3}}, other: peer{nextTurn: 4}},
+		{name: "the producer has a block that does not fit when its turn is over", current: 4,
+			settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 4, blocks: []int32{0, 3}}, other: peer{nextTurn: 4}},
+		{name: "the other peer is ahead", current: 9, settled: true, err: true, nextTurn: 8,
+			producer: peer{down: true}, other: peer{nextTurn: 9}},
+		{name: "the other peer is ahead and has a block", current: 9, settled: true, err: true, nextTurn: 6,
+			producer: peer{down: true, blocks: []int32{6}}, other: peer{nextTurn: 9, synced: true}},
+		{name: "all peers are behind", current: 9, settled: true, nextTurn: 9,
+			producer: peer{nextTurn: 3}, other: peer{nextTurn: 1}},
+		{name: "the other peer is not done with a later turn", current: 9, settled: true, nextTurn: 4,
+			producer: peer{nextTurn: 1}, other: peer{nextTurn: 4, producing: true}},
+	} {
+		for _, v := range chains {
+			v.chain.rt.period = period
+			v.chain.rt.setHead(genesis)
+		}
+		for i, p := range []peer{test.producer, test.other} {
+			v := chains[i]
+			v.chain.rt.stopService(v.config.DatabaseID)
+			if !p.absent {
+				v.chain.rt.startService(v.chain)
+			}
+			v.chain.rt.peers = v.config.Peers
+			for _, h := range p.blocks {
+				user, err := newRandomNode(v.chain, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = user.query(types.ReadQuery, []types.Query{buildQuery("SELECT 1")}, false); err != nil {
+					t.Fatal(err)
+				}
+				at := v.chain.rt.chainInitTime.Add(time.Duration(h)*period + time.Minute)
+				if err = v.chain.produceBlock(at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if p.synced {
+				v.chain.rt.setHead(chains[0].chain.rt.getHead())
+			}
+			if p.down {
+				v.chain.rt.peers = &proto.Peers{} // makes it refuse the call
+			}
+			v.chain.rt.SetNextTurn(p.nextTurn)
+			v.chain.producing.Store(p.producing)
+			v.chain.caughtUp.Store(!p.starting)
+		}
+		c.rt.SetNextTurn(4)
+		c.rt.updateTime(c.rt.chainInitTime.Add(time.Duration(test.current)*period + time.Minute))
+
+		settled, err := c.settleTurn()
+		if settled != test.settled || (err != nil) != test.err {
+			t.Errorf("%s: settled = %v, err = %v", test.name, settled, err)
+		}
+		if next, head := c.rt.getNextTurn(), c.rt.getHead().Height; next != test.nextTurn || head != test.head {
+			t.Errorf("%s: next turn = %d, head = %d", test.name, next, head)
+		}
+	}
 }

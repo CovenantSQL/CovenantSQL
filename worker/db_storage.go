@@ -110,6 +110,15 @@ func (db *Database) Commit(rawReq interface{}, isLeader bool) (result interface{
 		return
 	}
 
+	// a follower that missed a log fetches it from the leader and does not run Check on it
+	if err = req.Verify(); err != nil {
+		return
+	}
+	if req.Header.DatabaseID != db.dbID {
+		err = fmt.Errorf("request for database %s: %w", req.Header.DatabaseID, ErrInvalidRequest)
+		return
+	}
+
 	// reset context, commit should never be canceled
 	req.SetContext(context.Background())
 

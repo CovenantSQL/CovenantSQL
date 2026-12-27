@@ -64,6 +64,7 @@ func (i *multiAckIndex) register(ack *types.SignedAckHeader) (err error) {
 	}
 	if resp.Hash() != ack.GetResponseHash() {
 		err = fmt.Errorf("register key %s <-- ack %s: %w", &key, ack.Hash(), ErrResponseSeqNotMatch)
+		return
 	}
 	delete(i.respIndex, key)
 	i.ackIndex[key] = ack

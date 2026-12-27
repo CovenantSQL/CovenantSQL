@@ -22,6 +22,7 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 
+	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
@@ -55,6 +56,18 @@ func TestAckIndex(t *testing.T) {
 			So(err, ShouldBeNil)
 			err = ai.remove(0, ack)
 			So(err, ShouldBeNil)
+		})
+		Convey("An ack of another response should be refused and change nothing", func() {
+			So(ai.addResponse(0, resp), ShouldBeNil)
+			other := &types.SignedAckHeader{
+				AckHeader: types.AckHeader{
+					Response:     resp.ResponseHeader,
+					ResponseHash: hash.Hash{1},
+				},
+			}
+			So(ai.register(0, other), ShouldWrap, ErrResponseSeqNotMatch)
+			So(ai.acks(0), ShouldBeEmpty)
+			So(ai.register(0, ack), ShouldBeNil)
 		})
 	})
 }

@@ -63,10 +63,6 @@ func NewDBMSRPCService(
 
 // Query rpc, called by client to issue read/write query.
 func (rpc *DBMSRPCService) Query(req *types.Request, res *types.Response) (err error) {
-	// Just need to verify signature in db.saveAck
-	//if err = req.Verify(); err != nil {
-	//	return
-	//}
 	// verify query is sent from the request node
 	if req.Envelope.NodeID.String() != string(req.Header.NodeID) {
 		// node id mismatch

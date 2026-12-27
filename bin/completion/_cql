@@ -64,7 +64,7 @@ _cql_args() {
         '-db-encrypt-key=-[Encryption key for persistence data]:var: ' \
         '-db-eventual-consistency=-[Use eventual consistency to sync among miner nodes]:var: ' \
         '-db-gas-price=-[Customized gas price]:var: ' \
-        '-db-isolation-level=-[Isolation level in a single node]:var: ' \
+        '-db-isolation-level=-[No effect, each write request is one transaction]:var: ' \
         '-db-load-avg-per-cpu=-[Minimum idle CPU requirement, 0 for none]:var: ' \
         '-db-memory=-[Minimum memory requirement, 0 for none]:var: ' \
         '-db-node=-[Target node count]:var: ' \

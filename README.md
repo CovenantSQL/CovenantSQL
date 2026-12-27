@@ -135,7 +135,7 @@ CQL database consistency mode and node count can be selected in database creatio
 
 - <a name="bft-raft">BFT-Raft</a>: A CQL leader offline needs CQL Block Producer to decide whether to wait for leader online for data integrity or promote a follower node for availability. This part is still under construction and any advice is welcome.  
 
-- <a name="transaction">Transaction</a>: Talking about `ACID`, CQL has full "Consistency, Isolation, Durability" and a limited `Atomicity` support. That is even under strong consistency mode, CQL transaction is only supported on the leader node. If you want to do "read `v`, `v++`, write `v` back" parallelly and atomically, then the only way is "read `v` from the leader, `v++`, write `v` back to leader"
+- <a name="transaction">Transaction</a>: A write request is executed as one transaction on every miner. The Go client sends the writes of a `sql.Tx` as one request when it is committed, and refuses reads in it. To read and change a value atomically, use one statement, such as `UPDATE t SET v = v + 1`. A query with `BEGIN`, `COMMIT` or `ROLLBACK` is refused.
 
 ### Network Stack
 

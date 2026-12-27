@@ -17,7 +17,6 @@
 package xenomint
 
 import (
-	"database/sql"
 	"time"
 
 	ca "github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
@@ -53,7 +52,7 @@ func NewChain(filename string) (c *Chain, err error) {
 		return
 	}
 	c = &Chain{
-		state: NewState(sql.LevelReadUncommitted, nodeID, strg),
+		state: NewState(nodeID, strg),
 		priv:  priv,
 	}
 	return
@@ -96,5 +95,5 @@ func (c *Chain) Query(req *types.Request) (resp *types.Response, err error) {
 // Stop stops chain workers and RPC service.
 func (c *Chain) Stop() (err error) {
 	// Close all opened resources
-	return c.state.Close(true)
+	return c.state.Close()
 }

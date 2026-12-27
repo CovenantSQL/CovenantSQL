@@ -216,7 +216,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		UpdatePeriod:    testUpdatePeriod,
 	})
 	must(err)
-	t.Cleanup(func() { _ = c.st.Close(false) })
+	t.Cleanup(func() { _ = c.st.Close() })
 	c.rt.SetNextTurn(2) // the turn of peers.Servers[1] just ended
 	user, err := newRandomNode(c, true)
 	must(err)
@@ -288,7 +288,9 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		expectRows("SHOW TABLES", "[]")
 	}
 
-	// A client sent the same write twice
+	// A client sent the same write twice. The chain must also take the block if it stops meanwhile, or
+	// it could go on without it.
+	c.rt.cancel()
 	valid := newBlock(create, insert, insert)
 	if err = c.CheckAndPushNewBlock(valid); err != nil {
 		t.Errorf("unexpected error for a valid block: %v", err)

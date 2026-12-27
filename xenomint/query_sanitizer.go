@@ -21,7 +21,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -33,17 +32,6 @@ import (
 )
 
 var (
-	// transactionStatement matches a pattern that is exactly one SQLite BEGIN, COMMIT, END or
-	// ROLLBACK, but not ROLLBACK TO, with comments anywhere between its words and at most one
-	// trailing semicolon. sqlparser has no grammar for them, and they hold nothing to check.
-	transactionStatement = func() *regexp.Regexp {
-		gap := `(?:\s|--[^\n]*|/\*(?:[^*]|\*+[^*/])*\*+/)` // whitespace or a comment
-		name := `(?:[a-z_][a-z0-9_$]*|"(?:[^"]|"")*"|` + "`(?:[^`]|``)*`" + `|\[[^\]]*\]|'(?:[^']|'')*')`
-		return regexp.MustCompile(strings.NewReplacer("~", gap, "NAME", name).Replace(
-			`(?i)^~*(?:begin(?:~+(?:deferred|immediate|exclusive))?|commit|end|rollback)` +
-				`(?:~+transaction(?:~+NAME)?)?~*(?:;~*)?$`))
-	}()
-
 	sanitizeFunctionMap = map[string]map[string]bool{
 		"load_extension": nil,
 		"unlikely":       nil,
@@ -97,9 +85,6 @@ var (
 )
 
 func convertQueryAndBuildArgs(pattern string, args []types.NamedArg) (containsDDL bool, p string, ifs []interface{}, err error) {
-	if transactionStatement.MatchString(pattern) {
-		return false, pattern, nil, nil
-	}
 	var statements []sqlparser.Statement
 	if _, statements, err = sqlparser.ParseMultiple(sqlparser.NewStringTokenizer(pattern)); err != nil {
 		err = fmt.Errorf("parse sql failed: %w", err)

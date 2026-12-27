@@ -152,7 +152,6 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 		QueryTTL:          conf.GConf.SQLChainTTL,
 		LastBillingHeight: cfg.LastBillingHeight,
 		UpdatePeriod:      cfg.UpdateBlockCount,
-		IsolationLevel:    cfg.IsolationLevel,
 	}
 	if db.chain, err = sqlchain.NewChain(chainCfg); err != nil {
 		return

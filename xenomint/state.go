@@ -30,79 +30,26 @@ import (
 	xi "github.com/CovenantSQL/CovenantSQL/xenomint/interfaces"
 )
 
-type sqlQuerier interface {
-	Query(query string, args ...interface{}) (*sql.Rows, error)
-	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
-}
-
-type sqlExecuter interface {
-	Exec(query string, args ...interface{}) (sql.Result, error)
-	ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
-}
-
-type sqlTransaction interface {
-	Commit() error
-	Rollback() error
-}
-
-type sqlHandler interface {
-	sqlQuerier
-	sqlExecuter
-}
-
 // State defines a xenomint state which is bound to a underlying storage.
 type State struct {
-	level sql.IsolationLevel
-
 	sync.RWMutex
-	strg   xi.Storage
-	pool   *pool
-	closed bool
-	nodeID proto.NodeID
-
-	handler         sqlHandler
-	maxTx           uint64
-	lastCommitPoint uint64
-	current         uint64 // current is the current lastSeq of the current transaction
-	hasSchemaChange uint32 // indicates schema change happens in this uncommitted transaction
+	strg    xi.Storage
+	pool    *pool
+	closed  bool
+	nodeID  proto.NodeID
+	current uint64 // current is the number of committed write queries
 }
 
 // NewState returns a new State bound to strg.
-func NewState(level sql.IsolationLevel, nodeID proto.NodeID, strg xi.Storage) (s *State) {
-	s = &State{
-		level:  level,
+func NewState(nodeID proto.NodeID, strg xi.Storage) (s *State) {
+	return &State{
 		nodeID: nodeID,
 		strg:   strg,
 		pool:   newPool(),
-		maxTx:  100,
-	}
-	s.openHandler()
-	return
-}
-
-func (s *State) openHandler() {
-	if s.level == sql.LevelReadUncommitted {
-		var err error
-		if s.handler, err = s.strg.Writer().Begin(); err != nil {
-			log.WithError(err).Fatal("failed to open transaction")
-		}
-	} else {
-		s.handler = s.strg.Writer()
 	}
 }
 
-func (s *State) reader() *sql.DB {
-	if s.level == sql.LevelReadUncommitted {
-		return s.strg.DirtyReader()
-	}
-	return s.strg.Reader()
-}
-
-func (s *State) incSeq() {
-	atomic.AddUint64(&s.current, 1)
-}
-
-// SetSeq sets the initial id of the current transaction.
+// SetSeq sets the number of committed write queries.
 func (s *State) SetSeq(id uint64) {
 	atomic.StoreUint64(&s.current, id)
 }
@@ -111,23 +58,12 @@ func (s *State) getSeq() uint64 {
 	return atomic.LoadUint64(&s.current)
 }
 
-func (s *State) getLastCommitPoint() uint64 {
-	return atomic.LoadUint64(&s.lastCommitPoint)
-}
-
-// Close commits any ongoing transaction if needed and closes the underlying storage.
-func (s *State) Close(commit bool) (err error) {
+// Close closes the underlying storage.
+func (s *State) Close() (err error) {
 	s.Lock()
 	defer s.Unlock()
 	if s.closed {
 		return
-	}
-	if s.handler != nil {
-		if commit {
-			s.commitHandler()
-		} else {
-			s.rollbackHandler()
-		}
 	}
 	if err = s.strg.Close(); err != nil {
 		return
@@ -145,7 +81,7 @@ func buildTypeNamesFromSQLColumnTypes(types []*sql.ColumnType) (names []string) 
 }
 
 func readSingle(
-	ctx context.Context, qer sqlQuerier, q *types.Query,
+	ctx context.Context, tx *sql.Tx, q *types.Query,
 ) (
 	names []string, types []string, data [][]interface{}, err error,
 ) {
@@ -159,7 +95,7 @@ func readSingle(
 	if _, pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
 		return
 	}
-	if rows, err = qer.QueryContext(ctx, pattern, args...); err != nil {
+	if rows, err = tx.QueryContext(ctx, pattern, args...); err != nil {
 		return
 	}
 	defer func() {
@@ -208,37 +144,27 @@ func (s *State) readTx(
 		ierr           error
 		cnames, ctypes []string
 		data           [][]interface{}
-		querier        sqlQuerier
+		tx             *sql.Tx
 	)
-	if s.level == sql.LevelReadUncommitted && atomic.LoadUint32(&s.hasSchemaChange) == 1 {
-		// lock transaction
-		s.Lock()
-		defer s.Unlock()
-		querier = s.handler
-	} else {
-		var tx *sql.Tx
-		if tx, ierr = s.reader().Begin(); ierr != nil {
-			err = fmt.Errorf("open tx failed: %w", ierr)
-			return
-		}
-		querier = tx
-		defer func() {
-			_ = tx.Rollback()
-		}()
+	if tx, ierr = s.strg.Reader().Begin(); ierr != nil {
+		err = fmt.Errorf("open tx failed: %w", ierr)
+		return
 	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
 
 	defer func() {
 		if ctx.Err() != nil {
 			log.WithError(ctx.Err()).WithFields(log.Fields{
-				"req":       req,
-				"id":        id,
-				"dirtyRead": atomic.LoadUint32(&s.hasSchemaChange) != 1,
+				"req": req,
+				"id":  id,
 			}).Warning("read query canceled")
 		}
 	}()
 
 	for i, v := range req.Payload.Queries {
-		if cnames, ctypes, data, ierr = readSingle(ctx, querier, &v); ierr != nil {
+		if cnames, ctypes, data, ierr = readSingle(ctx, tx, &v); ierr != nil {
 			err = fmt.Errorf("query at #%d failed: %w", i, ierr)
 			// Add to failed pool list
 			s.Lock()
@@ -272,40 +198,47 @@ func (s *State) readTx(
 	return
 }
 
-func (s *State) writeSingle(
-	ctx context.Context, q *types.Query) (res sql.Result, err error,
+// execute runs the queries of a write request in tx.
+func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error) {
+	for i, q := range req.Payload.Queries {
+		var (
+			pattern string
+			args    []interface{}
+			res     sql.Result
+		)
+		if _, pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err == nil {
+			res, err = tx.ExecContext(ctx, pattern, args...)
+		}
+		if err != nil {
+			err = fmt.Errorf("execute at #%d failed: %w", i, err)
+			return
+		}
+		curAffectedRows, _ := res.RowsAffected()
+		affectedRows += curAffectedRows
+		lastInsertID, _ = res.LastInsertId()
+	}
+	return
+}
+
+// executeRequest runs a write request as one transaction, so that a request which fails
+// changes neither the database nor the sequence, on any miner.
+func (s *State) executeRequest(
+	ctx context.Context, req *types.Request) (affectedRows, lastInsertID int64, err error,
 ) {
-	var (
-		containsDDL bool
-		pattern     string
-		args        []interface{}
-		//start       = time.Now()
-
-		//parsed, executed time.Duration
-	)
-
-	//defer func() {
-	//	var fields = log.Fields{}
-	//	fields["lastSeq"] = s.current
-	//	if parsed > 0 {
-	//		fields["1#parsed"] = float64(parsed.Nanoseconds()) / 1000
-	//	}
-	//	if executed > 0 {
-	//		fields["2#executed"] = float64((executed - parsed).Nanoseconds()) / 1000
-	//	}
-	//	log.WithFields(fields).Debug("writeSingle duration stat (us)")
-	//}()
-	if containsDDL, pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
+	var tx *sql.Tx
+	if tx, err = s.strg.Writer().BeginTx(ctx, nil); err != nil {
 		return
 	}
-	//parsed = time.Since(start)
-	if res, err = s.handler.Exec(pattern, args...); err == nil {
-		if containsDDL {
-			atomic.StoreUint32(&s.hasSchemaChange, 1)
-		}
-		s.incSeq()
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	if affectedRows, lastInsertID, err = execute(ctx, tx, req); err != nil {
+		return
 	}
-	//executed = time.Since(start)
+	if err = tx.Commit(); err != nil {
+		return
+	}
+	s.SetSeq(s.getSeq() + uint64(len(req.Payload.Queries)))
 	return
 }
 
@@ -316,7 +249,6 @@ func (s *State) write(
 		lastSeq           uint64
 		query             = &QueryTracker{Req: req}
 		totalAffectedRows int64
-		curAffectedRows   int64
 		lastInsertID      int64
 		start             = time.Now()
 
@@ -346,10 +278,6 @@ func (s *State) write(
 	}()
 
 	if err = func() (err error) {
-		var (
-			ierr error
-			qcnt = len(req.Payload.Queries)
-		)
 		s.Lock()
 		lockAcquired = time.Since(start)
 		defer func() {
@@ -357,50 +285,9 @@ func (s *State) write(
 			lockReleased = time.Since(start)
 		}()
 		lastSeq = s.getSeq()
-		if qcnt > 1 && s.level == sql.LevelReadUncommitted {
-			// Set savepoint
-			if _, ierr = s.handler.Exec(`SAVEPOINT "?"`, lastSeq); ierr != nil {
-				err = fmt.Errorf("failed to create savepoint %d: %w", lastSeq, ierr)
-				return
-			}
-			defer func() {
-				_, _ = s.handler.Exec(`ROLLBACK TO "?"`, lastSeq)
-			}()
-		}
-		if s.level != sql.LevelReadUncommitted {
-			// NOTE(leventeliu): this will cancel any uncommitted transaction, and do not harm to
-			// committed ones.
-			defer func() {
-				_, _ = s.handler.Exec(`ROLLBACK`)
-			}()
-		}
-		for i, v := range req.Payload.Queries {
-			var res sql.Result
-			if res, ierr = s.writeSingle(ctx, &v); ierr != nil {
-				err = fmt.Errorf("execute at #%d failed: %w", i, ierr)
-				// TODO(leventeliu): request may actually be partial succeed without
-				// rolling back.
-				s.pool.setFailed(req)
-				return
-			}
-
-			curAffectedRows, _ = res.RowsAffected()
-			lastInsertID, _ = res.LastInsertId()
-			totalAffectedRows += curAffectedRows
-		}
-		if s.level == sql.LevelReadUncommitted {
-			if qcnt > 1 {
-				// Release savepoint
-				if _, ierr = s.handler.Exec(`RELEASE SAVEPOINT "?"`, lastSeq); ierr != nil {
-					err = fmt.Errorf("failed to release savepoint %d: %w", lastSeq, ierr)
-					return
-				}
-			}
-		}
-		// Try to commit if the ongoing tx is too large or schema is changed
-		if s.getSeq()-s.getLastCommitPoint() > s.maxTx ||
-			atomic.LoadUint32(&s.hasSchemaChange) != 0 {
-			s.flushHandler()
+		if totalAffectedRows, lastInsertID, err = s.executeRequest(ctx, req); err != nil {
+			s.pool.setFailed(req)
+			return
 		}
 		writeDone = time.Since(start)
 		if isLeader {
@@ -434,16 +321,7 @@ func (s *State) write(
 // ReplayBlock replays the queries from block. It also checks and skips some preceding pooled
 // queries.
 func (s *State) ReplayBlock(block *types.Block) (err error) {
-	return s.ReplayBlockWithContext(context.Background(), block)
-}
-
-// ReplayBlockWithContext replays the queries from block with context. It also checks and
-// skips some preceding pooled queries.
-func (s *State) ReplayBlockWithContext(ctx context.Context, block *types.Block) (err error) {
-	var (
-		ierr   error
-		lastsp uint64 // Last lastSeq
-	)
+	var lastsp uint64 // Last lastSeq
 	s.Lock()
 	defer s.Unlock()
 	for i, q := range block.QueryTxs {
@@ -462,20 +340,16 @@ func (s *State) ReplayBlockWithContext(ctx context.Context, block *types.Block) 
 			continue
 		}
 		// Replay query
-		for j, v := range q.Request.Payload.Queries {
-			if q.Request.Header.QueryType != types.WriteQuery {
-				err = fmt.Errorf("replay block at %d:%d: %w", i, j, ErrInvalidRequest)
-				return
-			}
-			if _, ierr = s.writeSingle(ctx, &v); ierr != nil {
-				err = fmt.Errorf("execute at %d:%d failed: %w", i, j, ierr)
-				return
-			}
+		if q.Request.Header.QueryType != types.WriteQuery {
+			err = fmt.Errorf("replay block at %d: %w", i, ErrInvalidRequest)
+			return
+		}
+		if _, _, err = s.executeRequest(context.Background(), q.Request); err != nil {
+			err = fmt.Errorf("replay block at %d: %w", i, err)
+			return
 		}
 		s.pool.enqueue(lastsp, query)
 	}
-	// Always try to commit after a block is successfully replayed
-	s.flushHandler()
 	// Remove duplicate failed queries from local pool
 	for _, r := range block.FailedReqs {
 		s.pool.removeFailed(r)
@@ -485,69 +359,22 @@ func (s *State) ReplayBlockWithContext(ctx context.Context, block *types.Block) 
 	return
 }
 
-func (s *State) commit() (err error) {
+// CommitEx returns all the pooled queries and resets the pool.
+func (s *State) CommitEx() (failed []*types.Request, queries []*QueryTracker) {
 	var (
 		start = time.Now()
 
-		lockAcquired, committed, poolCleaned, lockReleased time.Duration
+		lockAcquired, poolCleaned, lockReleased time.Duration
 	)
 
 	defer func() {
 		var fields = log.Fields{}
 		fields["1#lockAcquired"] = float64(lockAcquired.Nanoseconds()) / 1000
-		if committed > 0 {
-			fields["2#committed"] = float64((committed - lockAcquired).Nanoseconds()) / 1000
-		}
 		if poolCleaned > 0 {
-			fields["3#poolCleaned"] = float64((poolCleaned - committed).Nanoseconds()) / 1000
+			fields["2#poolCleaned"] = float64((poolCleaned - lockAcquired).Nanoseconds()) / 1000
 		}
 		if lockReleased > 0 {
-			fields["4#lockReleased"] = float64((lockReleased - poolCleaned).Nanoseconds()) / 1000
-		}
-		log.WithFields(fields).Debug("Commit duration stat (us)")
-	}()
-
-	s.Lock()
-	defer func() {
-		s.Unlock()
-		lockReleased = time.Since(start)
-	}()
-	lockAcquired = time.Since(start)
-	s.flushHandler()
-	committed = time.Since(start)
-	_ = s.pool.queries
-	s.pool = newPool()
-	poolCleaned = time.Since(start)
-	return
-}
-
-// CommitEx commits the current transaction and returns all the pooled queries.
-func (s *State) CommitEx() (failed []*types.Request, queries []*QueryTracker, err error) {
-	return s.CommitExWithContext(context.Background())
-}
-
-// CommitExWithContext commits the current transaction and returns all the pooled queries
-// with context.
-func (s *State) CommitExWithContext(
-	ctx context.Context) (failed []*types.Request, queries []*QueryTracker, err error,
-) {
-	var (
-		start = time.Now()
-
-		lockAcquired, committed, poolCleaned, lockReleased time.Duration
-	)
-
-	defer func() {
-		var fields = log.Fields{}
-		fields["1#lockAcquired"] = float64(lockAcquired.Nanoseconds()) / 1000
-		if committed > 0 {
-			fields["2#committed"] = float64((committed - lockAcquired).Nanoseconds()) / 1000
-		}
-		if poolCleaned > 0 {
-			fields["3#poolCleaned"] = float64((poolCleaned - committed).Nanoseconds()) / 1000
-		}
-		if lockReleased > 0 {
-			fields["4#lockReleased"] = float64((lockReleased - poolCleaned).Nanoseconds()) / 1000
+			fields["3#lockReleased"] = float64((lockReleased - poolCleaned).Nanoseconds()) / 1000
 		}
 		log.WithFields(fields).Debug("Commit duration stat (us)")
 	}()
@@ -558,9 +385,6 @@ func (s *State) CommitExWithContext(
 		s.Unlock()
 		lockReleased = time.Since(start)
 	}()
-	// Always try to commit before the block is produced
-	s.flushHandler()
-	committed = time.Since(start)
 	// Return pooled items and reset
 	failed = s.pool.failedList()
 	queries = s.pool.queries
@@ -570,32 +394,6 @@ func (s *State) CommitExWithContext(
 	s.pool = newPool()
 	poolCleaned = time.Since(start)
 	return
-}
-
-func (s *State) flushHandler() {
-	s.commitHandler()
-	s.openHandler()
-}
-
-func (s *State) commitHandler() {
-	if tx, ok := s.handler.(sqlTransaction); ok {
-		if err := tx.Commit(); err != nil {
-			log.WithError(err).Fatal("failed to commit")
-		}
-	}
-	// reset schema change flag
-	atomic.StoreUint32(&s.hasSchemaChange, 0)
-	atomic.StoreUint64(&s.lastCommitPoint, s.getSeq())
-}
-
-func (s *State) rollbackHandler() {
-	if tx, ok := s.handler.(sqlTransaction); ok {
-		if err := tx.Rollback(); err != nil {
-			log.WithError(err).Fatal("failed to rollback")
-		}
-	}
-	// reset schema change flag
-	atomic.StoreUint32(&s.hasSchemaChange, 0)
 }
 
 func (s *State) getLocalTime() time.Time {

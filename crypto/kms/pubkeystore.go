@@ -235,6 +235,7 @@ func GetAllNodeID() (nodeIDs []proto.NodeID, err error) {
 			nodeIDs = append(nodeIDs, proto.NodeID(rawNodeID))
 		}
 
+		err = rows.Err()
 		return
 	}(); err != nil {
 		err = fmt.Errorf("get all node id failed: %w", err)

@@ -25,8 +25,6 @@ var (
 	ErrMissingParent = errors.New("query missing parent")
 	// ErrInvalidRequest indicates the query is invalid.
 	ErrInvalidRequest = errors.New("invalid request")
-	// ErrQueryConflict indicates the there is a conflict on query replay.
-	ErrQueryConflict = errors.New("query conflict")
 	// ErrMuxServiceNotFound indicates that the multiplexing service endpoint is not found.
 	ErrMuxServiceNotFound = errors.New("mux service not found")
 	// ErrStatefulQueryParts indicates query contains stateful query parts.

@@ -200,52 +200,6 @@ func buildRowsFromNativeData(data [][]interface{}) (rows []types.ResponseRow) {
 	return
 }
 
-func (s *State) read(req *types.Request) (ref *QueryTracker, resp *types.Response, err error) {
-	return s.readWithContext(context.Background(), req)
-}
-
-func (s *State) readWithContext(
-	ctx context.Context, req *types.Request) (ref *QueryTracker, resp *types.Response, err error,
-) {
-	var (
-		ierr           error
-		cnames, ctypes []string
-		data           [][]interface{}
-	)
-	// TODO(leventeliu): no need to run every read query here.
-	for i, v := range req.Payload.Queries {
-		if cnames, ctypes, data, ierr = readSingle(ctx, s.reader(), &v); ierr != nil {
-			err = fmt.Errorf("query at #%d failed: %w", i, ierr)
-			// Add to failed pool list
-			s.pool.setFailed(req)
-			return
-		}
-	}
-	// Build query response
-	ref = &QueryTracker{Req: req}
-	s.Lock()
-	s.pool.enqueueRead(ref)
-	s.Unlock()
-	resp = &types.Response{
-		Header: types.SignedResponseHeader{
-			ResponseHeader: types.ResponseHeader{
-				Request:     req.Header.RequestHeader,
-				RequestHash: req.Header.Hash(),
-				NodeID:      s.nodeID,
-				Timestamp:   s.getLocalTime(),
-				RowCount:    uint64(len(data)),
-				LogOffset:   s.getSeq(),
-			},
-		},
-		Payload: types.ResponsePayload{
-			Columns:   cnames,
-			DeclTypes: ctypes,
-			Rows:      buildRowsFromNativeData(data),
-		},
-	}
-	return
-}
-
 func (s *State) readTx(
 	ctx context.Context, req *types.Request) (ref *QueryTracker, resp *types.Response, err error,
 ) {
@@ -477,35 +431,6 @@ func (s *State) write(
 	return
 }
 
-func (s *State) replay(ctx context.Context, req *types.Request, resp *types.Response) (err error) {
-	var (
-		ierr    error
-		lastSeq uint64
-		query   = &QueryTracker{Req: req, Resp: resp}
-	)
-	s.Lock()
-	defer s.Unlock()
-	lastSeq = s.getSeq()
-	if resp.Header.ResponseHeader.LogOffset != lastSeq {
-		err = fmt.Errorf("local id %d vs replaying id %d: %w",
-			lastSeq, resp.Header.ResponseHeader.LogOffset, ErrQueryConflict)
-		return
-	}
-	for i, v := range req.Payload.Queries {
-		if _, ierr = s.writeSingle(ctx, &v); ierr != nil {
-			err = fmt.Errorf("execute at #%d failed: %w", i, ierr)
-			return
-		}
-	}
-	// Try to commit if the ongoing tx is too large or schema is changed
-	if s.getSeq()-s.getLastCommitPoint() > s.maxTx ||
-		atomic.LoadUint32(&s.hasSchemaChange) != 0 {
-		s.flushHandler()
-	}
-	s.pool.enqueue(lastSeq, query)
-	return
-}
-
 // ReplayBlock replays the queries from block. It also checks and skips some preceding pooled
 // queries.
 func (s *State) ReplayBlock(block *types.Block) (err error) {
@@ -693,32 +618,6 @@ func (s *State) QueryWithContext(
 		return s.readTx(ctx, req)
 	case types.WriteQuery:
 		return s.write(ctx, req, isLeader)
-	default:
-		err = ErrInvalidRequest
-	}
-	return
-}
-
-// Replay replays a write log from other peer to replicate storage state.
-func (s *State) Replay(req *types.Request, resp *types.Response) (err error) {
-	return s.ReplayWithContext(context.Background(), req, resp)
-}
-
-// ReplayWithContext replays a write log from other peer to replicate storage state with context.
-func (s *State) ReplayWithContext(
-	ctx context.Context, req *types.Request, resp *types.Response) (err error,
-) {
-	// NOTE(leventeliu): in the current implementation, failed requests are not tracked in remote
-	// nodes (while replaying via Replay calls). Because we don't want to actually replay read
-	// queries in all synchronized nodes, meanwhile, whether a request will fail or not
-	// remains unknown until we actually replay it -- a dead end here.
-	// So we just keep failed requests in local pool and report them in the next local block
-	// producing.
-	switch req.Header.QueryType {
-	case types.ReadQuery:
-		return
-	case types.WriteQuery:
-		return s.replay(ctx, req, resp)
 	default:
 		err = ErrInvalidRequest
 	}

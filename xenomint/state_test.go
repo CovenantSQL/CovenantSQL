@@ -42,6 +42,16 @@ var (
 	nodeID = proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
 )
 
+// blockOf returns a block with one request, which its producer executed at offset.
+func blockOf(req *types.Request, offset uint64) *types.Block {
+	return &types.Block{QueryTxs: []*types.QueryAsTx{{
+		Request: req,
+		Response: &types.SignedResponseHeader{
+			ResponseHeader: types.ResponseHeader{LogOffset: offset},
+		},
+	}}}
+}
+
 func TestState(t *testing.T) {
 	Convey("Given a chain state object", t, func() {
 		var (
@@ -199,7 +209,6 @@ func TestState(t *testing.T) {
 					buildQuery(`CREATE TABLE t (a TEXT)`),
 					buildQuery(`CREATE TABLE r (v INT)`),
 				})
-				resp  *types.Response
 				count = func(st *State, q string) interface{} {
 					_, resp, err := st.Query(buildRequest(types.ReadQuery, []types.Query{
 						buildQuery(q),
@@ -208,9 +217,10 @@ func TestState(t *testing.T) {
 					return resp.Payload.Rows[0].Values[0]
 				}
 			)
-			_, resp, err = st1.Query(setup, true)
+			_, _, err = st1.Query(setup, true)
 			So(err, ShouldBeNil)
-			So(st2.Replay(setup, resp), ShouldBeNil)
+			_, _, err = st2.Query(setup, false)
+			So(err, ShouldBeNil)
 
 			// sqlparser also finds two statements in the first, so the sanitizer refuses it. In the
 			// second, sqlparser reads a string after "#p(" in the EXPLAIN tail it skips, while
@@ -225,16 +235,9 @@ func TestState(t *testing.T) {
 					_, _, err = st1.Query(buildRequest(qt, []types.Query{buildQuery(q, 1)}), true)
 					So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 				}
-				var (
-					req = buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)})
-					hdr = types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{LogOffset: st2.getSeq()},
-					}
-				)
-				So(st2.Replay(req, &types.Response{Header: hdr}), ShouldWrap, sqlite3.ErrMultipleStatements)
-				So(st2.ReplayBlock(&types.Block{QueryTxs: []*types.QueryAsTx{
-					{Request: req, Response: &hdr},
-				}}), ShouldWrap, sqlite3.ErrMultipleStatements)
+				So(st2.ReplayBlock(blockOf(
+					buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)}), st2.getSeq(),
+				)), ShouldWrap, sqlite3.ErrMultipleStatements)
 			}
 			So(st1.commit(), ShouldBeNil)
 			So(st2.commit(), ShouldBeNil)
@@ -357,8 +360,8 @@ func TestState(t *testing.T) {
 				_, resp, err = st1.Query(req, true)
 				So(err, ShouldEqual, ErrInvalidRequest)
 				So(resp, ShouldBeNil)
-				err = st1.Replay(req, nil)
-				So(err, ShouldEqual, ErrInvalidRequest)
+				err = st1.ReplayBlock(blockOf(req, st1.getSeq()))
+				So(err, ShouldWrap, ErrInvalidRequest)
 			})
 			Convey("The state should report error on malformed queries", func() {
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
@@ -367,15 +370,9 @@ func TestState(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`XXXXXX INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: st1.getSeq(),
-						},
-					},
-				})
+				}), st1.getSeq()))
 				So(err, ShouldNotBeNil)
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
@@ -383,15 +380,9 @@ func TestState(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: st1.getSeq(),
-						},
-					},
-				})
+				}), st1.getSeq()))
 				So(err, ShouldNotBeNil)
 				st1.Stat(id1)
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
@@ -403,12 +394,6 @@ func TestState(t *testing.T) {
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`SELECT v FROM t2`),
 				}), true)
-				So(err, ShouldNotBeNil)
-				So(resp, ShouldBeNil)
-				st1.Stat(id1)
-				_, resp, err = st1.read(buildRequest(types.ReadQuery, []types.Query{
-					buildQuery(`SELECT v FROM t2`),
-				}))
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
@@ -493,41 +478,12 @@ func TestState(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(resp, ShouldNotBeNil)
 				st1.Stat(id1)
-
-				// Also test a non-transaction read implementation
-				_, resp, err = st1.read(buildRequest(types.ReadQuery, []types.Query{
-					buildQuery(`SELECT * FROM t1`),
-				}))
-				So(err, ShouldBeNil)
-				So(resp.Payload, ShouldResemble, types.ResponsePayload{
-					Columns:   []string{"k", "v"},
-					DeclTypes: []string{"INT", "TEXT"},
-					Rows: []types.ResponseRow{
-						{Values: values[0][:]},
-						{Values: values[1][:]},
-						{Values: values[2][:]},
-						{Values: values[3][:]},
-					},
-				})
-				st1.Stat(id1)
 			})
 			Convey("The state should skip read query while replaying", func() {
-				err = st1.Replay(buildRequest(types.ReadQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`SELECT * FROM t1`),
-				}), nil)
+				}), st1.getSeq()))
 				So(err, ShouldBeNil)
-			})
-			Convey("The state should report conflict state while replaying bad request", func() {
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
-					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: uint64(0xff),
-						},
-					},
-				})
-				So(err, ShouldWrap, ErrQueryConflict)
 			})
 			Convey("The state should be reproducible in another instance", func() {
 				var (
@@ -552,8 +508,8 @@ func TestState(t *testing.T) {
 					So(qt, ShouldNotBeNil)
 					So(resp, ShouldNotBeNil)
 					qt.UpdateResp(resp)
-					// Replay to st2
-					err = st2.Replay(reqs[i], resp)
+					// Execute on st2 as a follower
+					_, _, err = st2.Query(reqs[i], false)
 					So(err, ShouldBeNil)
 				}
 				// Should be in same state
@@ -627,12 +583,10 @@ func TestState(t *testing.T) {
 				Convey(
 					"The state should report conflict error while replaying modified query",
 					func() {
-						// Replay by request to st2 first
+						// Execute on st2 as a follower first
 						for _, v := range blocks {
 							for _, w := range v.QueryTxs {
-								err = st2.Replay(w.Request, &types.Response{
-									Header: *w.Response,
-								})
+								_, _, err = st2.Query(w.Request, false)
 								So(err, ShouldBeNil)
 							}
 						}
@@ -697,12 +651,10 @@ func TestState(t *testing.T) {
 					"The state should be reproducible with block replaying in synchronized"+
 						" instance #2",
 					func() {
-						// Replay by request to st2 first
+						// Execute on st2 as a follower first
 						for _, v := range blocks {
 							for _, w := range v.QueryTxs {
-								err = st2.Replay(w.Request, &types.Response{
-									Header: *w.Response,
-								})
+								_, _, err = st2.Query(w.Request, false)
 								So(err, ShouldBeNil)
 							}
 						}

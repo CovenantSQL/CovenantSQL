@@ -500,6 +500,12 @@ func TestFullProcess(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(resultString, ShouldBeIn, []string{"test", "test_time"})
 
+		// test that miners fold only ASCII case, which no library or locale of a host changes
+		err = db.QueryRow("SELECT upper('é'), 'É' LIKE 'é'").Scan(&resultString, &result)
+		So(err, ShouldBeNil)
+		So(resultString, ShouldEqual, "é")
+		So(result, ShouldEqual, 0)
+
 		// try raw bytes
 		_, err = db.Exec("CREATE TABLE test_raw (test blob)")
 		So(err, ShouldBeNil)

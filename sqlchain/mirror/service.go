@@ -117,6 +117,7 @@ func (s *Service) start() (err error) {
 		err = fmt.Errorf("get peers for database failed: %w", err)
 		return
 	} else if len(resp.Profile.Miners) == 0 {
+		err = errors.New("database has no miners")
 		return
 	}
 

@@ -152,7 +152,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	// Open storage
 	var strg xi.Storage
 	if strg, err = xs.NewSqlite(c.DataFile); err != nil {
-		err = fmt.Errorf("open data file %s: %w", c.DataFile, err)
+		err = fmt.Errorf("open data file of database %s: %w", c.DatabaseID, err)
 		return
 	}
 	st := x.NewState(sql.IsolationLevel(c.IsolationLevel), c.Server, strg)

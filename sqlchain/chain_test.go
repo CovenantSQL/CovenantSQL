@@ -140,6 +140,16 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(chain.Stop(), ShouldBeNil)
 		})
+		Convey("It should fail with a wrong key and not show it", func() {
+			config.DataFile = prefix + "-encrypted?_crypto_key=key1"
+			chain, err := NewChain(config)
+			So(err, ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
+			config.DataFile = prefix + "-encrypted?_crypto_key=key2"
+			_, err = NewChain(config)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldNotContainSubstring, "key2")
+		})
 	})
 }
 

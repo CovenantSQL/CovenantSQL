@@ -29,6 +29,7 @@ import (
 	"time"
 
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
+	"github.com/fortytw2/leaktest"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/crypto/symmetric"
@@ -442,6 +443,37 @@ func TestStorage(t *testing.T) {
 				}
 			})
 		})
+	})
+}
+
+func TestNewStorage(t *testing.T) {
+	Convey("The first write to a new storage should not collide with its first reads", t, func() {
+		for i := 0; i < 50; i++ {
+			st, err := NewSqlite(fmt.Sprint("file:", path.Join(t.TempDir(), "db")))
+			So(err, ShouldBeNil)
+			var (
+				readErrs = make(chan error, 3)
+				n        int
+			)
+			for j := 0; j < cap(readErrs); j++ {
+				go func() {
+					var n int
+					readErrs <- st.Reader().QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&n)
+				}()
+			}
+			_, err = st.Writer().Exec(`CREATE TABLE "t" ("a" INT)`)
+			for j := 0; j < cap(readErrs); j++ {
+				So(<-readErrs, ShouldBeNil)
+			}
+			So(err, ShouldBeNil)
+			So(st.Reader().QueryRow(`SELECT count(*) FROM "t"`).Scan(&n), ShouldBeNil)
+			So(st.Close(), ShouldBeNil)
+		}
+	})
+	Convey("A storage that cannot be opened should not leave goroutines behind", t, func() {
+		defer leaktest.Check(t)()
+		_, err := NewSqlite(fmt.Sprint("file:", path.Join(t.TempDir(), "missing", "db")))
+		So(err, ShouldNotBeNil)
 	})
 }
 

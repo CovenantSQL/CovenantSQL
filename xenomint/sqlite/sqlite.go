@@ -169,6 +169,12 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 	if instance.writer, err = sql.Open(serializableDriver, shmRWDSN); err != nil {
 		return
 	}
+	// The first connection to a new file changes its journal mode, which fails if others connect
+	// at the same time.
+	if err = instance.writer.Ping(); err != nil {
+		_ = instance.Close()
+		return
+	}
 	s = instance
 	return
 }

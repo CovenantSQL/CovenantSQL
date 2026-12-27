@@ -158,13 +158,12 @@ func errPass(err error) storageProcedure {
 }
 
 func openStorage(path string) (st xi.Storage, err error) {
-	var ierr error
-	if st, ierr = xs.NewSqlite(path); ierr != nil {
+	if st, err = xs.NewSqlite(path); err != nil {
 		return
 	}
 	for _, v := range ddls {
-		if _, ierr = st.Writer().Exec(v); ierr != nil {
-			err = fmt.Errorf("%s: %w", v, ierr)
+		if _, err = st.Writer().Exec(v); err != nil {
+			err = fmt.Errorf("%s: %w", v, err)
 			return
 		}
 	}

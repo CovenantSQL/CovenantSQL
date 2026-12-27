@@ -22,12 +22,14 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
+	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/utils"
 )
 
@@ -79,13 +81,79 @@ func TestVerifyNilMembers(t *testing.T) {
 			block.Acks = []*SignedAckHeader{nil}
 			So(block.Verify(), ShouldEqual, ErrNilBlockMember)
 		})
-		Convey("A nil query request, which the merkle root does not cover", func() {
+		Convey("A nil query request in a block that its producer signed", func() {
 			priv, _, err := asymmetric.GenSecp256k1KeyPair()
 			So(err, ShouldBeNil)
 			block.QueryTxs = []*QueryAsTx{{Response: &SignedResponseHeader{}}}
 			So(block.PackAndSignBlock(priv), ShouldBeNil)
 			So(block.Verify(), ShouldEqual, ErrNilBlockMember)
 		})
+	})
+}
+
+// buildBlockWithMembers returns a block with a failed request, a write and an ack.
+func buildBlockWithMembers() (b *Block, err error) {
+	var (
+		failed = buildRequest(WriteQuery, []Query{buildQuery("INSERT INTO missing VALUES (?)", 1)})
+		write  = buildRequest(WriteQuery, []Query{buildQuery("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?)",
+			nil, true, int64(-1), 1.5, "text", []byte("blob"), time.Now().UTC())})
+		resp = buildResponse(&write.Header, nil, nil, nil)
+		ack  = &SignedAckHeader{AckHeader: AckHeader{
+			Response: resp.Header.ResponseHeader, ResponseHash: resp.Header.Hash(), Timestamp: time.Now().UTC(),
+		}}
+	)
+	// The RPC server sets the node that sent a request
+	failed.Envelope.NodeID = &proto.RawNodeID{Hash: hash.Hash{1}}
+	write.Envelope.NodeID = &proto.RawNodeID{Hash: hash.Hash{2}}
+	if err = ack.Sign(testingPrivateKey); err != nil {
+		return
+	}
+	if b, err = CreateRandomBlock(genesisHash, false); err != nil {
+		return
+	}
+	b.FailedReqs = []*Request{failed}
+	b.QueryTxs = []*QueryAsTx{{Request: write, Response: &resp.Header}}
+	b.Acks = []*SignedAckHeader{ack}
+	err = b.PackAndSignBlock(testingPrivateKey)
+	return
+}
+
+func TestVerifyChangedMembers(t *testing.T) {
+	otherKey, _, err := asymmetric.GenSecp256k1KeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	Convey("Given a block as a peer receives it", t, func() {
+		origin, err := buildBlockWithMembers()
+		So(err, ShouldBeNil)
+		enc, err := utils.EncodeMsgPack(origin)
+		So(err, ShouldBeNil)
+		block := &Block{}
+		So(utils.DecodeMsgPack(enc.Bytes(), block), ShouldBeNil)
+		So(block.Verify(), ShouldBeNil)
+
+		query := block.QueryTxs[0]
+		for name, change := range map[string]func(){
+			"the statement of a query":     func() { query.Request.Payload.Queries[0].Pattern = "DROP TABLE t" },
+			"an argument of a query":       func() { query.Request.Payload.Queries[0].Args[4].Value = "other" },
+			"the type of a query":          func() { query.Request.Header.QueryType = ReadQuery },
+			"the sender of a query":        func() { query.Request.Envelope.NodeID.Hash[0]++ },
+			"the signature of a query":     func() { query.Request.Header.Signature = nil },
+			"the signee of a query":        func() { query.Request.Header.Signee = otherKey.PubKey() },
+			"the signer of a query":        func() { _ = query.Request.Sign(otherKey) },
+			"the row count of a response":  func() { query.Response.RowCount++ },
+			"the rows that a query wrote":  func() { query.Response.AffectedRows++ },
+			"the log offset of a response": func() { query.Response.LogOffset++ },
+			"the account of a response":    func() { query.Response.ResponseAccount[0]++ },
+			"a failed request":             func() { block.FailedReqs[0].Payload.Queries = nil },
+			"the signature of an ack":      func() { block.Acks[0].Signature = nil },
+			"the number of acks":           func() { block.Acks = append(block.Acks, block.Acks[0]) },
+		} {
+			Convey("It should not verify after a change of "+name, func() {
+				change()
+				So(block.Verify(), ShouldEqual, ErrMerkleRootVerification)
+			})
+		}
 	})
 }
 

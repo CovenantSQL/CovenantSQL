@@ -148,7 +148,7 @@ func buildRequest(qt QueryType, qs []Query) (r *Request) {
 		err error
 	)
 	if id, err = kms.GetLocalNodeID(); err != nil {
-		id = proto.NodeID("00000000000000000000000000000000")
+		id = proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
 	}
 	r = &Request{
 		Header: SignedRequestHeader{
@@ -172,7 +172,7 @@ func buildResponse(header *SignedRequestHeader, cols []string, types []string, r
 		err error
 	)
 	if id, err = kms.GetLocalNodeID(); err != nil {
-		id = proto.NodeID("00000000000000000000000000000000")
+		id = proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
 	}
 	r = &Response{
 		Header: SignedResponseHeader{

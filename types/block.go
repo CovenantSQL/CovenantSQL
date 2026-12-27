@@ -100,7 +100,9 @@ func (b *Block) CalcNextID() (id uint64, ok bool) {
 // PackAndSignBlock generates the signature for the Block from the given PrivateKey.
 func (b *Block) PackAndSignBlock(signer *ca.PrivateKey) (err error) {
 	// Calculate merkle root
-	b.SignedHeader.MerkleRoot = b.computeMerkleRoot()
+	if b.SignedHeader.MerkleRoot, err = b.computeMerkleRoot(); err != nil {
+		return
+	}
 	return b.SignedHeader.Sign(signer)
 }
 
@@ -111,8 +113,7 @@ func (b *Block) PackAsGenesis() (err error) {
 
 // Verify verifies the members, merkle root and header signature of the block.
 func (b *Block) Verify() (err error) {
-	// Reject nil members before they are dereferenced: the merkle root reads the failed
-	// requests, responses and acks, and replaying the block reads the requests of QueryTxs.
+	// Reject nil members, which computing the merkle root and replaying the block dereference.
 	for _, r := range b.FailedReqs {
 		if r == nil {
 			return ErrNilBlockMember
@@ -129,7 +130,11 @@ func (b *Block) Verify() (err error) {
 		}
 	}
 	// Verify merkle root
-	if merkleRoot := b.computeMerkleRoot(); !merkleRoot.IsEqual(&b.SignedHeader.MerkleRoot) {
+	merkleRoot, err := b.computeMerkleRoot()
+	if err != nil {
+		return
+	}
+	if !merkleRoot.IsEqual(&b.SignedHeader.MerkleRoot) {
 		return ErrMerkleRootVerification
 	}
 	return b.SignedHeader.Verify()
@@ -187,21 +192,28 @@ func (b *Block) Signee() *ca.PublicKey {
 	return b.SignedHeader.HSV.Signee
 }
 
-func (b *Block) computeMerkleRoot() hash.Hash {
-	var hs = make([]*hash.Hash, 0, len(b.FailedReqs)+len(b.QueryTxs)+len(b.Acks))
-	for i := range b.FailedReqs {
-		h := b.FailedReqs[i].Header.Hash()
-		hs = append(hs, &h)
+// computeMerkleRoot commits to the complete members of the block, not only to the hashes that they
+// carry. The lists need no separator, because the encodings of a request, a query and an ack never
+// match.
+func (b *Block) computeMerkleRoot() (root hash.Hash, err error) {
+	members := make([]canMarshalHash, 0, len(b.FailedReqs)+len(b.QueryTxs)+len(b.Acks))
+	for _, r := range b.FailedReqs {
+		members = append(members, r)
 	}
-	for i := range b.QueryTxs {
-		h := b.QueryTxs[i].Response.Hash()
-		hs = append(hs, &h)
+	for _, q := range b.QueryTxs {
+		members = append(members, q)
 	}
-	for i := range b.Acks {
-		h := b.Acks[i].Hash()
-		hs = append(hs, &h)
+	for _, a := range b.Acks {
+		members = append(members, a)
 	}
-	return *merkle.NewMerkle(hs).GetRoot()
+	hs := make([]*hash.Hash, len(members))
+	for i, m := range members {
+		hs[i] = new(hash.Hash)
+		if err = buildHash(m, hs[i]); err != nil {
+			return
+		}
+	}
+	return *merkle.NewMerkle(hs).GetRoot(), nil
 }
 
 // Blocks is Block (reference) array.

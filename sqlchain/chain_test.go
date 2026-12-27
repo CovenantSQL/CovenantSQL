@@ -36,6 +36,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
+	"github.com/CovenantSQL/CovenantSQL/utils"
 )
 
 var (
@@ -124,6 +125,94 @@ func TestCheckAndPushNewBlockSigner(t *testing.T) {
 			t.Errorf("unexpected error for a block of %s signed by another key: %v", producer, err)
 		}
 	}
+}
+
+func TestCheckAndPushNewBlockMembers(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("error occurred: %v", err)
+		}
+	}
+	_, peers, err := createTestPeers(2)
+	must(err)
+	pk, err := kms.GetLocalPrivateKey()
+	must(err)
+	genesis, err := createRandomBlock(genesisHash, true)
+	must(err)
+	genesis.SignedHeader.Timestamp = time.Now().UTC().Add(-time.Minute)
+	must(genesis.PackAsGenesis())
+
+	c, err := NewChain(&Config{
+		// The chains of a process share their storage, which keeps them apart by this ID
+		DatabaseID:      proto.DatabaseID(genesis.BlockHash().String()),
+		ChainFilePrefix: path.Join(testDataDir, t.Name()),
+		DataFile:        path.Join(t.TempDir(), "db"),
+		Genesis:         genesis,
+		Period:          testPeriod,
+		Tick:            testTick,
+		Server:          peers.Servers[0],
+		Peers:           peers,
+		QueryTTL:        testQueryTTL,
+		UpdatePeriod:    testUpdatePeriod,
+	})
+	must(err)
+	t.Cleanup(func() { _ = c.st.Close(false) })
+	c.rt.SetNextTurn(2) // the turn of peers.Servers[1] just ended
+	user, err := newRandomNode(c, true)
+	must(err)
+
+	request := func(qt types.QueryType, pattern string) *types.Request {
+		req, err := user.buildQuery(qt, []types.Query{buildQuery(pattern)})
+		must(err)
+		return req
+	}
+	// newBlock returns a block that the producer built and signed, as a peer decodes it
+	newBlock := func(writes ...*types.Request) *types.Block {
+		block := &types.Block{SignedHeader: types.SignedHeader{Header: types.Header{
+			Producer:   peers.Servers[1],
+			ParentHash: *genesis.BlockHash(),
+			Timestamp:  genesis.Timestamp().Add(testPeriod * 3 / 2),
+		}}}
+		for i, req := range writes {
+			resp := &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
+				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: uint64(i),
+			}}
+			must(resp.BuildHash())
+			block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: req, Response: resp})
+		}
+		must(block.PackAndSignBlock(pk))
+		enc, err := utils.EncodeMsgPack(block)
+		must(err)
+		decoded := &types.Block{}
+		must(utils.DecodeMsgPack(enc.Bytes(), decoded))
+		return decoded
+	}
+	expectRows := func(query, expected string) {
+		t.Helper()
+		resp, err := c.Query(request(types.ReadQuery, query), false)
+		must(err)
+		if rows := fmt.Sprint(resp.Payload.Rows); rows != expected {
+			t.Errorf("unexpected rows of %s: %s", query, rows)
+		}
+	}
+
+	create := request(types.WriteQuery, "CREATE TABLE t (v INT)")
+	insert := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
+	// The producer signed this block, and another peer changed it
+	changed := newBlock(create, insert, insert)
+	changed.QueryTxs[1].Request.Payload.Queries[0].Pattern = "INSERT INTO t VALUES (2)"
+	if err = c.CheckAndPushNewBlock(changed); err != types.ErrMerkleRootVerification {
+		t.Errorf("unexpected error for a block with a changed write: %v", err)
+	}
+	// Not even the valid write before it may have been executed
+	expectRows("SHOW TABLES", "[]")
+
+	// A client sent the same write twice
+	if err = c.CheckAndPushNewBlock(newBlock(create, insert, insert)); err != nil {
+		t.Errorf("unexpected error for a valid block: %v", err)
+	}
+	expectRows("SELECT v FROM t", "[{[1]} {[1]}]")
 }
 
 func TestProcessBlocksBillingError(t *testing.T) {

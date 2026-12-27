@@ -17,7 +17,6 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"expvar"
 	"fmt"
@@ -41,9 +40,6 @@ import (
 const (
 	// DBKayakRPCName defines rpc service name of database internal consensus.
 	DBKayakRPCName = "DBC" // aka. database consensus
-
-	// DBMetaFileName defines dbms meta file name.
-	DBMetaFileName = "db.meta"
 
 	// DefaultSlowQueryTime defines the default slow query log time
 	DefaultSlowQueryTime = time.Second * 5
@@ -119,76 +115,14 @@ func NewDBMS(cfg *DBMSConfig) (dbms *DBMS, err error) {
 	return
 }
 
-func (dbms *DBMS) readMeta() (meta *DBMSMeta, err error) {
-	filePath := filepath.Join(dbms.cfg.RootDir, DBMetaFileName)
-	meta = NewDBMSMeta()
-
-	var fileContent []byte
-
-	if fileContent, err = os.ReadFile(filePath); err != nil {
-		// if not exists
-		if os.IsNotExist(err) {
-			// new without meta
-			err = nil
-			return
-		}
-
-		return
-	}
-
-	err = utils.DecodeMsgPack(fileContent, meta)
-
-	// create empty meta if meta map is nil
-	if err == nil && meta.DBS == nil {
-		meta = NewDBMSMeta()
-	}
-
-	return
-}
-
-func (dbms *DBMS) writeMeta() (err error) {
-	meta := NewDBMSMeta()
-
-	dbms.dbMap.Range(func(key, value interface{}) bool {
-		dbID := key.(proto.DatabaseID)
-		meta.DBS[dbID] = true
-		return true
-	})
-
-	var buf *bytes.Buffer
-	if buf, err = utils.EncodeMsgPack(meta); err != nil {
-		return
-	}
-
-	filePath := filepath.Join(dbms.cfg.RootDir, DBMetaFileName)
-	err = os.WriteFile(filePath, buf.Bytes(), 0644)
-
-	return
-}
-
-// Init defines dbms init logic.
-func (dbms *DBMS) Init() (err error) {
-	// read meta
-	var localMeta *DBMSMeta
-	if localMeta, err = dbms.readMeta(); err != nil {
-		err = fmt.Errorf("read dbms meta failed: %w", err)
-		return
-	}
-
-	// load current peers info from block producer
-	var dbMapping = dbms.busService.GetCurrentDBMapping()
-
-	// init database
-	if err = dbms.initDatabases(localMeta, dbMapping); err != nil {
-		err = fmt.Errorf("init databases with meta failed: %w", err)
-		return
-	}
+// Init starts the databases of the miner, and calls syncDatabases again after each new answer
+// with their profiles.
+func (dbms *DBMS) Init() {
+	dbms.syncDatabases(dbms.busService.GetCurrentDBMapping(), nil)
 
 	dbms.busService.Start(func() {
 		dbms.syncDatabases(dbms.busService.GetCurrentDBMapping(), dbms.cfg.OnCreateDatabase)
 	})
-
-	return
 }
 
 // syncDatabases sets the billing heights of the running databases to those of their profiles and
@@ -306,23 +240,6 @@ func (dbms *DBMS) UpdatePermission(dbID proto.DatabaseID, user proto.AccountAddr
 	return
 }
 
-func (dbms *DBMS) initDatabases(
-	meta *DBMSMeta, profiles map[proto.DatabaseID]*types.SQLChainProfile) (err error,
-) {
-	dbms.syncDatabases(profiles, nil)
-
-	// a database without a profile does not run, so Drop fails and ends the start
-	for dbID := range meta.DBS {
-		if _, exists := profiles[dbID]; !exists {
-			if err = dbms.Drop(dbID); err != nil {
-				return
-			}
-		}
-	}
-
-	return
-}
-
 // Create add new database to the miner dbms.
 func (dbms *DBMS) Create(instance *types.ServiceInstance, cleanup bool) (err error) {
 	if _, alreadyExists := dbms.getMeta(instance.DatabaseID); alreadyExists {
@@ -343,12 +260,8 @@ func (dbms *DBMS) Create(instance *types.ServiceInstance, cleanup bool) (err err
 
 	defer func() {
 		// close on failed
-		if err != nil {
-			if db != nil {
-				db.Shutdown()
-			}
-
-			dbms.removeMeta(instance.DatabaseID)
+		if err != nil && db != nil {
+			db.Shutdown()
 		}
 	}()
 
@@ -378,9 +291,8 @@ func (dbms *DBMS) Create(instance *types.ServiceInstance, cleanup bool) (err err
 		return
 	}
 
-	// add to meta
-	if err = dbms.addMeta(instance.DatabaseID, db); err != nil {
-		return
+	if _, alreadyExists := dbms.dbMap.LoadOrStore(instance.DatabaseID, db); alreadyExists {
+		return ErrAlreadyExists
 	}
 
 	// update metrics
@@ -406,8 +318,9 @@ func (dbms *DBMS) Drop(dbID proto.DatabaseID) (err error) {
 	// update metrics
 	dbCount.Add(-1)
 
-	// remove meta
-	return dbms.removeMeta(dbID)
+	dbms.dbMap.Delete(dbID)
+
+	return
 }
 
 // Update apply the new peers config to dbms.
@@ -488,19 +401,6 @@ func (dbms *DBMS) getMeta(dbID proto.DatabaseID) (db *Database, exists bool) {
 	return
 }
 
-func (dbms *DBMS) addMeta(dbID proto.DatabaseID, db *Database) (err error) {
-	if _, alreadyExists := dbms.dbMap.LoadOrStore(dbID, db); alreadyExists {
-		return ErrAlreadyExists
-	}
-
-	return dbms.writeMeta()
-}
-
-func (dbms *DBMS) removeMeta(dbID proto.DatabaseID) (err error) {
-	dbms.dbMap.Delete(dbID)
-	return dbms.writeMeta()
-}
-
 func (dbms *DBMS) checkPermission(addr proto.AccountAddress,
 	dbID proto.DatabaseID, queryType types.QueryType, queries []types.Query) (err error) {
 	log.Debugf("in checkPermission, database id: %s, user addr: %s", dbID, addr.String())
@@ -562,22 +462,17 @@ func (dbms *DBMS) checkPermission(addr proto.AccountAddress,
 }
 
 // Shutdown defines dbms shutdown logic.
-func (dbms *DBMS) Shutdown() (err error) {
+func (dbms *DBMS) Shutdown() {
 	// stop first, because the bus service starts databases
 	dbms.busService.Stop()
 
 	dbms.dbMap.Range(func(_, rawDB interface{}) bool {
 		db := rawDB.(*Database)
 
-		if err = db.Shutdown(); err != nil {
+		if err := db.Shutdown(); err != nil {
 			log.WithError(err).Error("shutdown database failed")
 		}
 
 		return true
 	})
-
-	// persist meta
-	err = dbms.writeMeta()
-
-	return
 }

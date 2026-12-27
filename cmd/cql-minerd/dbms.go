@@ -48,10 +48,7 @@ func startDBMS(server *mux.Server, direct *rpc.Server, onCreateDB func()) (dbms 
 		return
 	}
 
-	if err = dbms.Init(); err != nil {
-		err = fmt.Errorf("init DBMS failed: %w", err)
-		return
-	}
+	dbms.Init()
 
 	return
 }

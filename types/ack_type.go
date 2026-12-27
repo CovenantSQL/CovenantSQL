@@ -77,6 +77,14 @@ type AckResponse struct{}
 
 // Verify checks hash and signature in ack header.
 func (sh *SignedAckHeader) Verify() (err error) {
+	// verify request hash in response header
+	if err = verifyHash(&sh.Response.Request, &sh.Response.RequestHash); err != nil {
+		return
+	}
+	// verify response hash in signed header
+	if err = verifyHash(&sh.Response, &sh.ResponseHash); err != nil {
+		return
+	}
 	return sh.DefaultHashSignVerifierImpl.Verify(&sh.AckHeader)
 }
 

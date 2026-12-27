@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path"
@@ -32,6 +33,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
@@ -202,11 +204,27 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	// The producer signed this block, and another peer changed it
 	changed := newBlock(create, insert, insert)
 	changed.QueryTxs[1].Request.Payload.Queries[0].Pattern = "INSERT INTO t VALUES (2)"
-	if err = c.CheckAndPushNewBlock(changed); err != types.ErrMerkleRootVerification {
-		t.Errorf("unexpected error for a block with a changed write: %v", err)
+	unsigned := request(types.WriteQuery, "INSERT INTO t VALUES (3)")
+	unsigned.Header.Signature = nil
+	otherDatabase := request(types.WriteQuery, "INSERT INTO t VALUES (4)")
+	otherDatabase.Header.DatabaseID = testDatabaseID
+	must(otherDatabase.Sign(user.PrivateKey))
+
+	for _, test := range []struct {
+		name  string
+		block *types.Block
+		err   error
+	}{
+		{"a changed write", changed, types.ErrMerkleRootVerification},
+		{"an unsigned write", newBlock(create, insert, unsigned), verifier.ErrSignatureNotMatch},
+		{"a write for another database", newBlock(create, insert, otherDatabase), types.ErrDatabaseNotMatch},
+	} {
+		if err = c.CheckAndPushNewBlock(test.block); !errors.Is(err, test.err) {
+			t.Errorf("unexpected error for a block with %s: %v", test.name, err)
+		}
+		// Not even the valid writes before it may have been executed
+		expectRows("SHOW TABLES", "[]")
 	}
-	// Not even the valid write before it may have been executed
-	expectRows("SHOW TABLES", "[]")
 
 	// A client sent the same write twice
 	if err = c.CheckAndPushNewBlock(newBlock(create, insert, insert)); err != nil {

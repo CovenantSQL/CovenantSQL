@@ -157,6 +157,95 @@ func TestVerifyChangedMembers(t *testing.T) {
 	})
 }
 
+func TestVerifyMembers(t *testing.T) {
+	Convey("Given a block that its producer signed", t, func() {
+		block, err := buildBlockWithMembers()
+		So(err, ShouldBeNil)
+		const dbID = proto.DatabaseID("db")
+		query := block.QueryTxs[0]
+		ack := block.Acks[0]
+
+		Convey("The members should verify at the producer and at a peer", func() {
+			So(block.VerifyMembers(dbID), ShouldBeNil)
+			enc, err := utils.EncodeMsgPack(block)
+			So(err, ShouldBeNil)
+			received := &Block{}
+			So(utils.DecodeMsgPack(enc.Bytes(), received), ShouldBeNil)
+			So(received.VerifyMembers(dbID), ShouldBeNil)
+		})
+
+		for name, test := range map[string]struct {
+			change func()
+			err    error
+		}{
+			"an unsigned query": {
+				func() { query.Request.Header.Signature = nil }, verifier.ErrSignatureNotMatch,
+			},
+			"a query with another statement than the signed one": {
+				func() { query.Request.Payload.Queries[0].Pattern = "DROP TABLE t" }, verifier.ErrHashValueNotMatch,
+			},
+			"an unsigned failed request": {
+				func() { block.FailedReqs[0].Header.Signature = nil }, verifier.ErrSignatureNotMatch,
+			},
+			"an unsigned ack": {
+				func() { ack.Signature = nil }, verifier.ErrSignatureNotMatch,
+			},
+			"an ack of another response than the one that it holds": {
+				func() {
+					ack.ResponseHash[0]++
+					So(ack.Sign(testingPrivateKey), ShouldBeNil)
+				}, verifier.ErrHashValueNotMatch,
+			},
+			"an ack that holds another request hash than that of its request": {
+				func() {
+					ack.Response.RequestHash = hash.Hash{}
+					So(buildHash(&ack.Response, &ack.ResponseHash), ShouldBeNil)
+					So(ack.Sign(testingPrivateKey), ShouldBeNil)
+				}, verifier.ErrHashValueNotMatch,
+			},
+			"a query for another database": {
+				func() {
+					query.Request.Header.DatabaseID = "other"
+					So(query.Request.Sign(testingPrivateKey), ShouldBeNil)
+				}, ErrDatabaseNotMatch,
+			},
+			"a failed request for another database": {
+				func() {
+					block.FailedReqs[0].Header.DatabaseID = "other"
+					So(block.FailedReqs[0].Sign(testingPrivateKey), ShouldBeNil)
+				}, ErrDatabaseNotMatch,
+			},
+			"an ack for another database": {
+				func() {
+					ack.Response.Request.DatabaseID = "other"
+					So(buildHash(&ack.Response.Request, &ack.Response.RequestHash), ShouldBeNil)
+					So(buildHash(&ack.Response, &ack.ResponseHash), ShouldBeNil)
+					So(ack.Sign(testingPrivateKey), ShouldBeNil)
+				}, ErrDatabaseNotMatch,
+			},
+			"a response with another hash": {
+				func() { query.Response.RowCount++ }, verifier.ErrHashValueNotMatch,
+			},
+			"a response to another request": {
+				func() { query.Request = block.FailedReqs[0] }, ErrHashVerification,
+			},
+			"a response with the header of another request": {
+				func() {
+					query.Response.Request.SeqNo++
+					So(query.Response.BuildHash(), ShouldBeNil)
+				}, verifier.ErrHashValueNotMatch,
+			},
+		} {
+			Convey("The members should not verify with "+name, func() {
+				test.change()
+				So(block.PackAndSignBlock(testingPrivateKey), ShouldBeNil)
+				So(block.Verify(), ShouldBeNil)
+				So(errors.Is(block.VerifyMembers(dbID), test.err), ShouldBeTrue)
+			})
+		}
+	})
+}
+
 func TestHeaderMarshalUnmarshaler(t *testing.T) {
 	block, err := CreateRandomBlock(genesisHash, false)
 

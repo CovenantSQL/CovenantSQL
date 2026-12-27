@@ -992,6 +992,12 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 		return
 	}
 
+	// Before the replay, which does not undo the queries that it has executed
+	if err = block.VerifyMembers(c.databaseID); err != nil {
+		le.WithError(err).Error("failed to verify block members")
+		return
+	}
+
 	// TODO(leventeliu): check if too many periods are skipped or store block for future use.
 	// if height-c.rt.getHead().Height > X {
 	// 	...

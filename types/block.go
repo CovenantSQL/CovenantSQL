@@ -111,7 +111,7 @@ func (b *Block) PackAsGenesis() (err error) {
 	return b.SignedHeader.ComputeHash()
 }
 
-// Verify verifies the members, merkle root and header signature of the block.
+// Verify rejects nil members and verifies the merkle root and header signature of the block.
 func (b *Block) Verify() (err error) {
 	// Reject nil members, which computing the merkle root and replaying the block dereference.
 	for _, r := range b.FailedReqs {
@@ -138,6 +138,48 @@ func (b *Block) Verify() (err error) {
 		return ErrMerkleRootVerification
 	}
 	return b.SignedHeader.Verify()
+}
+
+// VerifyMembers verifies the requests and acks in the block: their hashes and signatures, that they
+// are for database dbID and that each response is to its request. It must depend on nothing but the
+// block and its chain, so that all peers refuse the same blocks. Call Verify first, which rejects nil
+// members.
+func (b *Block) VerifyMembers(dbID proto.DatabaseID) (err error) {
+	for _, r := range b.FailedReqs {
+		if r.Header.DatabaseID != dbID {
+			return ErrDatabaseNotMatch
+		}
+		if err = r.Verify(); err != nil {
+			return
+		}
+	}
+	for _, q := range b.QueryTxs {
+		if q.Request.Header.DatabaseID != dbID {
+			return ErrDatabaseNotMatch
+		}
+		if err = q.Request.Verify(); err != nil {
+			return
+		}
+		reqHash := q.Request.Header.Hash()
+		if !q.Response.RequestHash.IsEqual(&reqHash) {
+			return ErrHashVerification
+		}
+		if err = verifyHash(&q.Response.Request, &reqHash); err != nil {
+			return
+		}
+		if err = q.Response.VerifyHash(); err != nil {
+			return
+		}
+	}
+	for _, a := range b.Acks {
+		if a.Response.Request.DatabaseID != dbID {
+			return ErrDatabaseNotMatch
+		}
+		if err = a.Verify(); err != nil {
+			return
+		}
+	}
+	return
 }
 
 // VerifyAsGenesis verifies the block as a genesis block.

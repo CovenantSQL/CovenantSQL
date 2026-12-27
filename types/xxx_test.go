@@ -153,9 +153,10 @@ func buildRequest(qt QueryType, qs []Query) (r *Request) {
 	r = &Request{
 		Header: SignedRequestHeader{
 			RequestHeader: RequestHeader{
-				NodeID:    id,
-				Timestamp: time.Now().UTC(),
-				QueryType: qt,
+				NodeID:     id,
+				DatabaseID: "db",
+				Timestamp:  time.Now().UTC(),
+				QueryType:  qt,
 			},
 		},
 		Payload: RequestPayload{Queries: qs},

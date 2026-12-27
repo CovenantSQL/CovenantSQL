@@ -498,7 +498,6 @@ func updateProjectOAuthConfig(c *gin.Context) {
 
 	if cfg.ClientID == "" && cfg.ClientSecret == "" {
 		// update nothing
-		_ = c.Error(err)
 		abortWithError(c, http.StatusBadRequest, ErrIncompleteOAuthConfig)
 		return
 	}
@@ -1005,7 +1004,6 @@ func addFieldsToProjectTable(c *gin.Context) {
 	// find column in current column list
 	for _, col := range ptc.Columns {
 		if strings.EqualFold(col, r.ColumnName) {
-			_ = c.Error(err)
 			abortWithError(c, http.StatusBadRequest, ErrColumnAlreadyExists)
 			return
 		}
@@ -1072,7 +1070,6 @@ func dropProjectTable(c *gin.Context) {
 	}
 
 	if ptc.IsDeleted {
-		_ = c.Error(err)
 		abortWithError(c, http.StatusNotFound, ErrTableNotExists)
 		return
 	}
@@ -1197,7 +1194,6 @@ func updateProjectTableRules(c *gin.Context) {
 		ptc.Rules = r.Rules
 		rulesCtx.toUpdate = pc
 	} else {
-		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrTableNotExists)
 		return
 	}

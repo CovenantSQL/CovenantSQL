@@ -29,7 +29,6 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/task"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
-	"github.com/CovenantSQL/CovenantSQL/rpc"
 	"github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
@@ -111,10 +110,6 @@ func getDatabaseLeaderNodeID(dbID proto.DatabaseID) (nodeID proto.NodeID, err er
 	nodeID = profile.Miners[0].NodeID
 
 	return
-}
-
-func getNodePCaller(nodeID proto.NodeID) rpc.PCaller {
-	return mux.NewPersistentCaller(nodeID)
 }
 
 func formatUnixTime(t int64) interface{} {

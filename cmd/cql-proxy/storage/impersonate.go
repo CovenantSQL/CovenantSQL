@@ -34,7 +34,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
-	"github.com/CovenantSQL/CovenantSQL/rpc"
+	"github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
 
@@ -92,16 +92,23 @@ func (r *impersonatedResult) RowsAffected() (int64, error) {
 	return r.affectedRows, nil
 }
 
-type impersonatedDB struct {
-	rpc    rpc.PCaller
+// project is where a query goes, the node that sends it and the key that signs it.
+type project struct {
+	leader proto.NodeID
 	nodeID proto.NodeID
 	db     proto.DatabaseID
 	key    *asymmetric.PrivateKey
 }
 
+// projectKey is the context key of the project of a query.
+type projectKey struct{}
+
+// impersonatedDB sends a query to the project in its context.
+type impersonatedDB struct{}
+
 func (d *impersonatedDB) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (
 	result driver.Result, err error) {
-	resp, err := d.sendQuery(query, args, types.WriteQuery)
+	resp, err := ctx.Value(projectKey{}).(*project).sendQuery(query, args, types.WriteQuery)
 	if err != nil {
 		err = fmt.Errorf("send query failed: %w", err)
 		return
@@ -117,7 +124,7 @@ func (d *impersonatedDB) ExecContext(ctx context.Context, query string, args []d
 
 func (d *impersonatedDB) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (
 	rows driver.Rows, err error) {
-	resp, err := d.sendQuery(query, args, types.ReadQuery)
+	resp, err := ctx.Value(projectKey{}).(*project).sendQuery(query, args, types.ReadQuery)
 	if err != nil {
 		err = fmt.Errorf("send query failed: %w", err)
 		return
@@ -132,7 +139,7 @@ func (d *impersonatedDB) QueryContext(ctx context.Context, query string, args []
 	return
 }
 
-func (d *impersonatedDB) sendQuery(query string, args []driver.NamedValue, queryType types.QueryType) (
+func (d *project) sendQuery(query string, args []driver.NamedValue, queryType types.QueryType) (
 	resp *types.Response, err error) {
 	var (
 		connID, seqNo = allocateConnAndSeq()
@@ -175,7 +182,7 @@ func (d *impersonatedDB) sendQuery(query string, args []driver.NamedValue, query
 		return
 	}
 
-	err = d.rpc.Call(route.DBSQuery.String(), req, resp)
+	err = mux.NewCaller().CallNode(d.leader, route.DBSQuery.String(), req, resp)
 	if err != nil {
 		err = fmt.Errorf("send query rpc failed: %w", err)
 		return
@@ -196,12 +203,12 @@ func (d *impersonatedDB) sendQuery(query string, args []driver.NamedValue, query
 	return
 }
 
-func (d *impersonatedDB) sendAck(ack *types.Ack) {
+func (d *project) sendAck(ack *types.Ack) {
 	if err := ack.Sign(d.key); err != nil {
 		return
 	}
 
-	_ = d.rpc.Call(route.DBSAck.String(), ack, nil)
+	_ = mux.NewCaller().CallNode(d.leader, route.DBSAck.String(), ack, nil)
 }
 
 func (d *impersonatedDB) Open(name string) (driver.Conn, error) {
@@ -209,10 +216,7 @@ func (d *impersonatedDB) Open(name string) (driver.Conn, error) {
 }
 
 func (d *impersonatedDB) Prepare(query string) (driver.Stmt, error) {
-	return &impersonatedStmt{
-		db:    d,
-		query: query,
-	}, nil
+	return nil, errors.New("prepared statement not supported")
 }
 
 func (d *impersonatedDB) Close() error {
@@ -229,35 +233,6 @@ func (d *impersonatedDB) Connect(context.Context) (driver.Conn, error) {
 
 func (d *impersonatedDB) Driver() driver.Driver {
 	return d
-}
-
-type impersonatedStmt struct {
-	db    *impersonatedDB
-	query string
-}
-
-func (s *impersonatedStmt) Close() error {
-	return nil
-}
-
-func (s *impersonatedStmt) NumInput() int {
-	return -1
-}
-
-func (s *impersonatedStmt) Exec(args []driver.Value) (driver.Result, error) {
-	return s.db.ExecContext(context.Background(), s.query, convertOldArgs(args))
-}
-
-func (s *impersonatedStmt) Query(args []driver.Value) (driver.Rows, error) {
-	return s.db.QueryContext(context.Background(), s.query, convertOldArgs(args))
-}
-
-func (s *impersonatedStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	return s.db.ExecContext(ctx, s.query, args)
-}
-
-func (s *impersonatedStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	return s.db.QueryContext(ctx, s.query, args)
 }
 
 func allocateConnAndSeq() (connID uint64, seqNo uint64) {
@@ -286,29 +261,24 @@ func putBackConn(connID uint64) {
 	connIDAvail = append(connIDAvail, connID)
 }
 
-func convertOldArgs(args []driver.Value) (dargs []driver.NamedValue) {
-	dargs = make([]driver.NamedValue, len(args))
-
-	for i, v := range args {
-		dargs[i] = driver.NamedValue{
-			Ordinal: i + 1,
-			Value:   v,
-		}
-	}
-
-	return
-}
+// impersonated is the handle of all projects. A handle per project would have
+// to be closed after its use, so the project comes with the context instead.
+var impersonated = func() *gorp.DbMap {
+	db := sql.OpenDB(&impersonatedDB{})
+	// Reading the result of a write locks its connection, which must not run a query of another
+	// project by then.
+	db.SetMaxIdleConns(0)
+	return &gorp.DbMap{Db: db, Dialect: gorp.SqliteDialect{}}
+}()
 
 // NewImpersonatedDB returns new database wrapper for project.
-func NewImpersonatedDB(nodeID proto.NodeID, rpc rpc.PCaller, dbID proto.DatabaseID,
+func NewImpersonatedDB(nodeID, leader proto.NodeID, dbID proto.DatabaseID,
 	key *asymmetric.PrivateKey) *gorp.DbMap {
-	return &gorp.DbMap{
-		Db: sql.OpenDB(&impersonatedDB{
-			nodeID: nodeID,
-			db:     dbID,
-			key:    key,
-			rpc:    rpc,
-		}),
-		Dialect: gorp.SqliteDialect{},
-	}
+	ctx := context.WithValue(context.Background(), projectKey{}, &project{
+		leader: leader,
+		nodeID: nodeID,
+		db:     dbID,
+		key:    key,
+	})
+	return impersonated.WithContext(ctx).(*gorp.DbMap)
 }

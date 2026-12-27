@@ -180,13 +180,13 @@ func TestState(t *testing.T) {
 			So(st2.Replay(setup, resp), ShouldBeNil)
 
 			// sqlparser also finds two statements in the first, so the sanitizer refuses it. In the
-			// second, sqlparser reads "#p; ..." in the EXPLAIN tail it skips as a comment, while
-			// SQLite reads a parameter, which takes the argument, and a second statement, so only
-			// the driver refuses it. The INSERT adds a constant, because the authorizer already
-			// denies random().
+			// second, sqlparser reads a string after "#p(" in the EXPLAIN tail it skips, while
+			// SQLite reads the parameter "#p(')", which takes the argument, and a second statement,
+			// so only the driver refuses it. The INSERT adds a constant, because the authorizer
+			// already denies random().
 			for _, q := range []string{
 				`create index i on t(a) where a = 'x;select 2 --'; insert into r values(1)`,
-				`explain select #p; insert into r values(1)`,
+				`explain select #p('); insert into r values(1) --'`,
 			} {
 				for _, qt := range []types.QueryType{types.WriteQuery, types.ReadQuery} {
 					_, _, err = st1.Query(buildRequest(qt, []types.Query{buildQuery(q, 1)}), true)
@@ -253,10 +253,18 @@ func TestState(t *testing.T) {
 				_, err = query(types.WriteQuery, `create table g (a float(24) default current_timestamp)`)
 				So(err, ShouldWrap, ErrStatefulQueryParts)
 			})
-			Convey("An empty executable comment does not panic", func() {
-				So(func() { rows, err = query(types.ReadQuery, `select /*!*/ 1`) }, ShouldNotPanic)
+			Convey("/*! is a comment like any other", func() {
+				rows, err = query(types.ReadQuery, `select /*! random(), */ 1`)
 				So(err, ShouldBeNil)
-				So(rows[0].Values[0], ShouldEqual, int64(1))
+				So(rows[0].Values, ShouldResemble, []interface{}{int64(1)})
+			})
+			Convey("// does not start a comment", func() {
+				_, err = query(types.ReadQuery, `select 1 //**/ random()`)
+				So(err, ShouldWrap, ErrStatefulQueryParts)
+			})
+			Convey("# does not start a comment", func() {
+				_, _, _, err = convertQueryAndBuildArgs(`explain select #p; select 2`, nil)
+				So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 			})
 		})
 		Convey("When a basic KV table is created", func() {

@@ -18,6 +18,7 @@ package worker
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"reflect"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/kayak"
+	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/sqlchain"
@@ -42,7 +44,10 @@ import (
 
 var rootHash = hash.Hash{}
 
-const PubKeyStorePath = "./public.keystore"
+const (
+	PubKeyStorePath = "./public.keystore"
+	testDatabaseID  = proto.DatabaseID("00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9")
+)
 
 // cancelCommitHandler cancels the caller only after kayak has dequeued the commit.
 type cancelCommitHandler struct {
@@ -89,7 +94,7 @@ func TestSingleDatabase(t *testing.T) {
 
 		// create file
 		cfg := &DBConfig{
-			DatabaseID:       "00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9",
+			DatabaseID:       testDatabaseID,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
 			ChainMux:         chainMuxService,
@@ -482,6 +487,123 @@ func TestSingleDatabase(t *testing.T) {
 	})
 }
 
+// fetchedLogs is a leader that sends its logs only when they are fetched.
+type fetchedLogs map[uint64]*kt.Log
+
+func (l fetchedLogs) Call(_ string, req interface{}, resp interface{}) error {
+	resp.(*kt.FetchResponse).Log = l[req.(*kt.FetchRequest).Index]
+	return nil
+}
+
+func TestCommitFetchedLogs(t *testing.T) {
+	Convey("Given a follower that missed the prepare logs of some writes", t, func() {
+		cleanup, server, err := initNode()
+		So(err, ShouldBeNil)
+		defer cleanup()
+		// the chain does not look for blocks at its peer, which does not run
+		conf.GConf.SQLChainPeriod = time.Hour
+		rootDir, err := os.MkdirTemp("", "db_test_")
+		So(err, ShouldBeNil)
+		defer os.RemoveAll(rootDir)
+		kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
+		So(err, ShouldBeNil)
+		chainMuxService, err := sqlchain.NewMuxService("sqlchain", server)
+		So(err, ShouldBeNil)
+
+		peers, err := getPeers(1)
+		So(err, ShouldBeNil)
+		leader := proto.NodeID("0000000000000000000000000000000000000000000000000000000000000001")
+		peers.Leader = leader
+		peers.Servers = append(peers.Servers, leader)
+		privateKey, _, err := getKeys()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privateKey), ShouldBeNil)
+
+		cfg := &DBConfig{
+			// the chains of a process share their storage, which keeps them apart by this ID
+			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			RootDir:          rootDir,
+			DataDir:          rootDir,
+			KayakMux:         kayakMuxService,
+			ChainMux:         chainMuxService,
+			MaxWriteTimeGap:  5 * time.Second,
+			UpdateBlockCount: 2,
+		}
+		genesis, err := types.CreateRandomBlock(rootHash, true)
+		So(err, ShouldBeNil)
+		db, err := NewDatabase(cfg, peers, genesis)
+		So(err, ShouldBeNil)
+		defer func() { _ = db.Shutdown() }()
+
+		missed := fetchedLogs{}
+		db.kayakRuntime.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller { return missed }
+
+		var index uint64 // of the next log
+		request := func(qt types.QueryType, id proto.DatabaseID, age time.Duration, query string) *types.Request {
+			req, err := buildQueryEx(qt, 1, index+1, age, id, []string{query})
+			So(err, ShouldBeNil)
+			return req
+		}
+		// logs returns the prepare log and the commit log of the next write
+		logs := func(req *types.Request) (prepare, commit *kt.Log) {
+			data, err := db.EncodePayload(req)
+			So(err, ShouldBeNil)
+			prepare = &kt.Log{LogHeader: kt.LogHeader{Index: index, Type: kt.LogPrepare, Producer: leader}, Data: data}
+			data = binary.BigEndian.AppendUint64(nil, index)
+			if index > 0 {
+				data = binary.BigEndian.AppendUint64(data, index-1) // the commit log before
+			}
+			commit = &kt.Log{LogHeader: kt.LogHeader{Index: index + 1, Type: kt.LogCommit, Producer: leader}, Data: data}
+			index += 2
+			return
+		}
+		push := func(query string) {
+			prepare, commit := logs(request(types.WriteQuery, cfg.DatabaseID, 0, query))
+			So(db.kayakRuntime.FollowerApply(leader, prepare), ShouldBeNil)
+			So(db.kayakRuntime.FollowerApply(leader, commit), ShouldBeNil)
+		}
+		rows := func() (values []interface{}) {
+			resp, err := db.chain.Query(request(types.ReadQuery, cfg.DatabaseID, 0, "SELECT v FROM t"), false)
+			So(err, ShouldBeNil)
+			for _, row := range resp.Payload.Rows {
+				values = append(values, row.Values...)
+			}
+			return
+		}
+
+		Convey("It should execute the writes that are signed for its database, and only those", func() {
+			push("CREATE TABLE t (v INT)")
+
+			unsigned := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
+			unsigned.Header.Signature = nil
+			otherDatabase := request(types.WriteQuery, testDatabaseID, 0, "INSERT INTO t VALUES (2)")
+			expired := request(types.WriteQuery, cfg.DatabaseID, 2*cfg.MaxWriteTimeGap, "INSERT INTO t VALUES (3)")
+			// the follower waits LogWaitTimeout before it fetches a log, here for all three at once
+			var commits []*kt.Log
+			for _, req := range []*types.Request{unsigned, otherDatabase, expired} {
+				prepare, commit := logs(req)
+				missed[prepare.Index] = prepare
+				commits = append(commits, commit)
+			}
+			errs := make(chan error)
+			for _, commit := range commits {
+				go func() { errs <- db.kayakRuntime.FollowerApply(leader, commit) }()
+			}
+			for range commits {
+				So(<-errs, ShouldBeNil)
+			}
+			So(rows(), ShouldResemble, []interface{}{int64(3)})
+
+			push("INSERT INTO t VALUES (4)")
+			So(db.Shutdown(), ShouldBeNil)
+			db, err = NewDatabase(cfg, peers, genesis)
+			So(err, ShouldBeNil)
+			push("INSERT INTO t VALUES (5)")
+			So(rows(), ShouldResemble, []interface{}{int64(3), int64(4), int64(5)})
+		})
+	})
+}
+
 func TestInitFailed(t *testing.T) {
 	Convey("test database", t, func() {
 		var err error
@@ -512,7 +634,7 @@ func TestInitFailed(t *testing.T) {
 
 		// create file
 		cfg := &DBConfig{
-			DatabaseID:       "00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9",
+			DatabaseID:       testDatabaseID,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
 			ChainMux:         chainMuxService,
@@ -567,7 +689,7 @@ func TestDatabaseRecycle(t *testing.T) {
 
 		// create file
 		cfg := &DBConfig{
-			DatabaseID:       "00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9",
+			DatabaseID:       testDatabaseID,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
 			ChainMux:         chainMuxService,
@@ -700,7 +822,7 @@ func buildAck(res *types.Response) (ack *types.Ack, err error) {
 }
 
 func buildQuery(queryType types.QueryType, connID uint64, seqNo uint64, queries []string) (query *types.Request, err error) {
-	return buildQueryEx(queryType, connID, seqNo, time.Duration(0), proto.DatabaseID(""), queries)
+	return buildQueryEx(queryType, connID, seqNo, time.Duration(0), testDatabaseID, queries)
 }
 
 func buildQueryWithDatabaseID(queryType types.QueryType, connID uint64, seqNo uint64, databaseID proto.DatabaseID, queries []string) (query *types.Request, err error) {
@@ -708,7 +830,7 @@ func buildQueryWithDatabaseID(queryType types.QueryType, connID uint64, seqNo ui
 }
 
 func buildQueryWithTimeShift(queryType types.QueryType, connID uint64, seqNo uint64, timeShift time.Duration, queries []string) (query *types.Request, err error) {
-	return buildQueryEx(queryType, connID, seqNo, timeShift, proto.DatabaseID(""), queries)
+	return buildQueryEx(queryType, connID, seqNo, timeShift, testDatabaseID, queries)
 }
 
 func buildQueryEx(queryType types.QueryType, connID uint64, seqNo uint64, timeShift time.Duration, databaseID proto.DatabaseID, queries []string) (query *types.Request, err error) {

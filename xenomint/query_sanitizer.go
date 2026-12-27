@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 	"github.com/CovenantSQL/sqlparser"
@@ -241,9 +242,14 @@ AND name NOT LIKE "sqlite%%"`, name)
 
 	ifs = make([]interface{}, len(args))
 	for i, v := range args {
+		value := v.Value
+		// the msgpack codec and the hash encode a zero time as nil, so the other miners get a NULL
+		if t, ok := value.(time.Time); ok && t.IsZero() {
+			value = nil
+		}
 		ifs[i] = sql.NamedArg{
 			Name:  v.Name,
-			Value: v.Value,
+			Value: value,
 		}
 	}
 	return

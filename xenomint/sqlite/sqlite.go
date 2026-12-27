@@ -28,10 +28,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
-const (
-	serializableDriver = "sqlite3-custom"
-	dirtyReadDriver    = "sqlite3-dirty-reader"
-)
+const serializableDriver = "sqlite3-custom"
 
 // deniedFuncs are the functions that would make the miners of a database diverge: random
 // values, loaded code, memory addresses, the SQLite build and file layout, copies between
@@ -48,9 +45,9 @@ var deniedFuncs = map[string]bool{
 }
 
 // allowedPragmas are the only PRAGMAs allowed once the authorizer is installed: the table_info
-// that SHOW is rewritten to. The DSN PRAGMAs and the dirty reader's read_uncommitted run before
-// that. Any other PRAGMA may report the build or the host, and some, like rekey and
-// case_sensitive_like, act as soon as SQLite compiles them, even under EXPLAIN.
+// that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may report the
+// build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite compiles
+// them, even under EXPLAIN.
 var allowedPragmas = map[string]bool{"table_info": true}
 
 func authorize(op int, arg1, arg2, db string) int {
@@ -96,18 +93,6 @@ func init() {
 
 	// Each query runs as one statement, so that what SQLite runs is the statement the query
 	// sanitizer checked; SQLite and sqlparser may split a script differently.
-	sql.Register(dirtyReadDriver, &sqlite3.SQLiteDriver{
-		SingleStatement: true,
-		ConnectHook: func(c *sqlite3.SQLiteConn) (err error) {
-			if _, err = c.Exec("PRAGMA read_uncommitted=1", nil); err != nil {
-				return
-			}
-			if err = regCustomFunc(c); err != nil {
-				return
-			}
-			return
-		},
-	})
 	sql.Register(serializableDriver, &sqlite3.SQLiteDriver{
 		SingleStatement: true,
 		ConnectHook: func(c *sqlite3.SQLiteConn) (err error) {
@@ -121,20 +106,16 @@ func init() {
 
 // SQLite3 is the sqlite3 implementation of the xenomint/interfaces.Storage interface.
 type SQLite3 struct {
-	filename    string
-	dirtyReader *sql.DB
-	reader      *sql.DB
-	writer      *sql.DB
+	filename string
+	reader   *sql.DB
+	writer   *sql.DB
 }
 
 // NewSqlite returns a new SQLite3 instance attached to filename.
 func NewSqlite(filename string) (s *SQLite3, err error) {
 	var (
-		instance  = &SQLite3{filename: filename}
-		shmRODSN  string
-		privRODSN string
-		shmRWDSN  string
-		dsn       *storage.DSN
+		instance = &SQLite3{filename: filename}
+		dsn      *storage.DSN
 	)
 
 	if dsn, err = storage.NewDSN(filename); err != nil {
@@ -144,29 +125,14 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 	// see the current time: 'now' in any form gives NULL.
 	dsn.AddParam("vfs", "nocurrenttime")
 
-	dsnRO := dsn.Clone()
-	dsnRO.AddParam("_journal_mode", "WAL")
-	dsnRO.AddParam("_query_only", "on")
-	dsnRO.AddParam("cache", "shared")
-	shmRODSN = dsnRO.Format()
+	dsn.AddParam("_journal_mode", "WAL")
+	readerDSN := dsn.Clone()
+	readerDSN.AddParam("_query_only", "on")
 
-	dsnPrivRO := dsn.Clone()
-	dsnPrivRO.AddParam("_journal_mode", "WAL")
-	dsnPrivRO.AddParam("_query_only", "on")
-	privRODSN = dsnPrivRO.Format()
-
-	dsnSHMRW := dsn.Clone()
-	dsnSHMRW.AddParam("_journal_mode", "WAL")
-	dsnSHMRW.AddParam("cache", "shared")
-	shmRWDSN = dsnSHMRW.Format()
-
-	if instance.dirtyReader, err = sql.Open(dirtyReadDriver, shmRODSN); err != nil {
+	if instance.reader, err = sql.Open(serializableDriver, readerDSN.Format()); err != nil {
 		return
 	}
-	if instance.reader, err = sql.Open(serializableDriver, privRODSN); err != nil {
-		return
-	}
-	if instance.writer, err = sql.Open(serializableDriver, shmRWDSN); err != nil {
+	if instance.writer, err = sql.Open(serializableDriver, dsn.Format()); err != nil {
 		return
 	}
 	// The first connection to a new file changes its journal mode, which fails if others connect
@@ -177,11 +143,6 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 	}
 	s = instance
 	return
-}
-
-// DirtyReader implements DirtyReader method of the xenomint/interfaces.Storage interface.
-func (s *SQLite3) DirtyReader() *sql.DB {
-	return s.dirtyReader
 }
 
 // Reader implements Reader method of the xenomint/interfaces.Storage interface.
@@ -196,9 +157,6 @@ func (s *SQLite3) Writer() *sql.DB {
 
 // Close implements Close method of the xenomint/interfaces.Storage interface.
 func (s *SQLite3) Close() (err error) {
-	if err = s.dirtyReader.Close(); err != nil {
-		return
-	}
 	if err = s.reader.Close(); err != nil {
 		return
 	}

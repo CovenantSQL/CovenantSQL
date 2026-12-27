@@ -1224,6 +1224,28 @@ func TestWriteRequest(t *testing.T) {
 			}
 			So(leader.getSeq(), ShouldEqual, 102)
 		})
+		Convey("A block of another miner should not drop the writes that no block has", func() {
+			Convey("If it has no writes", func() {
+				So(leader.ReplayBlock(blockOf(buildRequest(types.ReadQuery, []types.Query{
+					buildQuery(`SELECT a FROM t`),
+				}), 0)), ShouldBeNil)
+				unchanged()
+			})
+			Convey("If it has a write that this miner executed before", func() {
+				_, queries := leader.CommitEx()
+				block := blockOf(queries[0].Req, 0)
+				So(replica.ReplayBlock(block), ShouldBeNil)
+				So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+				So(leader.ReplayBlock(block), ShouldBeNil)
+				replicate()
+				So(read(replica, `SELECT a FROM t`), ShouldResemble, row3)
+			})
+			Convey("If it has a newer write", func() {
+				So(leader.ReplayBlock(blockOf(request(`INSERT INTO t VALUES (3)`), 2)), ShouldBeNil)
+				_, queries := leader.CommitEx()
+				So(queries, ShouldHaveLength, 1)
+			})
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

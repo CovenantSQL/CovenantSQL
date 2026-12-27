@@ -291,7 +291,7 @@ func (s *State) write(
 		}
 		writeDone = time.Since(start)
 		if isLeader {
-			s.pool.enqueue(lastSeq, query)
+			s.pool.enqueue(query)
 		}
 		enqueued = time.Since(start)
 		return
@@ -318,23 +318,20 @@ func (s *State) write(
 	return
 }
 
-// ReplayBlock replays the queries from block. It also checks and skips some preceding pooled
-// queries.
+// ReplayBlock replays the writes of block and skips those that this miner has already executed.
 func (s *State) ReplayBlock(block *types.Block) (err error) {
-	var lastsp uint64 // Last lastSeq
 	s.Lock()
 	defer s.Unlock()
 	for i, q := range block.QueryTxs {
 		if q.Request.Header.QueryType == types.ReadQuery {
 			continue
 		}
-		var query = &QueryTracker{Req: q.Request, Resp: &types.Response{Header: *q.Response}}
-		lastsp = s.getSeq()
+		lastsp := s.getSeq()
 		if q.Response.ResponseHeader.LogOffset > lastsp {
 			err = ErrMissingParent
 			return
 		}
-		// Match and skip already pooled query
+		// Skip a write that this miner has already executed
 		if q.Response.ResponseHeader.LogOffset < lastsp {
 			// TODO(), recover logic after sqlchain forks by multiple write point
 			continue
@@ -348,14 +345,11 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 			err = fmt.Errorf("replay block at %d: %w", i, err)
 			return
 		}
-		s.pool.enqueue(lastsp, query)
 	}
 	// Remove duplicate failed queries from local pool
 	for _, r := range block.FailedReqs {
 		s.pool.removeFailed(r)
 	}
-	// Truncate pooled queries
-	s.pool.truncate(lastsp)
 	return
 }
 

@@ -190,6 +190,38 @@ func TestStorage(t *testing.T) {
 				So(n, ShouldEqual, 1)
 			})
 		})
+		Convey("FTS5 tables should work", func() {
+			w := st.Writer()
+			search := func(q string) (found []string) {
+				rows, err := st.Reader().Query(q)
+				So(err, ShouldBeNil)
+				defer rows.Close()
+				for rows.Next() {
+					var s string
+					So(rows.Scan(&s), ShouldBeNil)
+					found = append(found, s)
+				}
+				So(rows.Err(), ShouldBeNil)
+				return
+			}
+			Convey("And order rows by rank", func() {
+				_, err = w.Exec(`CREATE VIRTUAL TABLE "f" USING fts5("a")`)
+				So(err, ShouldBeNil)
+				_, err = w.Exec(`INSERT INTO "f" VALUES ('one two three'), ('two'), ('three')`)
+				So(err, ShouldBeNil)
+				So(search(`SELECT "a" FROM "f" WHERE "f" MATCH 'two' ORDER BY rank`),
+					ShouldResemble, []string{"two", "one two three"})
+			})
+			Convey("And find Chinese text of three characters or more with the trigram tokenizer", func() {
+				_, err = w.Exec(`CREATE VIRTUAL TABLE "f" USING fts5("a", tokenize = 'trigram')`)
+				So(err, ShouldBeNil)
+				_, err = w.Exec(`INSERT INTO "f" VALUES ('分布式数据库'), ('数据分析')`)
+				So(err, ShouldBeNil)
+				So(search(`SELECT "a" FROM "f" WHERE "f" MATCH '数据库'`), ShouldResemble, []string{"分布式数据库"})
+				So(search(`SELECT "a" FROM "f" WHERE "f" MATCH '数据'`), ShouldBeEmpty)
+				So(search(`SELECT "a" FROM "f" WHERE "a" LIKE '%数据%'`), ShouldHaveLength, 2)
+			})
+		})
 		for _, module := range []string{"fts4", "fts5"} {
 			Convey("The shadow tables of an "+module+" table should be read-only", func() {
 				w := st.Writer()
@@ -223,9 +255,12 @@ func TestStorage(t *testing.T) {
 				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
 			Convey("Through a pragma table", func() {
-				err = w.QueryRow(`SELECT count(*) FROM pragma_compile_options`).Scan(new(int))
-				So(err, ShouldNotBeNil)
-				So(err.Error(), ShouldContainSubstring, "not authorized")
+				// FTS5 itself runs PRAGMA main.data_version.
+				for _, name := range []string{"compile_options", "data_version"} {
+					err = w.QueryRow(`SELECT count(*) FROM pragma_` + name).Scan(new(int))
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldContainSubstring, "not authorized")
+				}
 			})
 			Convey("The sequence can be neither read nor changed by EXPLAIN", func() {
 				for _, q := range []string{

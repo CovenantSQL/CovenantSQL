@@ -18,6 +18,7 @@ package xenomint
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -1498,6 +1499,41 @@ func TestWriteRequest(t *testing.T) {
 					{Values: []interface{}{int64(3), int64(1)}},
 					{Values: []interface{}{int64(0), int64(0)}},
 				})
+			}
+		})
+		Convey("An fts5 table should be the same after failed requests, restarts and a replay", func() {
+			// restart gives a miner a new connection.
+			restart := func(st *State) {
+				conn, err := st.strg.Writer().Conn(ctx)
+				So(err, ShouldBeNil)
+				So(conn.Raw(func(interface{}) error { return driver.ErrBadConn }), ShouldEqual, driver.ErrBadConn)
+			}
+			const seen = `INSERT INTO r SELECT f, rank FROM f WHERE f MATCH 'one OR two' ORDER BY rank`
+			for _, qs := range [][]string{
+				{`CREATE VIRTUAL TABLE f USING fts5(x)`, `CREATE TABLE r (id, n)`},
+				{`INSERT INTO f VALUES ('one two three')`}, {`INSERT INTO f VALUES ('two'), ('four')`}, {seen},
+				{`INSERT INTO f(f, rank) VALUES ('automerge', 2)`}, {seen},
+				{`UPDATE f SET x = 'one' WHERE rowid = 2`}, {seen},
+				{`DELETE FROM f WHERE rowid = 1`}, {seen},
+				{`INSERT INTO f(f) VALUES ('rebuild')`}, {`INSERT INTO f VALUES ('two one')`}, {seen},
+				{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(3.0)')`}, {seen, `INSERT INTO f VALUES ('one')`, seen},
+			} {
+				So(write(ctx, qs...), ShouldBeNil)
+				restart(follower)
+				for _, qs := range [][]string{
+					{`INSERT INTO f(f, rank) VALUES ('secure-delete', 1)`, `INSERT INTO t VALUES (1)`},
+					{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(2.0)')`, `INSERT INTO t VALUES (1)`},
+					{`REPLACE INTO f_config VALUES ('rank', 'bm25(2.0)')`},
+				} {
+					So(write(ctx, qs...), ShouldNotBeNil)
+				}
+			}
+			replicate()
+			for _, table := range []string{"f_data", "f_idx", "f_content", "f_docsize", "f_config", "r"} {
+				rows := read(leader, `SELECT * FROM `+table)
+				So(rows, ShouldNotBeEmpty)
+				So(read(follower, `SELECT * FROM `+table), ShouldResemble, rows)
+				So(read(replica, `SELECT * FROM `+table), ShouldResemble, rows)
 			}
 		})
 		Convey("A request should see its own changes", func() {

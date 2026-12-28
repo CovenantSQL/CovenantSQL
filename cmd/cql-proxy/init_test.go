@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
@@ -47,22 +48,24 @@ func TestServerLog(t *testing.T) {
 		defer stop()
 
 		server.Handler.(*gin.Engine).GET("/panic", func(*gin.Context) { panic("test") })
-		get := func(path string) string {
+		get := func(path string, status int) string {
 			out.Reset()
 			req := httptest.NewRequest("GET", path+"?token=secret", nil)
 			req.Header.Set("X-CQL-Token", "secret")
-			server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+			w := httptest.NewRecorder()
+			server.Handler.ServeHTTP(w, req)
+			So(w.Code, ShouldEqual, status)
 			return out.String()
 		}
 
-		log := get("/v3/admin/userinfo")
+		log := get("/v3/admin/userinfo", http.StatusForbidden)
 		So(log, ShouldContainSubstring, `"/v3/admin/userinfo"`)
 		So(log, ShouldNotContainSubstring, "secret")
 
-		// a redirect to the path without the slash
-		So(get("/v3/admin/userinfo/"), ShouldNotContainSubstring, "secret")
+		// to the path without the slash
+		So(get("/v3/admin/userinfo/", http.StatusMovedPermanently), ShouldNotContainSubstring, "secret")
 
-		log = get("/panic")
+		log = get("/panic", http.StatusInternalServerError)
 		So(log, ShouldContainSubstring, "panic recovered")
 		So(log, ShouldNotContainSubstring, "secret")
 	})

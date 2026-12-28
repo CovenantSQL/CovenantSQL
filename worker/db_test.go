@@ -859,6 +859,12 @@ func TestInitFailed(t *testing.T) {
 		_, err = NewDatabase(cfg, peers, block)
 		So(err, ShouldNotBeNil)
 
+		// it can be tried again
+		peers.Term = 1
+		db, err := NewDatabase(cfg, peers, block)
+		So(err, ShouldBeNil)
+		So(db.Shutdown(), ShouldBeNil)
+
 		// invalid genesis block or database ID, no failed creation may leave goroutines behind
 		block.SignedHeader.Timestamp = block.Timestamp().Add(time.Second)
 		reasons := map[proto.DatabaseID]string{

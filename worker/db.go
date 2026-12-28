@@ -111,6 +111,9 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 			if db.kayakRuntime != nil {
 				db.kayakRuntime.Shutdown()
 			}
+			if db.kayakWal != nil {
+				db.kayakWal.Close()
+			}
 
 			// close chain
 			if db.chain != nil {

@@ -31,6 +31,7 @@ import (
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 	. "github.com/smartystreets/goconvey/convey"
 
+	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
@@ -1206,8 +1207,10 @@ func TestWriteRequest(t *testing.T) {
 			So(failed(leader), ShouldBeEmpty)
 			unchanged()
 		})
-		request := func(q string) *types.Request {
-			return buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
+		request := func(q string) (req *types.Request) {
+			req = buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
+			req.Header.DataHash = hash.THashH([]byte(q)) // each needs its own
+			return
 		}
 		Convey("A follower should execute the writes of the leader in their order", func() {
 			var (
@@ -1315,6 +1318,9 @@ func TestWriteRequest(t *testing.T) {
 			kept[3] = fourth
 			_, err := leader.WriteAt(fourth.Request, 3, false)
 			So(err, ShouldBeNil)
+			_, err = leader.WriteAt(fourth.Request, 3, true) // Kayak has it too
+			So(err, ShouldBeNil)
+			So(leader.early, ShouldHaveLength, 1)
 			commits := 0
 			setHook(func() int { commits++; return commits - 1 }) // only the first one succeeds
 			_, err = leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 2, true)

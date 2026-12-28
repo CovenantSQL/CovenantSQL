@@ -344,7 +344,10 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func()
 		// Without Sync, a power failure could bring it back instead of the next write with this offset
 		return blkDB.Delete(key, &opt.WriteOptions{Sync: true})
 	}
-	err = blkDB.Put(key, enc.Bytes(), nil)
+	if err = blkDB.Put(key, enc.Bytes(), nil); err != nil {
+		// LevelDB may have stored it before the error
+		err = errors.Join(err, drop())
+	}
 	return
 }
 

@@ -26,6 +26,7 @@ import (
 	"math/rand"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -33,6 +34,8 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 
 	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
@@ -98,6 +101,22 @@ func TestIndexKey(t *testing.T) {
 				bi1.height, bi2.height, hex.EncodeToString(k1), hex.EncodeToString(k2))
 		}
 	}
+}
+
+// fullStorage fails once to create a journal, when failAfter gets to 0.
+type fullStorage struct {
+	storage.Storage
+	failAfter int
+}
+
+func (s *fullStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
+	if fd.Type == storage.TypeJournal {
+		s.failAfter--
+		if s.failAfter == 0 {
+			return nil, syscall.ENOSPC
+		}
+	}
+	return s.Storage.Create(fd)
 }
 
 func TestNewChainAfterFailedOpen(t *testing.T) {
@@ -236,6 +255,24 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			last := write(chain, "INSERT INTO t VALUES (2)")
 			So(last.Response.LogOffset, ShouldEqual, 2)
 			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that LevelDB stored with an error should not run at the next start", func() {
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			var err error
+			blkDB, err = leveldb.Open(disk, &opt.Options{WriteBuffer: 4 * opt.KiB})
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a TEXT)")
+			// It is larger than the buffer, so LevelDB creates a journal before it, and another one after it
+			disk.failAfter = 2
+			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES ('"+strings.Repeat("a", 8*opt.KiB)+"')"), true)
+			So(err, ShouldWrap, syscall.ENOSPC)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			So(chain.Seq(), ShouldEqual, 1)
+			produce(chain, first, write(chain, "INSERT INTO t VALUES ('b')"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("A write that failed at the commit should not run at the next start", func() {

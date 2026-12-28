@@ -149,8 +149,10 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 		err     error
 	)
 
-	// Execute the request before there is a commit log. If it fails here, for whatever reason, nobody may
-	// execute it, because the next request gets its offset. Not wrapping underlying handler commit error.
+	// Execute the request before there is a commit log. If it fails here, for whatever reason, the followers
+	// must not get it from the log, because the next request gets its offset. If there is none before a
+	// restart, this node may still execute it then, and bring it to them with a block.
+	// Not wrapping underlying handler commit error.
 	cr.result, cr.err = r.doCommit(req.ctx, req.data, offset, true)
 
 	req.tm.Add("db_write")

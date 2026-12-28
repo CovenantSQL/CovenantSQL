@@ -66,8 +66,6 @@ type Runtime struct {
 	role proto.ServerRole
 	// cached followers in peers, calculated from peers info.
 	followers []proto.NodeID
-	// peers lock for peers update logic.
-	peersLock sync.RWMutex
 	// calculated min follower nodes for prepare.
 	minPreparedFollowers int
 	// calculated min follower nodes for commit.
@@ -299,11 +297,6 @@ func (r *Runtime) Apply(ctx context.Context, req interface{}) (result interface{
 			Debug("kayak leader apply")
 	}()
 
-	r.peersLock.RLock()
-	defer r.peersLock.RUnlock()
-
-	tm.Add("peers_lock")
-
 	if r.role != proto.Leader {
 		// not leader
 		err = kt.ErrNotLeader
@@ -346,11 +339,6 @@ func (r *Runtime) Fetch(ctx context.Context, caller proto.NodeID, index uint64) 
 			Debug("kayak log startFetch")
 	}()
 
-	r.peersLock.RLock()
-	defer r.peersLock.RUnlock()
-
-	tm.Add("peers_lock")
-
 	if _, found := r.peers.Find(caller); !found {
 		err = kt.ErrNotInPeer
 		return
@@ -368,23 +356,11 @@ func (r *Runtime) Fetch(ctx context.Context, caller proto.NodeID, index uint64) 
 
 // FollowerApply applies a log sent by caller, which must be the leader.
 func (r *Runtime) FollowerApply(caller proto.NodeID, l *kt.Log) (err error) {
-	r.peersLock.RLock()
-	leader := r.peers.Leader
-	r.peersLock.RUnlock()
-
-	if caller != leader {
+	if caller != r.peers.Leader {
 		return kt.ErrNotFromLeader
 	}
 
 	return r.followerApply(l, true)
-}
-
-// UpdatePeers defines entry for peers update logic.
-func (r *Runtime) UpdatePeers(peers *proto.Peers) (err error) {
-	r.peersLock.Lock()
-	defer r.peersLock.Unlock()
-
-	return
 }
 
 func (r *Runtime) updateNextIndex(ctx context.Context, l *kt.Log) {
@@ -453,11 +429,6 @@ func (r *Runtime) followerApply(l *kt.Log, checkPrepare bool) (err error) {
 			WithError(err).
 			Debug("kayak follower apply")
 	}()
-
-	r.peersLock.RLock()
-	defer r.peersLock.RUnlock()
-
-	tm.Add("peers_lock")
 
 	if r.role == proto.Leader {
 		// not follower

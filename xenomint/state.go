@@ -270,13 +270,13 @@ func execute(
 		}
 		return conn.Raw(func(c interface{}) error { return c.(*sqlite3.SQLiteConn).ResetSchema() })
 	}
+	if err = resetSchema(); err != nil {
+		return
+	}
 	if err = conn.Raw(func(c interface{}) error {
 		c.(*sqlite3.SQLiteConn).ResetChanges()
 		return nil
 	}); err != nil {
-		return
-	}
-	if err = resetSchema(); err != nil {
 		return
 	}
 	for i, pattern := range patterns {

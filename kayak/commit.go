@@ -184,10 +184,9 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 
 	defer trace.StartRegion(req.ctx, "commitCycle").End()
 
-	var err error
-
 	// write log first
-	if err = r.writeWAL(req.ctx, req.log); err != nil {
+	if err := r.writeWAL(req.ctx, req.log); err != nil {
+		req.result.Set(&commitResult{err: err})
 		return
 	}
 
@@ -201,12 +200,7 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 	// mark last commit
 	atomic.StoreUint64(&r.lastCommit, req.log.Index)
 
-	req.result.Set(&commitResult{
-		err:        err,
-		storageErr: storageErr,
-	})
-
-	return
+	req.result.Set(&commitResult{storageErr: storageErr})
 }
 
 func (r *Runtime) getPrepareLog(ctx context.Context, l *kt.Log) (lastCommitIndex uint64, pl *kt.Log, err error) {

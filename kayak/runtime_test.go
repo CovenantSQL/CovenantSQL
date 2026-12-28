@@ -152,6 +152,19 @@ func (r *recorder) Commit(req interface{}, isLeader bool) (result interface{}, e
 	return
 }
 
+// failingWal does not write logs while err is set.
+type failingWal struct {
+	kt.Wal
+	err error
+}
+
+func (w *failingWal) Write(l *kt.Log) error {
+	if w.err != nil {
+		return w.err
+	}
+	return w.Wal.Write(l)
+}
+
 type fakeMux struct {
 	mux map[proto.NodeID]*fakeService
 }
@@ -639,24 +652,33 @@ func TestRuntime(t *testing.T) {
 		So(load(1), ShouldBeNil)
 		So(load(0), ShouldWrap, kt.ErrInvalidLog)
 	})
-	Convey("test commit logs that do not follow the last commit", t, func() {
+	Convey("test commit logs that a follower cannot execute", t, func() {
 		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
 		node := proto.NodeID("000005f4f22c06f76c43c4f48d5a7ec1309cc94030cbf9ebae814172884ac8b5")
 		peers := &proto.Peers{PeersHeader: proto.PeersHeader{Leader: leader, Servers: []proto.NodeID{leader, node}}}
 		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
 		So(err, ShouldBeNil)
 		So(peers.Sign(privKey), ShouldBeNil)
-		handler := &recorder{}
+		handler, wal := &recorder{}, &failingWal{Wal: kl.NewMemWal()}
 		rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
-			Handler: handler, Peers: peers, Wal: kl.NewMemWal(), NodeID: node, LogWaitTimeout: time.Hour,
+			Handler: handler, Peers: peers, Wal: wal, NodeID: node, LogWaitTimeout: time.Hour,
 		})
 		So(err, ShouldBeNil)
 		So(rt.Start(), ShouldBeNil)
 		defer func() { _ = rt.Shutdown() }()
 		apply := func(index uint64, logType kt.LogType, data []byte) error {
-			return rt.FollowerApply(leader, &kt.Log{
-				LogHeader: kt.LogHeader{Index: index, Type: logType, Producer: leader}, Data: data,
-			})
+			done := make(chan error, 1)
+			go func() {
+				done <- rt.FollowerApply(leader, &kt.Log{
+					LogHeader: kt.LogHeader{Index: index, Type: logType, Producer: leader}, Data: data,
+				})
+			}()
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(5 * time.Second):
+				return errors.New("the log is neither applied nor refused")
+			}
 		}
 		commitData := func(prepare, last uint64) []byte {
 			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, prepare), last)
@@ -665,6 +687,10 @@ func TestRuntime(t *testing.T) {
 		So(apply(1, kt.LogPrepare, []byte("b")), ShouldBeNil)
 		So(apply(2, kt.LogCommit, commitData(0, 0)), ShouldBeNil)
 		So(apply(3, kt.LogPrepare, []byte("c")), ShouldBeNil)
+
+		wal.err = errors.New("no space")
+		So(apply(4, kt.LogCommit, commitData(1, 2)), ShouldWrap, wal.err)
+		wal.err = nil
 
 		// None of them gets into the queue before all have come
 		var all sync.WaitGroup
@@ -679,13 +705,8 @@ func TestRuntime(t *testing.T) {
 		}
 		refused := 0
 		for i := 0; i < 3; i++ {
-			select {
-			case err := <-errs:
-				if errors.Is(err, kt.ErrInvalidLog) {
-					refused++
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("a commit log is neither applied nor refused")
+			if errors.Is(<-errs, kt.ErrInvalidLog) {
+				refused++
 			}
 		}
 		So(refused, ShouldEqual, 2)

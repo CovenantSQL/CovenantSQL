@@ -375,8 +375,11 @@ func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
 // writesForBlock returns the writes that the next block of this node has. It fails if the node has executed
 // one that it no longer has, because LevelDB has lost it in a power failure, or if it lacks one before others.
 func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
+	if !c.isLeader {
+		return // it keeps none
+	}
 	next, seq, end := c.nextOffset, c.st.Seq(), c.st.End() // in this order, because writes go on
-	if writes, err = c.keptWrites(end); err != nil || !c.isLeader {
+	if writes, err = c.keptWrites(end); err != nil {
 		return
 	}
 	for _, w := range writes {

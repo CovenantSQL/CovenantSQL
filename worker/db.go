@@ -243,6 +243,11 @@ func (db *Database) Query(request *types.Request) (response *types.Response, err
 		}
 	case types.WriteQuery:
 		if db.cfg.UseEventualConsistency {
+			// Two miners that execute writes on their own give the same offset to different ones, and
+			// each skips those of the other in its blocks. Kayak refuses them on a follower as well.
+			if db.kayakConfig.Peers.Leader != db.nodeID {
+				return nil, fmt.Errorf("failed to execute with eventual consistency: %w", kt.ErrNotLeader)
+			}
 			// reset context
 			request.SetContext(context.Background())
 			if response, err = db.chain.Query(request, true); err != nil {

@@ -42,10 +42,12 @@ func TestAckIndex(t *testing.T) {
 						SeqNo:        0,
 					},
 				},
+				ResponseHash: hash.Hash{2},
 			}
 			ack = &types.SignedAckHeader{
 				AckHeader: types.AckHeader{
-					Response: resp.ResponseHeader,
+					Response:     resp.ResponseHeader,
+					ResponseHash: resp.ResponseHash,
 				},
 			}
 		)
@@ -56,6 +58,25 @@ func TestAckIndex(t *testing.T) {
 			So(err, ShouldBeNil)
 			err = ai.remove(0, ack)
 			So(err, ShouldBeNil)
+		})
+		Convey("Pushing a block should remove an ack that arrived before it", func() {
+			So(ai.addResponse(0, resp), ShouldBeNil)
+			So(ai.register(0, ack), ShouldBeNil)
+			So(ai.acks(0), ShouldResemble, []*types.SignedAckHeader{ack})
+			// The block has both
+			So(ai.addResponse(0, resp), ShouldBeNil)
+			So(ai.remove(0, ack), ShouldBeNil)
+			So(ai.acks(0), ShouldBeEmpty)
+		})
+		Convey("Another response to an acknowledged query should be refused and change nothing", func() {
+			So(ai.addResponse(0, resp), ShouldBeNil)
+			So(ai.register(0, ack), ShouldBeNil)
+			other := &types.SignedResponseHeader{
+				ResponseHeader: resp.ResponseHeader,
+				ResponseHash:   hash.Hash{1},
+			}
+			So(ai.addResponse(0, other), ShouldWrap, ErrResponseSeqNotMatch)
+			So(ai.acks(0), ShouldResemble, []*types.SignedAckHeader{ack})
 		})
 		Convey("An ack of another response should be refused and change nothing", func() {
 			So(ai.addResponse(0, resp), ShouldBeNil)

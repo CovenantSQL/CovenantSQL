@@ -37,6 +37,13 @@ func (i *multiAckIndex) addResponse(resp *types.SignedResponseHeader) (err error
 	log.Debugf("adding key %s <-- resp %s", &key, resp.Hash())
 	i.Lock()
 	defer i.Unlock()
+	if ack, ok := i.ackIndex[key]; ok {
+		// Already acknowledged: pushing a block adds the responses that it contains again
+		if ack.GetResponseHash() != resp.Hash() {
+			err = fmt.Errorf("add key %s <-- resp %s: %w", &key, resp.Hash(), ErrResponseSeqNotMatch)
+		}
+		return
+	}
 	if oresp, ok := i.respIndex[key]; ok {
 		if oresp.Hash() != resp.Hash() {
 			err = fmt.Errorf("add key %s <-- resp %s: %w", &key, resp.Hash(), ErrResponseSeqNotMatch)

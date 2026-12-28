@@ -65,7 +65,7 @@ var (
 	leveldbConf = opt.Options{
 		Compression: opt.SnappyCompression,
 	}
-	leveldbInit sync.Once
+	leveldbLock sync.Mutex
 	blkDB       *leveldb.DB
 	txDB        *leveldb.DB
 
@@ -132,6 +132,19 @@ type Chain struct {
 	expVars *expvar.Map
 }
 
+// openLevelDB opens a database that all chains share, unless it is open already.
+func openLevelDB(db **leveldb.DB, file string) (err error) {
+	leveldbLock.Lock()
+	defer leveldbLock.Unlock()
+	if *db != nil {
+		return
+	}
+	if *db, err = leveldb.OpenFile(file, &leveldbConf); err != nil {
+		err = fmt.Errorf("open leveldb %s: %w", file, err)
+	}
+	return
+}
+
 // NewChain creates a new sql-chain struct.
 func NewChain(c *Config) (chain *Chain, err error) {
 	return NewChainWithContext(context.Background(), c)
@@ -141,33 +154,12 @@ func NewChain(c *Config) (chain *Chain, err error) {
 func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err error) {
 	le := log.WithField("db", c.DatabaseID)
 
-	leveldbInit.Do(func() {
-		// Open LevelDB for block and state
-		bdbFile := c.ChainFilePrefix + "-block-state.ldb"
-		blkDB, err = leveldb.OpenFile(bdbFile, &leveldbConf)
-		if err != nil {
-			err = fmt.Errorf("open leveldb %s: %w", bdbFile, err)
-			return
-		}
-		le.Debugf("opened chain bdb %s", bdbFile)
-
-		// Open LevelDB for ack/request/response
-		tdbFile := c.ChainFilePrefix + "-ack-req-resp.ldb"
-		txDB, err = leveldb.OpenFile(tdbFile, &leveldbConf)
-		if err != nil {
-			err = fmt.Errorf("open leveldb %s: %w", tdbFile, err)
-			return
-		}
-		le.Debugf("opened chain tdb %s", tdbFile)
-	})
-	if err != nil {
+	// Open LevelDB for block and state
+	if err = openLevelDB(&blkDB, c.ChainFilePrefix+"-block-state.ldb"); err != nil {
 		return
 	}
-
-	// Open storage
-	var strg xi.Storage
-	if strg, err = xs.NewSqlite(c.DataFile); err != nil {
-		err = fmt.Errorf("open data file %s: %w", c.DataFile, err)
+	// Open LevelDB for ack/request/response
+	if err = openLevelDB(&txDB, c.ChainFilePrefix+"-ack-req-resp.ldb"); err != nil {
 		return
 	}
 
@@ -192,11 +184,26 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		return
 	}
 
+	// Open storage
+	var strg xi.Storage
+	if strg, err = xs.NewSqlite(c.DataFile); err != nil {
+		err = fmt.Errorf("open data file %s: %w", c.DataFile, err)
+		return
+	}
+	st := x.NewState(sql.IsolationLevel(c.IsolationLevel), c.Server, strg)
+	defer func() {
+		// The state may have begun a transaction, which closing the storage does not end.
+		if err != nil {
+			_ = st.Close(false)
+			chain = nil
+		}
+	}()
+
 	// Create chain state
 	chain = &Chain{
 		bi:           newBlockIndex(),
 		ai:           newAckIndex(),
-		st:           x.NewState(sql.IsolationLevel(c.IsolationLevel), c.Server, strg),
+		st:           st,
 		cl:           rpc.NewCaller(),
 		rt:           newRunTime(ctx, c),
 		blocks:       make(chan *types.Block),
@@ -264,7 +271,8 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 			parent = last
 		} else {
 			if parent = chain.bi.lookupNode(block.ParentHash()); parent == nil {
-				return nil, ErrParentNotFound
+				err = ErrParentNotFound
+				return
 			}
 		}
 
@@ -285,9 +293,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 
 	// Initiate chain Genesis if block list is empty
 	if last == nil {
-		if err = chain.genesis(c.Genesis); err != nil {
-			return nil, err
-		}
+		err = chain.genesis(c.Genesis)
 		return
 	}
 

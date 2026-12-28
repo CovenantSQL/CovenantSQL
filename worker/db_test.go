@@ -18,9 +18,11 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -653,6 +655,29 @@ func TestInitFailed(t *testing.T) {
 		// create database
 		_, err = NewDatabase(cfg, peers, block)
 		So(err, ShouldNotBeNil)
+
+		// invalid genesis block or database ID, no failed creation may leave goroutines behind
+		block.SignedHeader.Timestamp = block.Timestamp().Add(time.Second)
+		reasons := map[proto.DatabaseID]string{
+			proto.DatabaseID(hash.HashH([]byte("invalid genesis")).String()): "hash value not match",
+			"invalid": "failed to generate database meta prefix",
+		}
+		for _, level := range []int{int(sql.LevelDefault), int(sql.LevelReadUncommitted)} {
+			cfg.IsolationLevel = level
+			for id, reason := range reasons {
+				cfg.DatabaseID = id
+				goroutines := runtime.NumGoroutine()
+				for i := 0; i < 5; i++ {
+					_, err = NewDatabase(cfg, peers, block)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldContainSubstring, reason)
+				}
+				for i := 0; i < 100 && runtime.NumGoroutine() > goroutines; i++ {
+					time.Sleep(10 * time.Millisecond)
+				}
+				So(runtime.NumGoroutine(), ShouldBeLessThanOrEqualTo, goroutines)
+			}
+		}
 	})
 }
 

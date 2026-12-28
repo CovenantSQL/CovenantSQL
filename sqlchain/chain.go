@@ -412,9 +412,10 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 }
 
 // settleTurn finds out what came of the last turn. It is settled if this node has its block, if there
-// is none, or if the turn is over, this node refuses the block, and all other peers have answered or
-// one of them has settled it. The next turn must not start before: its block would not extend a block
-// that is only late, and the chain would fork.
+// is none, or if this node refuses the block and all other peers have answered or one of them has
+// settled it. A refusal only counts once the turn is over, unless this node is the producer. The next
+// turn must not start before: its block would not extend a block that is only late, and the chain would
+// fork.
 //
 // "None" is final only once the turn is over, so catchUp asks again before it runs the next turn. This
 // does not rely on a producer that has said so to make no block in the rest of its turn.
@@ -461,7 +462,7 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 				return true, err
 			}
 			le.WithError(cerr).Error("failed to check and push new block")
-			// Once the turn is over, this node goes on without the block if the other peers allow it
+			// This node goes on without the block if the other peers allow it
 			resp.FetchBlockResp = FetchBlockResp{}
 		}
 		if i == 0 {

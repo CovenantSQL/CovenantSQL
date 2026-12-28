@@ -662,7 +662,9 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 		if c.catchUp() {
 			if !c.caughtUp.Load() {
 				if _, err := c.writesForBlock(); err != nil {
-					c.logEntry().WithError(err).Error("cannot serve this database")
+					c.logEntry().WithError(err).Error("cannot serve this database: stop the miner, remove the " +
+						"storage.db3 files of the database, and start the miner again. It builds the database " +
+						"from the blocks and the Kayak logs, without the writes that are in neither")
 				} else {
 					c.caughtUp.Store(true)
 					caughtUp()

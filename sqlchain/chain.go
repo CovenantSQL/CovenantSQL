@@ -441,6 +441,9 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 		if server == c.rt.getServer() {
 			continue
 		}
+		if c.rt.ctx.Err() != nil {
+			return false, err // a call would dial before it looks at the context
+		}
 		req := &MuxFetchBlockReq{DatabaseID: c.databaseID, FetchBlockReq: FetchBlockReq{Height: h}}
 		resp := &MuxFetchBlockResp{}
 		// There is no time limit, because a block that needs longer would never arrive. The call

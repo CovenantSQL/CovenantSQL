@@ -40,6 +40,11 @@ import (
 	googleOAuth2 "golang.org/x/oauth2/google"
 )
 
+// callbackCookie and the provider are the name of the cookie that keeps the callback address of an
+// authorization, because the provider wants it again with the code (RFC 6749, 4.1.3). It has the
+// settings of the cookie for the state.
+const callbackCookie = "cql-proxy-oauth-callback-"
+
 // UserInfo defines the user info object.
 type UserInfo struct {
 	UID    string
@@ -58,6 +63,10 @@ type UserFailCallback func(err error)
 // HandleUserAuth handles the user oauth authorize process.
 func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecret string, callback string,
 	fail UserFailCallback) {
+	cfg := gologin.DebugOnlyCookieConfig
+	c.SetSameSite(cfg.SameSite)
+	c.SetCookie(callbackCookie+provider, callback, cfg.MaxAge, cfg.Path, cfg.Domain, cfg.Secure, cfg.HTTPOnly)
+
 	switch provider {
 	case "google":
 		google.StateHandler(
@@ -113,16 +122,18 @@ func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecr
 // HandleUserCallback handles the user oauth callback process.
 func HandleUserCallback(c *gin.Context, provider string, clientID string, clientSecret string,
 	success UserSuccessCallback, fail UserFailCallback) {
+	callback, _ := c.Cookie(callbackCookie + provider)
+
 	switch provider {
 	case "google":
 		google.StateHandler(
 			gologin.DebugOnlyCookieConfig,
 			google.CallbackHandler(
-				getGoogleConfig(clientID, clientSecret, ""),
+				getGoogleConfig(clientID, clientSecret, callback),
 				googleAuthCallback(c, success, fail), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	case "facebook":
-		cfg := getFacebookConfig(clientID, clientSecret, "")
+		cfg := getFacebookConfig(clientID, clientSecret, callback)
 		facebook.StateHandler(
 			gologin.DebugOnlyCookieConfig,
 			oauth2Login.CallbackHandler(cfg,
@@ -134,14 +145,14 @@ func HandleUserCallback(c *gin.Context, provider string, clientID string, client
 			twitterAuthCallback(c, success, fail), wrapFailCallback(fail),
 		).ServeHTTP(c.Writer, c.Request)
 	case "github":
-		cfg := getGithubConfig(clientID, clientSecret, "")
+		cfg := getGithubConfig(clientID, clientSecret, callback)
 		github.StateHandler(
 			gologin.DebugOnlyCookieConfig,
 			oauth2Login.CallbackHandler(cfg,
 				githubAuthCallback(c, success, fail, cfg), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	case "weibo":
-		cfg := getSinaWeiboConfig(clientID, clientSecret, "")
+		cfg := getSinaWeiboConfig(clientID, clientSecret, callback)
 		oauth2Login.StateHandler(
 			gologin.DebugOnlyCookieConfig,
 			oauth2Login.CallbackHandler(cfg,

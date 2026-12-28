@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
@@ -41,18 +42,32 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
 )
 
-// providerUser answers the requests of a GitHub or Facebook login.
-type providerUser struct{ user, emails string }
+// providerUser answers the requests of a login at a provider that has the callback in its
+// authorization.
+type providerUser struct{ user, emails, callback string }
 
 func (g providerUser) RoundTrip(r *http.Request) (*http.Response, error) {
 	const token = `{"access_token": "token", "token_type": "bearer"}`
 	status := http.StatusOK
+	if r.Method == http.MethodPost {
+		want := url.Values{
+			"grant_type": {"authorization_code"}, "code": {"code"}, "client_id": {"id"}, "client_secret": {"secret"},
+		}
+		if g.callback != "" {
+			want.Set("redirect_uri", g.callback)
+		}
+		if err := r.ParseForm(); err != nil || !reflect.DeepEqual(r.PostForm, want) {
+			r.URL.Path = "refused"
+		}
+	}
 	body, ok := map[string]string{
 		"github.com/login/oauth/access_token":        token,
 		"api.github.com/user":                        g.user,
 		"api.github.com/user/emails":                 g.emails,
 		"graph.facebook.com/v3.2/oauth/access_token": token,
 		"graph.facebook.com/me":                      g.user,
+		"oauth2.googleapis.com/token":                token,
+		"www.googleapis.com/oauth2/v2/userinfo":      g.user,
 	}[r.URL.Host+r.URL.Path]
 	if !ok || body == "" {
 		status, body = http.StatusBadRequest, `{"error": {"message": "refused"}}`
@@ -109,23 +124,38 @@ func TestUserAPI(t *testing.T) {
 	do := func(method, path, token, body string) string {
 		return send(httptest.NewRequest(method, path, strings.NewReader(body)), token).Body.String()
 	}
-	login := func(provider string, g providerUser) (token string, status int, body string) {
-		w := send(httptest.NewRequest("GET", "/v3/auth/authorize/"+provider, nil), "")
+	// authorize begins a login in a browser with these cookies and returns the state of it
+	site := &url.URL{Scheme: "http", Host: host}
+	authorize := func(cookies http.CookieJar, provider, callback string) string {
+		req := httptest.NewRequest("GET", "/v3/auth/authorize/"+provider+"?callback="+url.QueryEscape(callback), nil)
+		for _, cookie := range cookies.Cookies(site) {
+			req.AddCookie(cookie)
+		}
+		w := send(req, "")
+		cookies.SetCookies(site, w.Result().Cookies())
 		location, err := url.Parse(w.Header().Get("Location"))
 		So(err, ShouldBeNil)
-
+		So(location.Query().Get("redirect_uri"), ShouldEqual, callback)
+		return location.Query().Get("state")
+	}
+	// comeBack ends a login after the provider has sent the browser back
+	comeBack := func(cookies http.CookieJar, provider, state string, g providerUser) (token string, status int, body string) {
 		ctx, cancel := context.WithTimeout(context.WithValue(
 			context.Background(), oauth2.HTTPClient, &http.Client{Transport: g}), 10*time.Second)
 		defer cancel()
 		req := httptest.NewRequest("POST", "/v3/auth/callback/"+provider+"?code=code&state="+
-			url.QueryEscape(location.Query().Get("state")), nil).WithContext(ctx)
-		for _, cookie := range w.Result().Cookies() {
+			url.QueryEscape(state), nil).WithContext(ctx)
+		for _, cookie := range cookies.Cookies(site) {
 			req.AddCookie(cookie)
 		}
-		w = send(req, "")
+		w := send(req, "")
 		var resp struct{ Data struct{ Token string } }
 		So(json.Unmarshal(w.Body.Bytes(), &resp), ShouldBeNil)
 		return resp.Data.Token, w.Code, w.Body.String()
+	}
+	login := func(provider string, g providerUser) (token string, status int, body string) {
+		cookies, _ := cookiejar.New(nil)
+		return comeBack(cookies, provider, authorize(cookies, provider, g.callback), g)
 	}
 	mustLogin := func(name string, id int) (token string) {
 		token, status, _ := login("github", providerUser{
@@ -439,6 +469,53 @@ func TestUserAPI(t *testing.T) {
 		So(users, ShouldEqual, 2)
 	})
 
+	Convey("The provider gets the callback of the authorization with the code", t, func() {
+		for provider, g := range map[string]providerUser{
+			"github": {
+				user:   `{"id": 15, "name": "erin"}`,
+				emails: `[{"email": "erin@example.com", "primary": true, "verified": true}]`,
+			},
+			"facebook": {user: `{"id": "15", "name": "erin", "email": "erin@example.com"}`},
+			"google":   {user: `{"id": "15", "name": "erin", "email": "erin@example.com"}`},
+		} {
+			for _, g.callback = range []string{
+				"", "http://" + host + "/auth/callback/" + provider, "https://example.com/login?next=a%20b&x=;",
+			} {
+				_, status, _ := login(provider, g)
+				So(status, ShouldEqual, http.StatusOK)
+			}
+		}
+
+		// two logins in one browser, the first one ends last
+		cookies, _ := cookiejar.New(nil)
+		const erin = `{"id": "15", "name": "erin", "email": "erin@example.com"}`
+		google := providerUser{user: erin, callback: "https://example.com/a"}
+		facebook := providerUser{user: erin, callback: "https://example.com/b"}
+		first := authorize(cookies, "google", google.callback)
+		second := authorize(cookies, "facebook", facebook.callback)
+		_, status, _ := comeBack(cookies, "facebook", second, facebook)
+		So(status, ShouldEqual, http.StatusOK)
+		_, status, _ = comeBack(cookies, "google", first, google)
+		So(status, ShouldEqual, http.StatusOK)
+	})
+
+	Convey("A user without an email finds their own rows by $user_email", t, func() {
+		createTable("mails", `"email"`, `"TEXT"`)
+		So(do("PUT", path+"/table/mails/rules", developer(1), `{"rules": {
+			"insert": {"default": {"email": "$user_email"}}, "count": {"default": {"email": "$user_email"}}}}`),
+			ShouldContainSubstring, `"success":true`)
+		loginAs := func(user string) string {
+			token, status, _ := login("facebook", providerUser{user: user})
+			So(status, ShouldEqual, http.StatusOK)
+			return token
+		}
+		const carol, dave = `{"id": "21", "name": "carol"}`, `{"id": "22", "name": "dave"}`
+		So(do("POST", "/v3/data/mails/insert", loginAs(carol), `{"data": {"email": ""}}`), ShouldEqual,
+			answer(`{"affected_rows":1,"last_insert_id":1}`))
+		So(do("GET", "/v3/data/mails/count", loginAs(carol), ""), ShouldEqual, answer(`{"count":1}`))
+		So(do("GET", "/v3/data/mails/count", loginAs(dave), ""), ShouldEqual, answer(`{"count":0}`))
+	})
+
 	Convey("Two users of a provider never have the same email", t, func() {
 		token, status, _ := login("github", providerUser{
 			user:   `{"id": 13, "name": "eve"}`,
@@ -490,10 +567,10 @@ func TestUserAPI(t *testing.T) {
 
 	Convey("A login that the provider does not confirm fails", t, func() {
 		for _, g := range []providerUser{
-			{`null`, `[]`},
-			{`{"id": 13}`, `null`},
-			{`{"id": 13}`, `[{"email": "a@example.com", "primary": true, "verified": false}]`},
-			{`{"id": 13}`, `[{"email": "a@example.com", "primary": false, "verified": true}]`},
+			{user: `null`, emails: `[]`},
+			{user: `{"id": 13}`, emails: `null`},
+			{user: `{"id": 13}`, emails: `[{"email": "a@example.com", "primary": true, "verified": false}]`},
+			{user: `{"id": 13}`, emails: `[{"email": "a@example.com", "primary": false, "verified": true}]`},
 		} {
 			token, status, body := login("github", g)
 			So(token, ShouldBeEmpty)

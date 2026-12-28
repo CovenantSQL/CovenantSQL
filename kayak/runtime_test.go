@@ -28,6 +28,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -126,6 +127,52 @@ func (s *sqliteStorage) Close() {
 	if s.st != nil {
 		s.st.Close()
 	}
+}
+
+// recorder records the requests that it executes.
+type recorder struct {
+	kt.Handler
+	decoded  func()
+	requests []string
+}
+
+func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
+	if r.decoded != nil {
+		r.decoded()
+	}
+	return string(data), nil
+}
+
+func (r *recorder) Check(interface{}) error {
+	return nil
+}
+
+func (r *recorder) Commit(req interface{}, isLeader bool) (result interface{}, err error) {
+	r.requests = append(r.requests, req.(string))
+	return
+}
+
+// failingWal does not write logs while err is set.
+type failingWal struct {
+	kt.Wal
+	err error
+}
+
+func (w *failingWal) Write(l *kt.Log) error {
+	if w.err != nil {
+		return w.err
+	}
+	return w.Wal.Write(l)
+}
+
+// failingCaller counts the calls that it fails.
+type failingCaller struct {
+	calls atomic.Int32
+}
+
+func (c *failingCaller) Call(string, interface{}, interface{}) error {
+	c.calls.Add(1)
+	return errors.New("no answer")
 }
 
 type fakeMux struct {
@@ -614,6 +661,83 @@ func TestRuntime(t *testing.T) {
 
 		So(load(1), ShouldBeNil)
 		So(load(0), ShouldWrap, kt.ErrInvalidLog)
+	})
+	Convey("test commit logs that a follower cannot execute", t, func() {
+		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
+		node := proto.NodeID("000005f4f22c06f76c43c4f48d5a7ec1309cc94030cbf9ebae814172884ac8b5")
+		peers := &proto.Peers{PeersHeader: proto.PeersHeader{Leader: leader, Servers: []proto.NodeID{leader, node}}}
+		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privKey), ShouldBeNil)
+		handler, wal := &recorder{}, &failingWal{Wal: kl.NewMemWal()}
+		rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
+			Handler: handler, Peers: peers, Wal: wal, NodeID: node, LogWaitTimeout: 10 * time.Millisecond,
+		})
+		So(err, ShouldBeNil)
+		fetches := &failingCaller{}
+		rt.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller { return fetches }
+		So(rt.Start(), ShouldBeNil)
+		defer func() { _ = rt.Shutdown() }()
+		apply := func(index uint64, logType kt.LogType, data []byte) error {
+			done := make(chan error, 1)
+			go func() {
+				done <- rt.FollowerApply(leader, &kt.Log{
+					LogHeader: kt.LogHeader{Index: index, Type: logType, Producer: leader}, Data: data,
+				})
+			}()
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(5 * time.Second):
+				return errors.New("the log is neither applied nor refused")
+			}
+		}
+		commitData := func(prepare, last uint64) []byte {
+			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, prepare), last)
+		}
+		So(apply(0, kt.LogPrepare, []byte("a")), ShouldBeNil)
+		So(apply(1, kt.LogPrepare, []byte("b")), ShouldBeNil)
+		So(apply(2, kt.LogCommit, commitData(0, 0)), ShouldBeNil)
+		So(apply(3, kt.LogPrepare, []byte("c")), ShouldBeNil)
+
+		wal.err = errors.New("no space")
+		So(apply(4, kt.LogCommit, commitData(1, 2)), ShouldWrap, wal.err)
+		wal.err = nil
+		// Log 3 is no commit log
+		So(apply(4, kt.LogCommit, commitData(1, 3)), ShouldWrap, kt.ErrInvalidLog)
+
+		// The same log twice: none gets into the queue before both have come
+		var both sync.WaitGroup
+		both.Add(2)
+		handler.decoded = func() {
+			both.Done()
+			both.Wait()
+		}
+		errs := make(chan error)
+		for i := 0; i < 2; i++ {
+			go func() { errs <- apply(4, kt.LogCommit, commitData(1, 2)) }()
+		}
+		err1, err2 := <-errs, <-errs
+		if err1 == nil {
+			err1, err2 = err2, err1
+		}
+		So(err1, ShouldWrap, kt.ErrInvalidLog)
+		So(err2, ShouldBeNil)
+
+		// The node stops while a log waits for another one, and while a log is on the way to the queue
+		waiting := make(chan error)
+		go func() { waiting <- apply(7, kt.LogCommit, commitData(3, 6)) }()
+		for fetches.calls.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		handler.decoded = func() { _ = rt.Shutdown() }
+		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, kt.ErrStopped)
+		So(<-waiting, ShouldWrap, kt.ErrStopped)
+		time.Sleep(50 * time.Millisecond)
+		calls := fetches.calls.Load()
+		time.Sleep(100 * time.Millisecond)
+		So(fetches.calls.Load(), ShouldEqual, calls)
+		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }
 

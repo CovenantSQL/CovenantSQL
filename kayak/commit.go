@@ -68,19 +68,6 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 		return
 	}
 
-	myLastCommit := atomic.LoadUint64(&r.lastCommit)
-
-	// check committed index
-	if lastCommit < myLastCommit {
-		// leader pushed a early index before commit
-		log.WithFields(log.Fields{
-			"head":     myLastCommit,
-			"supplied": lastCommit,
-		}).Warning("invalid last commit log")
-		res.Set(&commitResult{err: fmt.Errorf("invalid last commit log index: %w", kt.ErrInvalidLog)})
-		return
-	}
-
 	// decode prepare log
 	var logReq interface{}
 	var err error
@@ -102,7 +89,8 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 	}
 
 	select {
-	case <-ctx.Done():
+	case <-r.stopCh:
+		res.Set(&commitResult{err: kt.ErrStopped})
 	case r.commitCh <- req:
 	}
 
@@ -182,29 +170,24 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 		return
 	}
 
-	waitCommitTask := trace.StartRegion(req.ctx, "waitForLastCommit")
-
-	// check for last commit availability
-	myLastCommit := atomic.LoadUint64(&r.lastCommit)
-	if req.lastCommit != myLastCommit {
-		// TODO(): need counter for retries, infinite commit re-order would cause troubles
-		go func(req *commitReq) {
-			_, _ = r.waitForLog(req.ctx, req.lastCommit)
-			r.commitCh <- req
-		}(req)
-		waitCommitTask.End()
+	// getPrepareLog has waited for the last commit, so a log that does not follow it now never will. This
+	// node may have got it twice, from the leader and by a fetch.
+	if myLastCommit := atomic.LoadUint64(&r.lastCommit); req.lastCommit != myLastCommit {
+		log.WithFields(log.Fields{
+			"head":     myLastCommit,
+			"supplied": req.lastCommit,
+		}).Warning("invalid last commit log")
+		req.result.Set(&commitResult{err: fmt.Errorf("invalid last commit log index: %w", kt.ErrInvalidLog)})
 		return
 	}
 
-	waitCommitTask.End()
 	req.tm.Add("queue")
 
 	defer trace.StartRegion(req.ctx, "commitCycle").End()
 
-	var err error
-
 	// write log first
-	if err = r.writeWAL(req.ctx, req.log); err != nil {
+	if err := r.writeWAL(req.ctx, req.log); err != nil {
+		req.result.Set(&commitResult{err: err})
 		return
 	}
 
@@ -218,12 +201,7 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 	// mark last commit
 	atomic.StoreUint64(&r.lastCommit, req.log.Index)
 
-	req.result.Set(&commitResult{
-		err:        err,
-		storageErr: storageErr,
-	})
-
-	return
+	req.result.Set(&commitResult{storageErr: storageErr})
 }
 
 func (r *Runtime) getPrepareLog(ctx context.Context, l *kt.Log) (lastCommitIndex uint64, pl *kt.Log, err error) {
@@ -256,9 +234,6 @@ func (r *Runtime) getPrepareLog(ctx context.Context, l *kt.Log) (lastCommitIndex
 }
 
 func (r *Runtime) doCommitCycle(req *commitReq) {
-	r.peersLock.RLock()
-	defer r.peersLock.RUnlock()
-
 	if r.role == proto.Leader {
 		defer trace.StartRegion(req.ctx, "commitCycle").End()
 		r.leaderDoCommit(req)

@@ -396,16 +396,14 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
 		return
 	}
-	if offset >= seq { // else a block has brought it already
-		// If the leader has lost its last writes, it gives their offsets again
-		for i := len(s.early) - 1; i >= 0 && s.early[i].offset >= offset; i-- {
-			s.early = s.early[:i]
-		}
-		s.early = append(s.early, earlyWrite{offset, req, isLeader})
-		// The leader needs all of them, because it must not give their offsets to others
-		if !isLeader && len(s.early) > maxEarly {
-			s.early = s.early[1:]
-		}
+	// If the leader has lost its last writes, it gives their offsets again
+	for i := len(s.early) - 1; i >= 0 && s.early[i].offset >= offset; i-- {
+		s.early = s.early[:i]
+	}
+	s.early = append(s.early, earlyWrite{offset, req, isLeader})
+	// The leader needs all of them, because it must not give their offsets to others
+	if !isLeader && len(s.early) > maxEarly {
+		s.early = s.early[1:]
 	}
 	err = s.writeEarly()
 	return

@@ -218,7 +218,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	})
 	must(err)
 	t.Cleanup(func() { _ = c.st.Close() })
-	c.rt.SetNextTurn(3) // the turn of the leader just ended
+	c.rt.SetNextTurn(2) // the turn of a follower just ended
 	user, err := newRandomNode(c, true)
 	must(err)
 
@@ -260,6 +260,19 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 
 	create := request(types.WriteQuery, "CREATE TABLE t (v INT)")
 	insert := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
+	read := request(types.ReadQuery, "SELECT 1")
+	if err = c.CheckAndPushNewBlock(newBlock(create, read)); !errors.Is(err, ErrInvalidProducer) {
+		t.Errorf("unexpected error for a block of a follower with a write: %v", err)
+	}
+	expectRows("SHOW TABLES", "[]")
+	if height := c.rt.getHead().Height; height != 0 {
+		t.Errorf("unexpected height after a block that was refused: %d", height)
+	}
+	if err = c.CheckAndPushNewBlock(newBlock(read)); err != nil {
+		t.Errorf("unexpected error for a block of a follower with a read: %v", err)
+	}
+
+	c.rt.SetNextTurn(3) // the turn of the leader just ended
 	// The producer signed this block, and another peer changed it
 	changed := newBlock(create, insert, insert)
 	changed.QueryTxs[1].Request.Payload.Queries[0].Pattern = "INSERT INTO t VALUES (2)"

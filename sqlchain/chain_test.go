@@ -459,6 +459,16 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (2)"))...)
 			So(chain.Stop(), ShouldBeNil)
 		})
+		Convey("A follower should run although a write of the leader fails there", func() {
+			config.Period = time.Hour // no turn begins
+			config.Peers.Leader = ""
+			chain := start(ctx)
+			_, err := chain.WriteAt(request(types.WriteQuery, "INSERT INTO missing VALUES (1)"), 0, false)
+			So(err, ShouldNotBeNil)
+			chain.Start(func() {})
+			So(chain.CaughtUp(), ShouldBeTrue)
+			So(chain.Stop(), ShouldBeNil)
+		})
 		Convey("It should not run without a write that is lost and in no block", func() {
 			config.Period = time.Hour // no turn begins
 			chain := start(ctx)

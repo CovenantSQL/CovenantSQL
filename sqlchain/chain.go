@@ -275,6 +275,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		if offset < seq {
 			continue
 		}
+		// The next one is kept with its response already. Those after a gap are kept again when they run.
 		if _, err = st.WriteAt(w.Request, offset, offset > seq); err != nil {
 			err = fmt.Errorf("execute kept write %d: %w", offset, err)
 			return
@@ -689,7 +690,10 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
 			if !c.CaughtUp() {
-				err := c.st.RunEarly()
+				var err error
+				if c.isLeader { // a follower tries again with the next write
+					err = c.st.RunEarly()
+				}
 				if err == nil {
 					_, err = c.writesForBlock()
 				}

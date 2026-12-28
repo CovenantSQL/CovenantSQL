@@ -53,3 +53,17 @@ func TestResultSetNull(t *testing.T) {
 		So(r.Resultset.RowDatas, ShouldResemble, []my.RowData{{0x02, 'd', 'b'}})
 	})
 }
+
+func TestTransactionStatements(t *testing.T) {
+	Convey("transaction statements go to the miner, which refuses them", t, func() {
+		c := NewCursor(&Server{})
+		for _, q := range []string{"BEGIN", "COMMIT", "ROLLBACK", "/* a */ rollback;"} {
+			_, processed, err := c.handleSpecialQuery(q)
+			So(err, ShouldBeNil)
+			So(processed, ShouldBeFalse)
+		}
+		_, processed, err := c.handleSpecialQuery("SET autocommit = 1")
+		So(err, ShouldBeNil)
+		So(processed, ShouldBeTrue)
+	})
+}

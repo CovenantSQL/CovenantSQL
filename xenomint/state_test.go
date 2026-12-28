@@ -18,7 +18,7 @@ package xenomint
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -42,6 +42,16 @@ var (
 	nodeID = proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
 )
 
+// blockOf returns a block with one request, which its producer executed at offset.
+func blockOf(req *types.Request, offset uint64) *types.Block {
+	return &types.Block{QueryTxs: []*types.QueryAsTx{{
+		Request: req,
+		Response: &types.SignedResponseHeader{
+			ResponseHeader: types.ResponseHeader{LogOffset: offset},
+		},
+	}}}
+}
+
 func TestState(t *testing.T) {
 	Convey("Given a chain state object", t, func() {
 		var (
@@ -55,11 +65,11 @@ func TestState(t *testing.T) {
 		strg1, err = xs.NewSqlite(fmt.Sprint("file:", fl1))
 		So(err, ShouldBeNil)
 		So(strg1, ShouldNotBeNil)
-		st1 = NewState(sql.LevelReadUncommitted, nodeID, strg1)
+		st1 = NewState(nodeID, strg1)
 		So(st1, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
-			err = st1.Close(true)
+			err = st1.Close()
 			So(err, ShouldBeNil)
 			err = os.Remove(fl1)
 			So(err, ShouldBeNil)
@@ -71,11 +81,11 @@ func TestState(t *testing.T) {
 		strg2, err = xs.NewSqlite(fmt.Sprint("file:", fl2))
 		So(err, ShouldBeNil)
 		So(strg1, ShouldNotBeNil)
-		st2 = NewState(sql.LevelReadUncommitted, nodeID, strg2)
+		st2 = NewState(nodeID, strg2)
 		So(st1, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
-			err = st2.Close(true)
+			err = st2.Close()
 			So(err, ShouldBeNil)
 			err = os.Remove(fl2)
 			So(err, ShouldBeNil)
@@ -85,14 +95,15 @@ func TestState(t *testing.T) {
 			So(err == nil || os.IsNotExist(err), ShouldBeTrue)
 		})
 		Convey("When storage is closed", func() {
-			err = st1.Close(false)
+			err = st1.Close()
 			So(err, ShouldBeNil)
 			Convey("The storage should report error for any incoming query", func() {
 				var req = buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`CREATE TABLE t1 (k INT, v TEXT, PRIMARY KEY(k))`),
 				})
 				_, _, err = st1.Query(req, true)
-				So(err, ShouldWrap, sql.ErrTxDone)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldEqual, "sql: database is closed")
 			})
 		})
 		Convey("A zero time argument should be NULL at the producer and at a peer", func() {
@@ -126,22 +137,6 @@ func TestState(t *testing.T) {
 				})
 			}
 		})
-		Convey("The state will report error on read with uncommitted schema change", func() {
-			var (
-				req = buildRequest(types.WriteQuery, []types.Query{
-					buildQuery(`CREATE TABLE t1 (k INT, v TEXT, PRIMARY KEY(k))`),
-				})
-				resp *types.Response
-			)
-			_, resp, err = st1.Query(req, true)
-			So(err, ShouldBeNil)
-			So(resp, ShouldNotBeNil)
-			_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
-				buildQuery(`SELECT * FROM t1`),
-			}), true)
-			// any schema change query will trigger performance degradation mode in current block
-			So(err, ShouldBeNil)
-		})
 		Convey("SHOW should take the table name as a name, not as SQL", func() {
 			var (
 				// "name" is also a column of sqlite_master.
@@ -163,14 +158,12 @@ func TestState(t *testing.T) {
 			}
 			_, _, err = st1.Query(buildRequest(types.WriteQuery, qs), true)
 			So(err, ShouldBeNil)
-			So(st1.commit(), ShouldBeNil)
 
 			Convey("So a name cannot end PRAGMA table_info and run another statement", func() {
 				_, _, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery("DESC `r); INSERT INTO r VALUES (1); --`"),
 				}), true)
 				So(err, ShouldBeNil)
-				So(st1.commit(), ShouldBeNil)
 				So(read(`SELECT k FROM r`), ShouldBeEmpty)
 			})
 			Convey("So a name cannot end the string and match every table", func() {
@@ -199,7 +192,6 @@ func TestState(t *testing.T) {
 					buildQuery(`CREATE TABLE t (a TEXT)`),
 					buildQuery(`CREATE TABLE r (v INT)`),
 				})
-				resp  *types.Response
 				count = func(st *State, q string) interface{} {
 					_, resp, err := st.Query(buildRequest(types.ReadQuery, []types.Query{
 						buildQuery(q),
@@ -208,9 +200,10 @@ func TestState(t *testing.T) {
 					return resp.Payload.Rows[0].Values[0]
 				}
 			)
-			_, resp, err = st1.Query(setup, true)
+			_, _, err = st1.Query(setup, true)
 			So(err, ShouldBeNil)
-			So(st2.Replay(setup, resp), ShouldBeNil)
+			_, _, err = st2.Query(setup, false)
+			So(err, ShouldBeNil)
 
 			// sqlparser also finds two statements in the first, so the sanitizer refuses it. In the
 			// second, sqlparser reads a string after "#p(" in the EXPLAIN tail it skips, while
@@ -225,19 +218,10 @@ func TestState(t *testing.T) {
 					_, _, err = st1.Query(buildRequest(qt, []types.Query{buildQuery(q, 1)}), true)
 					So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 				}
-				var (
-					req = buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)})
-					hdr = types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{LogOffset: st2.getSeq()},
-					}
-				)
-				So(st2.Replay(req, &types.Response{Header: hdr}), ShouldWrap, sqlite3.ErrMultipleStatements)
-				So(st2.ReplayBlock(&types.Block{QueryTxs: []*types.QueryAsTx{
-					{Request: req, Response: &hdr},
-				}}), ShouldWrap, sqlite3.ErrMultipleStatements)
+				So(st2.ReplayBlock(blockOf(
+					buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)}), st2.getSeq(),
+				)), ShouldWrap, sqlite3.ErrMultipleStatements)
 			}
-			So(st1.commit(), ShouldBeNil)
-			So(st2.commit(), ShouldBeNil)
 			for _, st := range []*State{st1, st2} {
 				So(count(st, `SELECT count(*) FROM r`), ShouldEqual, int64(0))
 				So(count(st, `SELECT count(*) FROM sqlite_master WHERE name = 'i'`), ShouldEqual, int64(0))
@@ -265,7 +249,6 @@ func TestState(t *testing.T) {
 			Convey("A semicolon in a string does not end the CREATE INDEX or EXPLAIN tail it skips", func() {
 				_, err = query(types.WriteQuery, `create index i on t(a) where a = 'x;select 2 --'`)
 				So(err, ShouldBeNil)
-				So(st1.commit(), ShouldBeNil)
 				rows, err = query(types.ReadQuery, `SELECT count(*) FROM sqlite_master WHERE name = 'i'`)
 				So(err, ShouldBeNil)
 				So(rows[0].Values[0], ShouldEqual, int64(1))
@@ -277,7 +260,6 @@ func TestState(t *testing.T) {
 				So(err, ShouldBeNil)
 				_, err = query(types.WriteQuery, `INSERT INTO f (b) VALUES (1)`)
 				So(err, ShouldBeNil)
-				So(st1.commit(), ShouldBeNil)
 				rows, err = query(types.ReadQuery, `SELECT a FROM f`)
 				So(err, ShouldBeNil)
 				So(fmt.Sprintf("%s", rows[0].Values[0]), ShouldEqual, "a;b")
@@ -296,7 +278,7 @@ func TestState(t *testing.T) {
 				So(err, ShouldWrap, ErrStatefulQueryParts)
 			})
 			Convey("# does not start a comment", func() {
-				_, _, _, err = convertQueryAndBuildArgs(`explain select #p; select 2`, nil)
+				_, _, err = convertQueryAndBuildArgs(`explain select #p; select 2`, nil)
 				So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 			})
 		})
@@ -331,12 +313,10 @@ func TestState(t *testing.T) {
 			_, resp, err = st1.Query(req, true)
 			So(err, ShouldBeNil)
 			So(resp, ShouldNotBeNil)
-			err = st1.commit()
-			So(err, ShouldBeNil)
-			_, resp, err = st2.Query(req, true)
+			st1.CommitEx()
+			_, resp, err = st2.Query(req, false)
 			So(err, ShouldBeNil)
 			So(resp, ShouldNotBeNil)
-			err = st2.commit()
 			Convey("The state should not change after attempted writing in read query", func() {
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, 1, "v1"),
@@ -357,8 +337,8 @@ func TestState(t *testing.T) {
 				_, resp, err = st1.Query(req, true)
 				So(err, ShouldEqual, ErrInvalidRequest)
 				So(resp, ShouldBeNil)
-				err = st1.Replay(req, nil)
-				So(err, ShouldEqual, ErrInvalidRequest)
+				err = st1.ReplayBlock(blockOf(req, st1.getSeq()))
+				So(err, ShouldWrap, ErrInvalidRequest)
 			})
 			Convey("The state should report error on malformed queries", func() {
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
@@ -367,15 +347,9 @@ func TestState(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`XXXXXX INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: st1.getSeq(),
-						},
-					},
-				})
+				}), st1.getSeq()))
 				So(err, ShouldNotBeNil)
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
@@ -383,15 +357,9 @@ func TestState(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: st1.getSeq(),
-						},
-					},
-				})
+				}), st1.getSeq()))
 				So(err, ShouldNotBeNil)
 				st1.Stat(id1)
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
@@ -403,12 +371,6 @@ func TestState(t *testing.T) {
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`SELECT v FROM t2`),
 				}), true)
-				So(err, ShouldNotBeNil)
-				So(resp, ShouldBeNil)
-				st1.Stat(id1)
-				_, resp, err = st1.read(buildRequest(types.ReadQuery, []types.Query{
-					buildQuery(`SELECT v FROM t2`),
-				}))
 				So(err, ShouldNotBeNil)
 				So(resp, ShouldBeNil)
 				st1.Stat(id1)
@@ -493,41 +455,12 @@ func TestState(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(resp, ShouldNotBeNil)
 				st1.Stat(id1)
-
-				// Also test a non-transaction read implementation
-				_, resp, err = st1.read(buildRequest(types.ReadQuery, []types.Query{
-					buildQuery(`SELECT * FROM t1`),
-				}))
-				So(err, ShouldBeNil)
-				So(resp.Payload, ShouldResemble, types.ResponsePayload{
-					Columns:   []string{"k", "v"},
-					DeclTypes: []string{"INT", "TEXT"},
-					Rows: []types.ResponseRow{
-						{Values: values[0][:]},
-						{Values: values[1][:]},
-						{Values: values[2][:]},
-						{Values: values[3][:]},
-					},
-				})
-				st1.Stat(id1)
 			})
 			Convey("The state should skip read query while replaying", func() {
-				err = st1.Replay(buildRequest(types.ReadQuery, []types.Query{
+				err = st1.ReplayBlock(blockOf(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`SELECT * FROM t1`),
-				}), nil)
+				}), st1.getSeq()))
 				So(err, ShouldBeNil)
-			})
-			Convey("The state should report conflict state while replaying bad request", func() {
-				err = st1.Replay(buildRequest(types.WriteQuery, []types.Query{
-					buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
-				}), &types.Response{
-					Header: types.SignedResponseHeader{
-						ResponseHeader: types.ResponseHeader{
-							LogOffset: uint64(0xff),
-						},
-					},
-				})
-				So(err, ShouldWrap, ErrQueryConflict)
 			})
 			Convey("The state should be reproducible in another instance", func() {
 				var (
@@ -552,8 +485,8 @@ func TestState(t *testing.T) {
 					So(qt, ShouldNotBeNil)
 					So(resp, ShouldNotBeNil)
 					qt.UpdateResp(resp)
-					// Replay to st2
-					err = st2.Replay(reqs[i], resp)
+					// Execute on st2 as a follower
+					_, _, err = st2.Query(reqs[i], false)
 					So(err, ShouldBeNil)
 				}
 				// Should be in same state
@@ -602,8 +535,7 @@ func TestState(t *testing.T) {
 					// Commit block if matches the next commit point
 					if cmtpos < len(cmtps) && i == cmtps[cmtpos] {
 						var qts []*QueryTracker
-						_, qts, err = st1.CommitEx()
-						So(err, ShouldBeNil)
+						_, qts = st1.CommitEx()
 						So(qts, ShouldNotBeNil)
 						blocks[cmtpos] = &types.Block{
 							QueryTxs: make([]*types.QueryAsTx, len(qts)),
@@ -627,12 +559,10 @@ func TestState(t *testing.T) {
 				Convey(
 					"The state should report conflict error while replaying modified query",
 					func() {
-						// Replay by request to st2 first
+						// Execute on st2 as a follower first
 						for _, v := range blocks {
 							for _, w := range v.QueryTxs {
-								err = st2.Replay(w.Request, &types.Response{
-									Header: *w.Response,
-								})
+								_, _, err = st2.Query(w.Request, false)
 								So(err, ShouldBeNil)
 							}
 						}
@@ -697,12 +627,10 @@ func TestState(t *testing.T) {
 					"The state should be reproducible with block replaying in synchronized"+
 						" instance #2",
 					func() {
-						// Replay by request to st2 first
+						// Execute on st2 as a follower first
 						for _, v := range blocks {
 							for _, w := range v.QueryTxs {
-								err = st2.Replay(w.Request, &types.Response{
-									Header: *w.Response,
-								})
+								_, _, err = st2.Query(w.Request, false)
 								So(err, ShouldBeNil)
 							}
 						}
@@ -735,119 +663,109 @@ func TestState(t *testing.T) {
 func TestConvertQueryAndBuildArgs(t *testing.T) {
 	Convey("Test query rewrite and sanitizer", t, func() {
 		var (
-			containsDDL    bool
 			sanitizedQuery string
 			sanitizedArgs  []interface{}
 			err            error
 		)
 
 		// show tables query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SHOW TABLES", []types.NamedArg{})
-		So(containsDDL, ShouldBeFalse)
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// show index query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SHOW INDEX FROM TABLE a", []types.NamedArg{})
-		So(containsDDL, ShouldBeFalse)
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// show create table query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SHOW CREATE TABLE a", []types.NamedArg{})
-		So(containsDDL, ShouldBeFalse)
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// desc table query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"DESC a", []types.NamedArg{})
-		So(containsDDL, ShouldBeFalse)
 		So(sanitizedQuery, ShouldContainSubstring, "table_info")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
-		// contains ddl query
+		// ddl query
 		ddlQuery := "CREATE TABLE test (test int)"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
-		// contains ddl query
+		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE test USING xxfunc(foo bar)"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
-		// contains ddl query
+		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE papers USING fts3(author, document, tokenize=porter)"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
-		// contains ddl query
+		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE papers USING fts3()"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
-		// contains ddl query
+		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE mail USING fts3(subject VARCHAR(256) NOT NULL, body TEXT CHECK(length(body)<10240))"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// test invalid query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"CREATE 1", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 
 		// contains stateful query parts, create table with default current_timestamp
 		ddlQuery = "CREATE TABLE test (test datetime default current_timestamp)"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using time expression
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_timestamp", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_date", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT current_time", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using random function
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT random()", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
@@ -859,117 +777,107 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 			"SELECT unixepoch('2000-01-01', 'localtime')",
 			"SELECT timediff('now', '2000-01-01')",
 		} {
-			containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+			sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 				q, []types.NamedArg{})
 			So(err, ShouldWrap, ErrStatefulQueryParts)
 		}
 
 		// counterpart with a fixed time
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT unixepoch('2000-01-01'), timediff('2000-01-02', '2000-01-01')", []types.NamedArg{})
 		So(err, ShouldBeNil)
 
 		// one statement per query, which may end with a semicolon
-		_, _, _, err = convertQueryAndBuildArgs("SELECT 1; SELECT func(); SELECT * FROM a", nil)
+		_, _, err = convertQueryAndBuildArgs("SELECT 1; SELECT func(); SELECT * FROM a", nil)
 		So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
-		_, sanitizedQuery, _, err = convertQueryAndBuildArgs("SELECT * FROM a;", nil)
+		sanitizedQuery, _, err = convertQueryAndBuildArgs("SELECT * FROM a;", nil)
 		So(err, ShouldBeNil)
 		So(sanitizedQuery, ShouldEqual, "SELECT * FROM a;")
 
 		// counterpart to prove successful parsing of normal query
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT count(*) FROM enrondata1 WHERE content MATCH 'linux'", []types.NamedArg{})
 		So(err, ShouldBeNil)
 
 		// counterpart with args
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"SELECT ?", []types.NamedArg{{Value: "1"}})
 		So(err, ShouldBeNil)
 		So(sanitizedArgs, ShouldHaveLength, 1)
 
 		// counterpart with valid default value of column definition
 		ddlQuery = "CREATE TABLE test (test int default 1)"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
-		So(containsDDL, ShouldBeTrue)
 		So(err, ShouldBeNil)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 
 		// invalid table name to create
 		ddlQuery = "CREATE TABLE sqlite_test (test int)"
-		_, _, _, err = convertQueryAndBuildArgs(
+		_, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to drop
 		ddlQuery = "DROP TABLE sqlite_test"
-		_, _, _, err = convertQueryAndBuildArgs(
+		_, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to alter
 		ddlQuery = "ALTER TABLE sqlite_test RENAME TO normal"
-		_, _, _, err = convertQueryAndBuildArgs(
+		_, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		ddlQuery = "ALTER TABLE test RENAME TO sqlite_test"
-		_, _, _, err = convertQueryAndBuildArgs(
+		_, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// SQLite would stop reading the rewritten query at the NUL
-		_, _, _, err = convertQueryAndBuildArgs("DESC `t\x00`", nil)
+		_, _, err = convertQueryAndBuildArgs("DESC `t\x00`", nil)
 		So(err, ShouldNotBeNil)
 		So(err.Error(), ShouldContainSubstring, "NUL")
 
 		// valid counterpart of alter statement
 		ddlQuery = "ALTER TABLE test RENAME to test2"
-		containsDDL, sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldBeNil)
-		So(containsDDL, ShouldBeTrue)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 
-		// transaction statements, which sqlparser cannot parse, pass as they are
-		for _, q := range []string{"BEGIN", "commit", "Rollback;", " BEGIN TRANSACTION ", "COMMIT TRANSACTION;",
-			"BEGIN IMMEDIATE", "begin exclusive transaction;", "BEGIN /* trace */ IMMEDIATE TRANSACTION;",
-			"COMMIT; -- done", "BEGIN TRANSACTION tx1;", "END", "ROLLBACK TRANSACTION \"t x\""} {
-			containsDDL, sanitizedQuery, _, err = convertQueryAndBuildArgs(q, nil)
-			So(err, ShouldBeNil)
-			So(containsDDL, ShouldBeFalse)
-			So(sanitizedQuery, ShouldEqual, q)
-		}
-
-		// other SQL that merely contains their keywords is checked
+		// other SQL that merely contains the keywords of transaction statements is checked
 		for _, q := range []string{
 			"INSERT INTO t VALUES (random()) -- commit",
 			"INSERT INTO t VALUES (random(), 'begin')",
 			"INSERT INTO t (commit_time) VALUES (random())",
 		} {
-			_, _, _, err = convertQueryAndBuildArgs(q, nil)
+			_, _, err = convertQueryAndBuildArgs(q, nil)
 			So(err, ShouldWrap, ErrStatefulQueryParts)
 		}
-		_, _, sanitizedArgs, err = convertQueryAndBuildArgs(
+		_, sanitizedArgs, err = convertQueryAndBuildArgs(
 			"INSERT INTO t (commit_time) VALUES (?)", []types.NamedArg{{Value: 1}})
 		So(err, ShouldBeNil)
 		So(sanitizedArgs, ShouldHaveLength, 1)
 
-		// a transaction statement mixed with other SQL is rejected, also behind comments, and
-		// so are ROLLBACK TO and triggers, whose BEGIN ... END sqlparser cannot parse
-		for _, q := range []string{
+		// a request is one transaction, so it cannot hold transaction statements, and sqlparser
+		// cannot parse triggers, whose body is between BEGIN and END
+		for _, q := range []string{"BEGIN", "commit", "Rollback;", " BEGIN TRANSACTION ", "COMMIT TRANSACTION;",
+			"BEGIN IMMEDIATE", "begin exclusive transaction;", "BEGIN /* trace */ IMMEDIATE TRANSACTION;",
+			"COMMIT; -- done", "BEGIN TRANSACTION tx1;", "END", "ROLLBACK TRANSACTION \"t x\"",
+			"SAVEPOINT sp", "RELEASE sp", "ROLLBACK TO sp",
 			"BEGIN; INSERT INTO t VALUES (1)",
 			"COMMIT; -- done\nINSERT INTO t VALUES (random())",
 			"COMMIT /* a */; INSERT INTO t VALUES (random()) /* b */",
-			"ROLLBACK TO sp",
 			"CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END",
 		} {
-			_, _, _, err = convertQueryAndBuildArgs(q, nil)
+			_, _, err = convertQueryAndBuildArgs(q, nil)
 			So(err, ShouldNotBeNil)
 		}
 	})
@@ -986,11 +894,11 @@ func TestSerializableState(t *testing.T) {
 		storage, err = xs.NewSqlite(fmt.Sprint("file:", filePath))
 		So(err, ShouldBeNil)
 		So(storage, ShouldNotBeNil)
-		state = NewState(sql.LevelSerializable, nodeID, storage)
+		state = NewState(nodeID, storage)
 		So(state, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
-			err = state.Close(true)
+			err = state.Close()
 			So(err, ShouldBeNil)
 			err = os.Remove(filePath)
 			So(err, ShouldBeNil)
@@ -1012,20 +920,16 @@ func TestSerializableState(t *testing.T) {
 			Convey("The state should keep consistent with committed transaction", func(c C) {
 				var (
 					count         = 1000
-					insertQueries = make([]types.Query, count+2)
-					deleteQueries = make([]types.Query, count+2)
+					insertQueries = make([]types.Query, count)
+					deleteQueries = make([]types.Query, count)
 					iReq, dReq    *types.Request
 				)
-				insertQueries[0] = buildQuery(`BEGIN`)
-				deleteQueries[0] = buildQuery(`BEGIN`)
 				for i := 0; i < count; i++ {
-					insertQueries[i+1] = buildQuery(
+					insertQueries[i] = buildQuery(
 						`INSERT INTO t1(k, v) VALUES (?, ?)`, i, fmt.Sprintf("v%d", i),
 					)
-					deleteQueries[i+1] = buildQuery(`DELETE FROM t1 WHERE k=?`, i)
+					deleteQueries[i] = buildQuery(`DELETE FROM t1 WHERE k=?`, i)
 				}
-				insertQueries[count+1] = buildQuery(`COMMIT`)
-				deleteQueries[count+1] = buildQuery(`COMMIT`)
 				iReq = buildRequest(types.WriteQuery, insertQueries)
 				dReq = buildRequest(types.WriteQuery, deleteQueries)
 
@@ -1075,71 +979,19 @@ func TestSerializableState(t *testing.T) {
 					_, _ = Printf("index = %d, count = %v\n", i, resp)
 				}
 			})
-			Convey("The state should not see uncommitted changes", func(c C) {
-				// Build transaction query
-				var (
-					count   = 1000
-					queries = make([]types.Query, count+1)
-					req     *types.Request
-				)
-				queries[0] = buildQuery(`BEGIN`)
-				for i := 0; i < count; i++ {
-					queries[i+1] = buildQuery(
-						`INSERT INTO t1(k, v) VALUES (?, ?)`, i, fmt.Sprintf("v%d", i),
-					)
-				}
-				req = buildRequest(types.WriteQuery, queries)
-				// Send uncommitted transaction on background
-				var (
-					wg          = &sync.WaitGroup{}
-					ctx, cancel = context.WithCancel(context.Background())
-				)
-				defer func() {
-					cancel()
-					wg.Wait()
-				}()
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for {
-						var _, resp, err = state.Query(req, true)
-						c.So(err, ShouldBeNil)
-						c.So(resp.Header.RowCount, ShouldEqual, 0)
-						select {
-						case <-ctx.Done():
-							return
-						default:
-						}
-					}
-				}()
-				// Test isolation level
-				for i := 0; i < count; i++ {
-					_, resp, err = state.Query(buildRequest(types.ReadQuery, []types.Query{
-						buildQuery(`SELECT COUNT(1) AS cnt FROM t1`),
-					}), true)
-					So(resp.Payload, ShouldResemble, types.ResponsePayload{
-						Columns:   []string{"cnt"},
-						DeclTypes: []string{""},
-						Rows:      []types.ResponseRow{{Values: []interface{}{int64(0)}}},
-					})
-				}
-			})
 			Convey("The state should see changes", FailureContinues, func(c C) {
 				// Build transaction query
 				var (
 					count   = 1000
-					queries = make([]types.Query, count+2)
+					queries = make([]types.Query, count)
 					req     *types.Request
 				)
-				queries[0] = buildQuery(`BEGIN`)
 				for i := 0; i < count; i++ {
-					queries[i+1] = buildQuery(
+					queries[i] = buildQuery(
 						`INSERT INTO t1(k, v) VALUES (?, ?)`, i, fmt.Sprintf("v%d", i),
 					)
 				}
-				queries[count+1] = buildQuery(`COMMIT`)
 				req = buildRequest(types.WriteQuery, queries)
-				// Send uncommitted transaction on background
 				var _, resp, err = state.Query(req, true)
 				c.So(err, ShouldBeNil)
 				c.So(resp.Header.RowCount, ShouldEqual, 0)
@@ -1166,19 +1018,16 @@ func TestSerializableState(t *testing.T) {
 				// Build transaction query
 				var (
 					count   = 1000
-					queries = make([]types.Query, count+3)
+					queries = make([]types.Query, count+1)
 					req     *types.Request
 				)
-				queries[0] = buildQuery(`BEGIN`)
 				for i := 0; i < count; i++ {
-					queries[i+1] = buildQuery(
+					queries[i] = buildQuery(
 						`INSERT INTO t1(k, v) VALUES (?, ?)`, i, fmt.Sprintf("v%d", i),
 					)
 				}
-				queries[count+1] = buildQuery(`HAHA`)
-				queries[count+2] = buildQuery(`COMMIT`)
+				queries[count] = buildQuery(`HAHA`)
 				req = buildRequest(types.WriteQuery, queries)
-				// Send uncommitted transaction on background
 				var _, resp, err = state.Query(req, true)
 				c.So(err, ShouldNotBeNil)
 
@@ -1200,6 +1049,253 @@ func TestSerializableState(t *testing.T) {
 				_, resp, err = state.Query(req, true)
 				c.So(err, ShouldBeNil)
 			})
+		})
+	})
+}
+
+func TestWriteRequest(t *testing.T) {
+	Convey("Given a leader, a follower and a miner that replays the blocks of the leader", t, func() {
+		var (
+			open = func(name string) (st *State) {
+				fl := path.Join(t.TempDir(), name)
+				strg, err := xs.NewSqlite(fmt.Sprint("file:", fl))
+				So(err, ShouldBeNil)
+				st = NewState(nodeID, strg)
+				Reset(func() { So(st.Close(), ShouldBeNil) })
+				return
+			}
+			leader, follower, replica = open("leader"), open("follower"), open("replica")
+
+			write = func(ctx context.Context, qs ...string) error {
+				var queries []types.Query
+				for _, q := range qs {
+					queries = append(queries, buildQuery(q))
+				}
+				req := buildRequest(types.WriteQuery, queries)
+				ref, resp, err := leader.QueryWithContext(ctx, req, true)
+				_, _, ferr := follower.QueryWithContext(ctx, req, false)
+				So(ferr == nil, ShouldEqual, err == nil)
+				if err == nil {
+					ref.UpdateResp(resp)
+				}
+				return err
+			}
+			replicate = func() {
+				_, queries := leader.CommitEx()
+				block := &types.Block{}
+				for _, q := range queries {
+					block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: q.Req, Response: &q.Resp.Header})
+				}
+				So(replica.ReplayBlock(block), ShouldBeNil)
+				So(follower.ReplayBlock(block), ShouldBeNil)
+			}
+			// read runs as another client, which gives up after a while.
+			read = func(st *State, q string) (rows []types.ResponseRow) {
+				var (
+					ref  *QueryTracker
+					resp *types.Response
+					err  error
+					done = make(chan struct{})
+				)
+				go func() {
+					defer close(done)
+					ref, resp, err = st.Query(buildRequest(types.ReadQuery, []types.Query{buildQuery(q)}), false)
+				}()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("read query timed out")
+				}
+				So(err, ShouldBeNil)
+				ref.UpdateResp(resp)
+				return resp.Payload.Rows
+			}
+			ctx  = context.Background()
+			row1 = []types.ResponseRow{{Values: []interface{}{int64(1)}}}
+			row3 = append(row1[:1:1], types.ResponseRow{Values: []interface{}{int64(3)}})
+		)
+		So(write(ctx, `CREATE TABLE t (a INT UNIQUE)`, `INSERT INTO t VALUES (1)`), ShouldBeNil)
+
+		// unchanged checks that a request had no effect, and that a write after it has one.
+		unchanged := func() {
+			for _, st := range []*State{leader, follower} {
+				So(st.getSeq(), ShouldEqual, 2)
+				So(read(st, `SELECT a FROM t`), ShouldResemble, row1)
+				So(read(st, `SELECT name FROM sqlite_master WHERE type = 'table'`), ShouldHaveLength, 1)
+			}
+			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			replicate()
+			for _, st := range []*State{leader, follower, replica} {
+				So(st.getSeq(), ShouldEqual, 3)
+				So(read(st, `SELECT a FROM t`), ShouldResemble, row3)
+			}
+		}
+
+		for _, qs := range [][]string{
+			{`INSERT INTO t VALUES (2)`, `INSERT INTO t VALUES (1)`},
+			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT FAIL)`, `INSERT INTO u VALUES (1), (1)`},
+			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT ROLLBACK)`, `INSERT INTO u VALUES (1), (1)`},
+			{`CREATE TABLE u (a INT)`, `INSERT INTO t VALUES (1)`},
+			{`BEGIN`, `INSERT INTO t VALUES (2)`},
+			{`INSERT INTO t VALUES (2)`, `COMMIT`},
+			{`ROLLBACK`},
+		} {
+			Convey(fmt.Sprintf("A request that fails should change nothing: %q", qs), func() {
+				So(write(ctx, qs...), ShouldNotBeNil)
+				unchanged()
+			})
+		}
+		Convey("A canceled request should change nothing", func() {
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			So(write(canceled, `INSERT INTO t VALUES (2)`), ShouldWrap, context.Canceled)
+			unchanged()
+		})
+		Convey("A request whose transaction cannot be committed should change nothing", func() {
+			setHook := func(hook func() int) {
+				for _, st := range []*State{leader, follower} {
+					conn, err := st.strg.Writer().Conn(ctx)
+					So(err, ShouldBeNil)
+					So(conn.Raw(func(c interface{}) error {
+						c.(*sqlite3.SQLiteConn).RegisterCommitHook(hook)
+						return nil
+					}), ShouldBeNil)
+					So(conn.Close(), ShouldBeNil)
+				}
+			}
+			setHook(func() int { return 1 })
+			So(write(ctx, `INSERT INTO t VALUES (2)`), ShouldNotBeNil)
+			setHook(nil)
+			unchanged()
+		})
+		request := func(q string) *types.Request {
+			return buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
+		}
+		Convey("Reads should finish while tables are created", func() {
+			var (
+				readErrs = make(chan error, 4)
+				stop     = make(chan struct{})
+				done     = make(chan error)
+			)
+			for i := 0; i < cap(readErrs); i++ {
+				go func() {
+					var err error
+					defer func() { readErrs <- err }()
+					for err == nil {
+						select {
+						case <-stop:
+							return
+						default:
+							_, _, err = leader.Query(buildRequest(types.ReadQuery, []types.Query{
+								buildQuery(`SELECT a FROM t`),
+							}), false)
+						}
+					}
+				}()
+			}
+			go func() {
+				for i := 0; i < 100; i++ {
+					_, _, _ = leader.Query(request(fmt.Sprintf(`CREATE TABLE t%d (a INT)`, i)), true)
+				}
+				close(stop)
+				var err error
+				for i := 0; i < cap(readErrs); i++ {
+					err = errors.Join(err, <-readErrs)
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				So(err, ShouldBeNil)
+			case <-time.After(10 * time.Second):
+				t.Fatal("reads and writes timed out")
+			}
+			So(leader.getSeq(), ShouldEqual, 102)
+		})
+		Convey("A block of another miner should not drop the writes that no block has", func() {
+			Convey("If it has no writes", func() {
+				So(leader.ReplayBlock(blockOf(buildRequest(types.ReadQuery, []types.Query{
+					buildQuery(`SELECT a FROM t`),
+				}), 0)), ShouldBeNil)
+				unchanged()
+			})
+			Convey("If it has a write that this miner executed before", func() {
+				_, queries := leader.CommitEx()
+				block := blockOf(queries[0].Req, 0)
+				So(replica.ReplayBlock(block), ShouldBeNil)
+				So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+				So(leader.ReplayBlock(block), ShouldBeNil)
+				replicate()
+				So(read(replica, `SELECT a FROM t`), ShouldResemble, row3)
+			})
+			Convey("If it has a newer write", func() {
+				So(leader.ReplayBlock(blockOf(request(`INSERT INTO t VALUES (3)`), 2)), ShouldBeNil)
+				_, queries := leader.CommitEx()
+				So(queries, ShouldHaveLength, 1)
+			})
+		})
+		for _, c := range []struct {
+			name string
+			last *types.Block
+		}{
+			{"fails", blockOf(request(`INSERT INTO t VALUES (1)`), 3)},
+			{"has no parent", blockOf(request(`INSERT INTO t VALUES (4)`), 4)},
+			{"is not a write", blockOf(buildRequest(types.QueryType(0xff), nil), 3)},
+		} {
+			Convey("A block should change nothing if its last request "+c.name, func() {
+				block := blockOf(request(`INSERT INTO t VALUES (2)`), 2)
+				block.QueryTxs = append(block.QueryTxs, c.last.QueryTxs...)
+				So(follower.ReplayBlock(block), ShouldNotBeNil)
+				_, queries := follower.CommitEx()
+				So(queries, ShouldBeEmpty)
+				unchanged()
+			})
+		}
+		Convey("A refused block should keep the queries executed before it", func() {
+			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			block := blockOf(request(`INSERT INTO t VALUES (3)`), 2)
+			block.QueryTxs = append(block.QueryTxs, blockOf(request(`INSERT INTO t VALUES (4)`), 3).QueryTxs...)
+			refused := &types.Block{QueryTxs: append(block.QueryTxs[:2:2],
+				blockOf(request(`INSERT INTO t VALUES (1)`), 4).QueryTxs...)}
+			So(follower.ReplayBlock(refused), ShouldNotBeNil)
+			So(follower.getSeq(), ShouldEqual, 3)
+			So(read(follower, `SELECT a FROM t`), ShouldResemble, row3)
+			So(follower.ReplayBlock(block), ShouldBeNil)
+			So(follower.getSeq(), ShouldEqual, 4)
+			So(read(follower, `SELECT a FROM t`), ShouldHaveLength, 3)
+		})
+		for _, module := range []string{"fts3", "fts4"} {
+			Convey("A block should have the same effect as its requests on an "+module+" table", func() {
+				const seen = `INSERT INTO r SELECT last_insert_rowid(), changes()`
+				for _, qs := range [][]string{
+					{`CREATE VIRTUAL TABLE f USING ` + module + `(x)`, `CREATE TABLE r (id INT, n INT)`},
+					{`INSERT INTO f VALUES ('one')`}, {`INSERT INTO f VALUES ('two')`}, {seen},
+					{`INSERT INTO f VALUES ('three'), ('four')`}, {seen},
+					{`UPDATE f SET x = 'five' WHERE docid = 1`}, {seen},
+					{`DELETE FROM f WHERE docid = 2`}, {seen},
+					{`INSERT INTO f VALUES ('six')`}, {`INSERT INTO t VALUES (3)`}, {seen},
+					{`INSERT INTO f VALUES ('seven')`, seen, `INSERT INTO f VALUES ('eight')`}, {seen},
+				} {
+					So(write(ctx, qs...), ShouldBeNil)
+				}
+				replicate()
+				for _, q := range []string{`SELECT * FROM f_segdir`, `SELECT * FROM r`} {
+					rows := read(leader, q)
+					So(rows, ShouldNotBeEmpty)
+					So(read(follower, q), ShouldResemble, rows)
+					So(read(replica, q), ShouldResemble, rows)
+				}
+			})
+		}
+		Convey("A request should see its own changes", func() {
+			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
+				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)
+			replicate()
+			for _, st := range []*State{leader, follower, replica} {
+				So(st.getSeq(), ShouldEqual, 5)
+				So(read(st, `SELECT sum(a) FROM t`), ShouldResemble,
+					[]types.ResponseRow{{Values: []interface{}{int64(7)}}})
+			}
 		})
 	})
 }

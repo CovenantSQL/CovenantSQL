@@ -39,7 +39,7 @@ type ResourceMeta struct {
 	EncryptionKey          string                 // encryption key for database instance
 	UseEventualConsistency bool                   // use eventual consistency replication if enabled
 	ConsistencyLevel       float64                // customized strong consistency level
-	IsolationLevel         int                    // customized isolation level
+	IsolationLevel         int                    // no effect, each write request is one transaction
 }
 
 // ServiceInstance defines single instance to be initialized.

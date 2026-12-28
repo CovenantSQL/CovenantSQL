@@ -178,9 +178,7 @@ func BenchmarkChainParallelWrite(b *testing.B) {
 				b.Fatalf("Failed to execute: %v", err)
 			}
 			if atomic.AddInt32(&counter, 1)%benchmarkQueriesPerBlock == 0 {
-				if err = c.state.commit(); err != nil {
-					b.Fatalf("failed to commit block: %v", err)
-				}
+				c.state.CommitEx()
 			}
 		}
 	})
@@ -200,9 +198,7 @@ func BenchmarkChainParallelMixRW(b *testing.B) {
 				b.Fatalf("Failed to execute: %v", err)
 			}
 			if atomic.AddInt32(&counter, 1)%benchmarkQueriesPerBlock == 0 {
-				if err = c.state.commit(); err != nil {
-					b.Fatalf("failed to commit block: %v", err)
-				}
+				c.state.CommitEx()
 			}
 		}
 	})

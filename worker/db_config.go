@@ -37,6 +37,5 @@ type DBConfig struct {
 	LastBillingHeight      int32
 	UseEventualConsistency bool
 	ConsistencyLevel       float64
-	IsolationLevel         int
 	SlowQueryTime          time.Duration
 }

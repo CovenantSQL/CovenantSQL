@@ -17,7 +17,6 @@
 package mirror
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -93,7 +92,7 @@ func NewService(database string, server *rpc.Server) (s *Service, err error) {
 		return
 	}
 
-	s.st = x.NewState(sql.LevelDefault, proto.NodeID(""), s.strg)
+	s.st = x.NewState(proto.NodeID(""), s.strg)
 
 	// register myself
 	if err = server.RegisterService(route.DBRPCName, s); err != nil {

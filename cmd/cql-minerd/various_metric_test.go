@@ -20,7 +20,6 @@ package main
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/binary"
 	"os"
 	"testing"
@@ -90,8 +89,8 @@ func BenchmarkDBWrite(b *testing.B) {
 	if err == nil {
 		defer strg.Close()
 	}
-	state = x.NewState(sql.LevelReadUncommitted, n.ToRawNodeID().ToNodeID(), strg)
-	defer state.Close(true)
+	state = x.NewState(n.ToRawNodeID().ToNodeID(), strg)
+	defer state.Close()
 
 	b.ResetTimer()
 	b.Run("commit", func(b *testing.B) {

@@ -19,7 +19,6 @@ package sqlchain
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"expvar"
 	"fmt"
@@ -152,14 +151,13 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	// Open storage
 	var strg xi.Storage
 	if strg, err = xs.NewSqlite(c.DataFile); err != nil {
-		err = fmt.Errorf("open data file %s: %w", c.DataFile, err)
+		err = fmt.Errorf("open data file of database %s: %w", c.DatabaseID, err)
 		return
 	}
-	st := x.NewState(sql.IsolationLevel(c.IsolationLevel), c.Server, strg)
+	st := x.NewState(c.Server, strg)
 	defer func() {
-		// The state may have begun a transaction, which closing the storage does not end.
 		if err != nil {
-			_ = st.Close(false)
+			_ = st.Close()
 			chain = nil
 		}
 	}()
@@ -362,14 +360,7 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 
 // produceBlock prepares, signs and pushes the pending block, which the other peers fetch.
 func (c *Chain) produceBlock(now time.Time) (err error) {
-	var (
-		frs []*types.Request
-		qts []*x.QueryTracker
-	)
-	if frs, qts, err = c.st.CommitEx(); err != nil {
-		err = fmt.Errorf("failed to fetch query list from db state: %w", err)
-		return
-	}
+	frs, qts := c.st.CommitEx()
 	if len(frs) == 0 && len(qts) == 0 {
 		c.logEntryWithHeadState().Debug("no query found in current period, skip block producing")
 		return
@@ -651,7 +642,7 @@ func (c *Chain) Stop() (err error) {
 	le.Debug("chain service and workers stopped")
 	// Close state
 	var ierr error
-	if ierr = c.st.Close(false); ierr != nil && err == nil {
+	if ierr = c.st.Close(); ierr != nil && err == nil {
 		err = ierr
 	}
 	le.WithError(ierr).Debug("chain state storage closed")
@@ -775,7 +766,7 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 		return
 	}
 
-	// Before the replay, which does not undo the queries that it has executed
+	// The replay executes the members of the block without checking them
 	if err = block.VerifyMembers(c.databaseID); err != nil {
 		le.WithError(err).Error("failed to verify block members")
 		return
@@ -787,7 +778,7 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	// }
 
 	// Replicate local state from the new block
-	if err = c.st.ReplayBlockWithContext(c.rt.ctx, block); err != nil {
+	if err = c.st.ReplayBlock(block); err != nil {
 		le.WithError(err).Error("failed to replay new block")
 		return
 	}

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
+	"github.com/fortytw2/leaktest"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/crypto/symmetric"
@@ -59,7 +60,7 @@ func TestStorage(t *testing.T) {
 			So(err == nil || os.IsNotExist(err), ShouldBeTrue)
 		})
 		Convey("The current time should be unknown to every connection", func() {
-			for _, db := range []*sql.DB{st.Writer(), st.Reader(), st.DirtyReader()} {
+			for _, db := range []*sql.DB{st.Writer(), st.Reader()} {
 				var now sql.NullString
 				err = db.QueryRow(`SELECT date(?)`, "now").Scan(&now)
 				So(err, ShouldBeNil)
@@ -78,7 +79,7 @@ func TestStorage(t *testing.T) {
 			// bodies or views.
 			w := st.Writer()
 			Convey("In a query on every connection", func() {
-				for _, db := range []*sql.DB{w, st.Reader(), st.DirtyReader()} {
+				for _, db := range []*sql.DB{w, st.Reader()} {
 					_, err = db.Exec(`SELECT random()`)
 					So(err, ShouldNotBeNil)
 					So(err.Error(), ShouldContainSubstring, "not authorized")
@@ -201,15 +202,8 @@ func TestStorage(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
-			Convey("Also read_uncommitted, which would change what later dirty reads see", func() {
-				_, err = st.DirtyReader().Exec(`EXPLAIN PRAGMA read_uncommitted = 0`)
-				So(err, ShouldNotBeNil)
-				So(err.Error(), ShouldContainSubstring, "not authorized")
-			})
-			Convey("But the dirty reader and SHOW, which run read_uncommitted and table_info, work", func() {
+			Convey("But SHOW, which runs table_info, works", func() {
 				_, err = w.Exec(`CREATE TABLE "s" ("a" INT)`)
-				So(err, ShouldBeNil)
-				_, err = st.DirtyReader().Exec(`SELECT "a" FROM "s"`)
 				So(err, ShouldBeNil)
 				_, err = st.Reader().Exec(`PRAGMA table_info("s")`)
 				So(err, ShouldBeNil)
@@ -218,7 +212,7 @@ func TestStorage(t *testing.T) {
 		Convey("A query with more than one statement should be refused on every connection before it runs", func() {
 			_, err = st.Writer().Exec(`CREATE TABLE "m" ("a" INT)`)
 			So(err, ShouldBeNil)
-			for _, db := range []*sql.DB{st.Writer(), st.Reader(), st.DirtyReader()} {
+			for _, db := range []*sql.DB{st.Writer(), st.Reader()} {
 				_, err = db.Exec(`INSERT INTO "m" VALUES (1); SELECT 2`)
 				So(err, ShouldEqual, sqlite3.ErrMultipleStatements)
 				_, err = db.Query(`INSERT INTO "m" VALUES (1); SELECT 2`)
@@ -281,9 +275,6 @@ func TestStorage(t *testing.T) {
 				err = st.Close()
 				So(err, ShouldBeNil)
 				Convey("The storage should report error for any incoming query", func() {
-					err = st.DirtyReader().QueryRow(`SELECT "v" FROM "t1" WHERE "k"=?`, 1).Scan(nil)
-					So(err, ShouldNotBeNil)
-					So(err.Error(), ShouldEqual, "sql: database is closed")
 					err = st.Reader().QueryRow(`SELECT "v" FROM "t1" WHERE "k"=?`, 1).Scan(nil)
 					So(err, ShouldNotBeNil)
 					So(err.Error(), ShouldEqual, "sql: database is closed")
@@ -293,9 +284,6 @@ func TestStorage(t *testing.T) {
 				})
 			})
 			Convey("The storage should report error when readers attempt to write", func() {
-				_, err = st.DirtyReader().Exec(`INSERT INTO "t1" ("k", "v") VALUES (?, ?)`, 1, "v1")
-				So(err, ShouldNotBeNil)
-				So(err.Error(), ShouldEqual, "attempt to write a readonly database")
 				_, err = st.Reader().Exec(`INSERT INTO "t1" ("k", "v") VALUES (?, ?)`, 1, "v1")
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldEqual, "attempt to write a readonly database")
@@ -358,90 +346,38 @@ func TestStorage(t *testing.T) {
 					c.Printf("\n        Write pair to t1: k=%d v=v%d ", i, i)
 				}
 			})
-			Convey("The storage should see uncommitted changes from dirty reader", func(c C) {
-				var (
-					tx *sql.Tx
-					ec = make(chan error, passes)
-					sc = make(chan struct{})
-					wg = &sync.WaitGroup{}
-
-					abortReaders = func() { close(sc) }
-				)
-				// Open transaction
-				tx, err = st.Writer().Begin()
-				So(err, ShouldBeNil)
-				So(tx, ShouldNotBeNil)
-				for i := 0; i < passes; i++ {
-					wg.Add(1)
-					go func(k int) {
-						var ticker = time.NewTicker(1 * time.Millisecond)
-						defer func() {
-							ticker.Stop()
-							wg.Done()
-						}()
-						for {
-							select {
-							case <-ticker.C:
-								var (
-									err error
-									v   string
-								)
-								if err = st.DirtyReader().QueryRow(
-									`SELECT "v" FROM "t1" WHERE "k"=?`, k,
-								).Scan(&v); err != sql.ErrNoRows {
-									if err != nil {
-										ec <- err
-									} else {
-										c.Printf("\n        Dirty read pair from t1: k=%d v=%s ",
-											k, v)
-									}
-									return
-								}
-							case <-sc:
-								return
-							}
-						}
-					}(i)
-				}
-				defer func() {
-					wg.Wait()
-					close(ec)
-					var errs = len(ec)
-					for err = range ec {
-						Printf("\n        Get error from channel: %v ", err)
-					}
-					So(errs, ShouldBeZeroValue)
-					err = tx.Commit()
-					So(err, ShouldBeNil)
-				}()
-				for i := 0; i < passes; i++ {
-					var (
-						v  = fmt.Sprintf("v%d", i)
-						rv string
-					)
-					if _, err = tx.Exec(
-						`INSERT INTO "t1" ("k", "v") VALUES (?, ?)`, i, v,
-					); err != nil {
-						abortReaders()
-					}
-					So(err, ShouldBeNil)
-					// No isolation between operations on the same database connection
-					if err = tx.QueryRow(
-						`SELECT "v" FROM "t1" WHERE "k"=?`, i,
-					).Scan(&rv); err != nil || rv != v {
-						abortReaders()
-					}
-					So(err, ShouldBeNil)
-					So(rv, ShouldEqual, v)
-					c.Printf("\n        Write pair to t1 in transaction: k=%d v=%s ", i, v)
-				}
-				// Reader connection should not see any uncommitted change
-				for i := 0; i < passes; i++ {
-					err = st.Reader().QueryRow(`SELECT "v" FROM "t1" WHERE "k"=?`, i).Scan(nil)
-					So(err, ShouldEqual, sql.ErrNoRows)
-				}
-			})
 		})
+	})
+}
+
+func TestNewStorage(t *testing.T) {
+	Convey("The first write to a new storage should not collide with its first reads", t, func() {
+		for i := 0; i < 50; i++ {
+			st, err := NewSqlite(fmt.Sprint("file:", path.Join(t.TempDir(), "db")))
+			So(err, ShouldBeNil)
+			var (
+				readErrs = make(chan error, 3)
+				n        int
+			)
+			for j := 0; j < cap(readErrs); j++ {
+				go func() {
+					var n int
+					readErrs <- st.Reader().QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&n)
+				}()
+			}
+			_, err = st.Writer().Exec(`CREATE TABLE "t" ("a" INT)`)
+			for j := 0; j < cap(readErrs); j++ {
+				So(<-readErrs, ShouldBeNil)
+			}
+			So(err, ShouldBeNil)
+			So(st.Reader().QueryRow(`SELECT count(*) FROM "t"`).Scan(&n), ShouldBeNil)
+			So(st.Close(), ShouldBeNil)
+		}
+	})
+	Convey("A storage that cannot be opened should not leave goroutines behind", t, func() {
+		defer leaktest.Check(t)()
+		_, err := NewSqlite(fmt.Sprint("file:", path.Join(t.TempDir(), "missing", "db")))
+		So(err, ShouldNotBeNil)
 	})
 }
 
@@ -714,9 +650,6 @@ func BenchmarkStorage(b *testing.B) {
 
 		profiles = [...]benchmarkProfile{
 			{
-				name: "SequentialDirtyRead",
-				proc: func(b *testing.B, _ int) { read(b, st.DirtyReader(), dest) },
-			}, {
 				name: "SequentialRead",
 				proc: func(b *testing.B, _ int) { read(b, st.Reader(), dest) },
 			}, {
@@ -726,65 +659,32 @@ func BenchmarkStorage(b *testing.B) {
 				name: "SequentialWriteTx",
 				proc: func(b *testing.B, i int) { writeTx(b, i, st.Writer()) },
 			}, {
-				name: "SequentialMixDRW",
-				proc: func(b *testing.B, _ int) { mixRW(b, st.DirtyReader(), st.Writer(), dest) },
-			}, {
 				name: "SequentialMixRW",
 				proc: func(b *testing.B, _ int) { mixRW(b, st.Reader(), st.Writer(), dest) },
-			}, {
-				name: "SequentialDirtyReadWithBackgroundWriter",
-				proc: func(b *testing.B, _ int) { read(b, st.DirtyReader(), dest) },
-				bg:   bgw,
 			}, {
 				name: "SequentialReadWithBackgroundWriter",
 				proc: func(b *testing.B, _ int) { read(b, st.Reader(), dest) },
 				bg:   bgw,
 			}, {
-				name: "SequentialDirtyReadWithBackgroundBusyTxWriter",
-				proc: func(b *testing.B, _ int) { read(b, st.DirtyReader(), dest) },
-				bg:   bgbwtx,
-			}, {
 				name: "SequentialReadWithBackgroundBusyTxWriter",
 				proc: func(b *testing.B, _ int) { read(b, st.Reader(), dest) },
 				bg:   bgbwtx,
-			}, {
-				name: "SequentialDirtyReadWithBackgroundIdleTxWriter",
-				proc: func(b *testing.B, _ int) { read(b, st.DirtyReader(), dest) },
-				bg:   bgiwtx,
 			}, {
 				name: "SequentialReadWithBackgroundIdleTxWriter",
 				proc: func(b *testing.B, _ int) { read(b, st.Reader(), dest) },
 				bg:   bgiwtx,
 			}, {
-				name: "SequentialDirtyReadTxWithBackgroundWriter",
-				proc: func(b *testing.B, i int) { readTx(b, i, st.DirtyReader(), dest) },
-				bg:   bgw,
-			}, {
 				name: "SequentialReadTxWithBackgroundWriter",
 				proc: func(b *testing.B, i int) { readTx(b, i, st.Reader(), dest) },
 				bg:   bgw,
-			}, {
-				name: "SequentialDirtyReadTxWithBackgroundBusyTxWriter",
-				proc: func(b *testing.B, i int) { readTx(b, i, st.DirtyReader(), dest) },
-				bg:   bgbwtx,
 			}, {
 				name: "SequentialReadTxWithBackgroundBusyTxWriter",
 				proc: func(b *testing.B, i int) { readTx(b, i, st.Reader(), dest) },
 				bg:   bgbwtx,
 			}, {
-				name: "SequentialDirtyReadTxWithBackgroundIdleTxWriter",
-				proc: func(b *testing.B, i int) { readTx(b, i, st.DirtyReader(), dest) },
-				bg:   bgiwtx,
-			}, {
 				name: "SequentialReadTxWithBackgroundIdleTxWriter",
 				proc: func(b *testing.B, i int) { readTx(b, i, st.Reader(), dest) },
 				bg:   bgiwtx,
-			}, {
-				name:   "ParallelDirtyRead",
-				parall: true,
-				pproc: func(pb *testing.PB) {
-					pproc(pb, func() { read(b, st.DirtyReader(), dm()) })
-				},
 			}, {
 				name:   "ParallelRead",
 				parall: true,
@@ -796,12 +696,6 @@ func BenchmarkStorage(b *testing.B) {
 				parall: true,
 				pproc: func(pb *testing.PB) {
 					pproc(pb, func() { write(b, st.Writer()) })
-				},
-			}, {
-				name:   "ParallelMixDRW",
-				parall: true,
-				pproc: func(pb *testing.PB) {
-					pproc(pb, func() { mixRW(b, st.DirtyReader(), st.Writer(), dm()) })
 				},
 			}, {
 				name:   "ParallelMixRW",

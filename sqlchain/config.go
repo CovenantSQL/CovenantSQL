@@ -46,5 +46,4 @@ type Config struct {
 	GasPrice          uint64
 	UpdatePeriod      uint64
 	LastBillingHeight int32
-	IsolationLevel    int
 }

@@ -140,6 +140,16 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(chain.Stop(), ShouldBeNil)
 		})
+		Convey("It should fail with a wrong key and not show it", func() {
+			config.DataFile = prefix + "-encrypted?_crypto_key=key1"
+			chain, err := NewChain(config)
+			So(err, ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
+			config.DataFile = prefix + "-encrypted?_crypto_key=key2"
+			_, err = NewChain(config)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldNotContainSubstring, "key2")
+		})
 	})
 }
 
@@ -206,7 +216,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		UpdatePeriod:    testUpdatePeriod,
 	})
 	must(err)
-	t.Cleanup(func() { _ = c.st.Close(false) })
+	t.Cleanup(func() { _ = c.st.Close() })
 	c.rt.SetNextTurn(2) // the turn of peers.Servers[1] just ended
 	user, err := newRandomNode(c, true)
 	must(err)

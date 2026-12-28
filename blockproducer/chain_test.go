@@ -649,3 +649,10 @@ func TestChain(t *testing.T) {
 		})
 	})
 }
+
+func TestOpenStorage(t *testing.T) {
+	Convey("A storage that cannot be opened should be an error", t, func() {
+		_, err := openStorage("file:" + path.Join(t.TempDir(), "missing", "db"))
+		So(err, ShouldNotBeNil)
+	})
+}

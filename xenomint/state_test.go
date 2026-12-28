@@ -1263,7 +1263,7 @@ func TestWriteRequest(t *testing.T) {
 				So(follower.early, ShouldHaveLength, maxEarly)
 				So(follower.early[0].offset, ShouldEqual, 4) // a block brings those before
 			})
-			Convey("And not those that the leader has lost", func() {
+			Convey("And the last one that came for an offset", func() {
 				So(follow(fifth, 3), ShouldBeNil)
 				So(follow(third, 4), ShouldBeNil)
 				So(follow(fourth, 3), ShouldBeNil)

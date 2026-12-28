@@ -84,6 +84,8 @@ func (i *waitItem) run() {
 		select {
 		case <-i.stopCh:
 			return
+		case <-i.r.ctx.Done():
+			return
 		case <-time.After(i.r.logWaitTimeout):
 		}
 

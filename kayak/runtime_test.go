@@ -711,6 +711,10 @@ func TestRuntime(t *testing.T) {
 		}
 		So(err1, ShouldWrap, kt.ErrInvalidLog)
 		So(err2, ShouldBeNil)
+
+		// The node stops while a log is on the way to the queue
+		handler.decoded = func() { _ = rt.Shutdown() }
+		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, context.Canceled)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }

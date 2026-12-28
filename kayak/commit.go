@@ -101,7 +101,7 @@ func (r *Runtime) commitCycle() {
 		var cReq *commitReq
 
 		select {
-		case <-r.stopCh:
+		case <-r.ctx.Done():
 			return
 		case cReq = <-r.commitCh:
 		}

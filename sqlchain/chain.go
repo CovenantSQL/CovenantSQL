@@ -22,6 +22,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -763,6 +764,16 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	if !kms.IsIDPubNonceValid(block.SignedHeader.Producer.ToRawNodeID(), &producer.Nonce, signee) {
 		err = ErrInvalidProducer
 		le.WithError(err).Error("block is not signed by its producer")
+		return
+	}
+
+	// Only the leader takes writes from clients and puts them in its blocks. A follower can have some among
+	// its failed requests, which are not replayed.
+	if block.Producer() != peers.Leader && slices.ContainsFunc(block.QueryTxs, func(q *types.QueryAsTx) bool {
+		return q.Request.Header.QueryType != types.ReadQuery
+	}) {
+		err = ErrInvalidProducer
+		le.WithError(err).Error("block of a follower has a write")
 		return
 	}
 

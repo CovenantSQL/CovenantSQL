@@ -606,6 +606,74 @@ func TestCommitFetchedLogs(t *testing.T) {
 	})
 }
 
+func TestCatchUpFirst(t *testing.T) {
+	Convey("A database should run nothing before its chain has caught up", t, func() {
+		defer func(period time.Duration) { conf.GConf.SQLChainPeriod = period }(conf.GConf.SQLChainPeriod)
+		cleanup, server, err := initNode()
+		So(err, ShouldBeNil)
+		defer cleanup()
+		conf.GConf.SQLChainPeriod = time.Hour
+		rootDir, err := os.MkdirTemp("", "db_test_")
+		So(err, ShouldBeNil)
+		defer os.RemoveAll(rootDir)
+		kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
+		So(err, ShouldBeNil)
+
+		// The other peer may have blocks of the last turns, and it cannot be reached
+		peers, err := getPeers(1)
+		So(err, ShouldBeNil)
+		both := peers.Clone()
+		both.Servers = append(both.Servers,
+			proto.NodeID("0000000000000000000000000000000000000000000000000000000000000001"))
+		privateKey, _, err := getKeys()
+		So(err, ShouldBeNil)
+		So(both.Sign(privateKey), ShouldBeNil)
+		genesis, err := types.CreateRandomBlock(rootHash, true)
+		So(err, ShouldBeNil)
+		genesis.SignedHeader.Timestamp = time.Now().Add(-5 * time.Hour).UTC()
+		So(genesis.PackAsGenesis(), ShouldBeNil)
+
+		cfg := &DBConfig{
+			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			RootDir:          rootDir,
+			DataDir:          rootDir,
+			KayakMux:         kayakMuxService,
+			ChainMux:         &sqlchain.MuxService{},
+			MaxWriteTimeGap:  5 * time.Second,
+			UpdateBlockCount: 2,
+			// With kayak, a write would need the other peer
+			UseEventualConsistency: true,
+		}
+		db, err := NewDatabase(cfg, &both, genesis)
+		So(err, ShouldBeNil)
+		defer func() { _ = db.Shutdown() }()
+
+		var requests []*types.Request
+		for i, query := range []string{"CREATE TABLE t (v INT)", "SELECT v FROM t"} {
+			qt := []types.QueryType{types.WriteQuery, types.ReadQuery}[i]
+			req, err := buildQueryWithDatabaseID(qt, 1, uint64(i), cfg.DatabaseID, []string{query})
+			So(err, ShouldBeNil)
+			requests = append(requests, req)
+			_, err = db.Query(req)
+			So(err, ShouldEqual, ErrNotCaughtUp)
+		}
+		apply := &kt.ApplyRequest{Instance: string(cfg.DatabaseID)}
+		So(kayakMuxService.Apply(apply, nil), ShouldWrap, ErrUnknownMuxRequest)
+
+		// Without the other peer, nothing is left to wait for
+		So(db.UpdatePeers(peers), ShouldBeNil)
+		for i := 0; i < 100 && !db.chain.CaughtUp(); i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+		for _, req := range requests {
+			_, err = db.Query(req)
+			So(err, ShouldBeNil)
+		}
+		_, registered := kayakMuxService.serviceMap.Load(cfg.DatabaseID)
+		So(registered, ShouldBeTrue)
+	})
+}
+
 func TestInitFailed(t *testing.T) {
 	Convey("test database", t, func() {
 		var err error

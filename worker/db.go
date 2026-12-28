@@ -157,9 +157,6 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 	if db.chain, err = sqlchain.NewChain(chainCfg); err != nil {
 		return
 	}
-	if err = db.chain.Start(); err != nil {
-		return
-	}
 
 	// init kayak config
 	kayakWalPath := filepath.Join(cfg.DataDir, KayakWalFileName)
@@ -189,14 +186,18 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 		return
 	}
 
-	// register kayak runtime rpc
-	db.mux.register(db.dbID, db.kayakRuntime)
-
 	// start kayak runtime
 	db.kayakRuntime.Start()
 
 	// init sequence eviction processor
 	go db.evictSequences()
+
+	// The writes in the blocks that this node has missed must run before any new one, so it refuses
+	// those of the clients and of the peers until then
+	db.chain.Start(func() {
+		// register kayak runtime rpc
+		db.mux.register(db.dbID, db.kayakRuntime)
+	})
 
 	return
 }
@@ -230,6 +231,10 @@ func (db *Database) Query(request *types.Request) (response *types.Response, err
 			db.logSlow(request, true, tmStart)
 		}
 	}()
+
+	if !db.chain.CaughtUp() {
+		return nil, ErrNotCaughtUp
+	}
 
 	switch request.Header.QueryType {
 	case types.ReadQuery:
@@ -312,13 +317,13 @@ func (db *Database) Ack(ack *types.Ack) (err error) {
 // Shutdown stop database handles and stop service the database.
 func (db *Database) Shutdown() (err error) {
 	if db.kayakRuntime != nil {
+		// unregister, but only after the chain has stopped, because its start registers the runtime
+		defer db.mux.unregister(db.dbID)
+
 		// shutdown, stop kayak
 		if err = db.kayakRuntime.Shutdown(); err != nil {
 			return
 		}
-
-		// unregister
-		db.mux.unregister(db.dbID)
 	}
 
 	if db.kayakWal != nil {

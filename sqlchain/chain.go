@@ -23,7 +23,6 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,8 +75,13 @@ type Chain struct {
 	cl *rpc.Caller
 	rt *runtime
 
-	blocks    chan *types.Block
-	heights   chan int32
+	// producing tells whether this node is making the block of its next turn right now
+	producing atomic.Bool
+	// caughtUp is set once this node has settled all turns that have begun
+	caughtUp atomic.Bool
+	// billMutex is held while a billing is made
+	billMutex sync.Mutex
+
 	responses chan *types.ResponseHeader
 	acks      chan *types.AckHeader
 
@@ -167,8 +171,6 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		st:           st,
 		cl:           rpc.NewCaller(),
 		rt:           newRunTime(ctx, c),
-		blocks:       make(chan *types.Block),
-		heights:      make(chan int32, 1),
 		responses:    make(chan *types.ResponseHeader),
 		acks:         make(chan *types.AckHeader),
 		tokenType:    c.TokenType,
@@ -261,6 +263,8 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		Height: last.height,
 	}
 	chain.rt.setHead(head)
+	chain.rt.SetNextTurn(head.Height + 1)
+	chain.ai.advance(chain.rt.getMinValidHeight())
 	chain.st.SetSeq(id)
 
 	// update metric
@@ -356,7 +360,7 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 	return
 }
 
-// produceBlock prepares, signs and advises the pending block to the other peers.
+// produceBlock prepares, signs and pushes the pending block, which the other peers fetch.
 func (c *Chain) produceBlock(now time.Time) (err error) {
 	var (
 		frs []*types.Request
@@ -404,149 +408,105 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 	if err = block.PackAndSignBlock(c.pk); err != nil {
 		return
 	}
-	// Send to pending list
-	le := c.logEntryWithHeadState().WithFields(log.Fields{
-		"using_timestamp": now.Format(time.RFC3339Nano),
-		"block_hash":      block.BlockHash().String(),
-	})
-	select {
-	case c.blocks <- block:
-	case <-c.rt.ctx.Done():
-		err = c.rt.ctx.Err()
-		le.WithError(err).Info("abort block producing")
-		return
-	}
-	le.Debug("produced new block")
-	// Advise new block to the other peers
-	peers := c.rt.getPeers()
-	for _, s := range peers.Servers {
-		if s != c.rt.getServer() {
-			func(remote proto.NodeID) { // bind remote node id to closure
-				c.rt.goFuncWithTimeout(func(ctx context.Context) {
-					req := &MuxAdviseNewBlockReq{
-						DatabaseID: c.databaseID,
-						AdviseNewBlockReq: AdviseNewBlockReq{
-							Block: block,
-							Count: func() int32 {
-								if nd := c.bi.lookupNode(block.BlockHash()); nd != nil {
-									return nd.count
-								}
-								if pn := c.bi.lookupNode(block.ParentHash()); pn != nil {
-									return pn.count + 1
-								}
-								return -1
-							}(),
-						},
-					}
-					resp := &MuxAdviseNewBlockResp{}
-					if err := c.cl.CallNodeWithContext(
-						ctx, remote, route.SQLCAdviseNewBlock.String(), req, resp,
-					); err != nil {
-						le.WithError(err).Error("failed to advise new block")
-					}
-				}, c.rt.tick)
-			}(s)
-		}
-	}
-
-	return
+	return c.pushBlock(block)
 }
 
-func (c *Chain) syncHead() (err error) {
-	// Try to fetch if the block of the current turn is not advised yet
-	h := c.rt.getNextTurn() - 1
-	if c.rt.getHead().Height >= h {
-		return
-	}
-
+// settleTurn finds out what came of the last turn. It is settled if this node has its block, if there
+// is none, or if this node refuses the block and all other peers have answered or one of them has
+// settled it. A refusal only counts once the turn is over, unless this node is the producer. The next
+// turn must not start before: its block would not extend a block that is only late, and the chain would
+// fork.
+//
+// "None" is final only once the turn is over, so catchUp asks again before it runs the next turn. This
+// does not rely on a producer that has said so to make no block in the rest of its turn.
+//
+// The answer of the producer is enough. The others are asked if it cannot say, or if it is this node.
+// An error tells that a peer did not answer, also if another one could settle the turn.
+func (c *Chain) settleTurn() (settled bool, err error) {
 	var (
-		peers = c.rt.getPeers()
-		l     = len(peers.Servers)
-		le    = c.logEntryWithHeadState()
+		next    = c.rt.getNextTurn()
+		h       = next - 1
+		current = c.rt.getHeightFromTime(c.rt.now())
+		servers = c.rt.getPeers().Servers
+		le      = c.logEntryWithHeadState()
 
-		child, cancel = context.WithTimeout(c.rt.ctx, c.rt.tick)
-		wg            = &sync.WaitGroup{}
-
-		totalCount, succCount, initiatingCount uint32
+		passed    int32 // lowest next turn of the peers that have settled h without a block
+		producing bool
 	)
-	defer func() {
-		wg.Wait()
-		cancel()
-
-		if totalCount > 0 && succCount == 0 {
-			if initiatingCount == totalCount {
-				err = ErrInitiating
-			} else {
-				// Set error if all RPC calls are failed
-				err = errors.New("all remote peers are unreachable")
-			}
-		}
-	}()
-
-	for i, s := range peers.Servers {
-		// Skip local server
-		if s == c.rt.getServer() {
+	if c.rt.getHead().Height >= h {
+		return true, nil
+	}
+	for i := range servers {
+		// The producer of h comes first
+		server := servers[(int(h)+i)%len(servers)]
+		if server == c.rt.getServer() {
 			continue
 		}
-
-		wg.Add(1)
-		go func(i int, node proto.NodeID) {
-			defer wg.Done()
-			var (
-				ile = le.WithFields(log.Fields{"remote": fmt.Sprintf("[%d/%d] %s", i, l, node)})
-				req = &MuxFetchBlockReq{
-					DatabaseID: c.databaseID,
-					FetchBlockReq: FetchBlockReq{
-						Height: h,
-					},
-				}
-				resp = &MuxFetchBlockResp{}
-			)
-
-			atomic.AddUint32(&totalCount, 1)
-			if err := c.cl.CallNodeWithContext(
-				child, node, route.SQLCFetchBlock.String(), req, resp,
-			); err != nil {
-				if !strings.Contains(err.Error(), ErrUnknownMuxRequest.Error()) {
-					ile.WithError(err).Error("failed to fetch block from peer")
-					return
-				}
-				atomic.AddUint32(&initiatingCount, 1)
-				return
+		if c.rt.ctx.Err() != nil {
+			return false, err // a call would dial before it looks at the context
+		}
+		req := &MuxFetchBlockReq{DatabaseID: c.databaseID, FetchBlockReq: FetchBlockReq{Height: h}}
+		resp := &MuxFetchBlockResp{}
+		// There is no time limit, because a block that needs longer would never arrive. The call
+		// ends with the session, which does not outlive a peer that is gone.
+		if cerr := c.cl.CallNodeWithContext(
+			c.rt.ctx, server, route.SQLCFetchBlock.String(), req, resp); cerr != nil {
+			// This includes a peer that does not know the chain: it may be starting or stopping, or have
+			// failed to load the chain, and still have the only copy of the block
+			err = fmt.Errorf("fetch block %d from %s: %w", h, server, cerr)
+			continue
+		}
+		if resp.Block != nil {
+			cerr := c.CheckAndPushNewBlock(resp.Block)
+			if cerr == nil {
+				return true, err
 			}
-
-			if resp.Block == nil {
-				ile.Debug("fetch block request reply: no such block")
-				// If block is nil, resp.Height returns the current head height of the remote peer
-				if resp.Height <= req.Height {
-					atomic.AddUint32(&initiatingCount, 1)
-				} else {
-					atomic.AddUint32(&succCount, 1)
-				}
-				return
+			le.WithError(cerr).Error("failed to check and push new block")
+			// This node goes on without the block if the other peers allow it
+			resp.FetchBlockResp = FetchBlockResp{}
+		}
+		if i == 0 {
+			if resp.NextTurn > h {
+				return true, nil // the producer did not make a block
 			}
-
-			ile.WithFields(log.Fields{
-				"parent": resp.Block.ParentHash().Short(4),
-				"hash":   resp.Block.BlockHash().Short(4),
-			}).Debug("fetch block request reply: found block")
-			select {
-			case c.blocks <- resp.Block:
-				atomic.AddUint32(&succCount, 1)
-			case <-child.Done():
-				le.WithError(child.Err()).Info("abort head block synchronizing")
-				return
+			if resp.Producing || current <= h {
+				return false, nil // it still can
 			}
-		}(i, s)
+		}
+		if resp.NextTurn > next && (passed == 0 || passed > resp.NextTurn) {
+			passed = resp.NextTurn
+		}
+		producing = producing || resp.Producing
 	}
-
-	return
+	switch {
+	case passed > 0:
+		// There is no block before passed-1 either
+		next = max(next, min(passed-1, current))
+	case err != nil:
+		return false, err
+	case !producing:
+		// No peer has a block from h on that this node takes, and none begins in a turn that is over:
+		// a producer does not begin in the last tick of its turn, and the clocks of the peers have to
+		// agree to less than a tick
+		next = max(next, current)
+	}
+	c.rt.SetNextTurn(next)
+	return true, err
 }
 
-// runCurrentTurn does the check and runs block producing if its my turn.
-func (c *Chain) runCurrentTurn(now time.Time, d time.Duration) {
-	elapsed := -d
+// runCurrentTurn does the check and runs block producing if its my turn. It does nothing if the turn
+// has not begun, because the time that it reads becomes the time of the block.
+func (c *Chain) runCurrentTurn() {
 	h := c.rt.getNextTurn()
+	isMyTurn := c.rt.isMyTurn()
+	// Before looking at the clock: a peer that sees this node idle when the turn is over passes it
+	c.producing.Store(isMyTurn)
+	now, d := c.rt.nextTick()
+	if d > 0 { // the clock was set back since catchUp has looked at it
+		c.producing.Store(false)
+		return
+	}
+	elapsed := -d
 	le := c.logEntryWithHeadState().WithFields(log.Fields{
 		"using_timestamp": now.Format(time.RFC3339Nano),
 		"elapsed_seconds": elapsed.Seconds(),
@@ -556,21 +516,20 @@ func (c *Chain) runCurrentTurn(now time.Time, d time.Duration) {
 		c.stat()
 		c.pruneBlockCache()
 		c.rt.IncNextTurn()
+		c.producing.Store(false)
 		c.ai.advance(c.rt.getMinValidHeight())
-		// Info the block processing goroutine that the chain height has grown, so please return
-		// any stashed blocks for further check.
-		select {
-		case c.heights <- h:
-		case <-c.rt.ctx.Done():
-			le.Debug("abort publishing height")
-		}
 	}()
 
 	le.Debug("run current turn")
-	if c.rt.getHead().Height < c.rt.getNextTurn()-1 {
+	if elapsed < c.rt.period {
+		// The turn before is settled, so that the billing includes its block. The next billing
+		// covers the turns that this node only catches up with.
+		c.rt.goFunc(func(context.Context) { c.bill(h - 1) })
+	}
+	if c.rt.getHead().Height < h-1 {
 		le.Debug("a block will be skipped")
 	}
-	if !c.rt.isMyTurn() {
+	if !isMyTurn {
 		return
 	}
 	if elapsed+c.rt.tick > c.rt.period {
@@ -582,161 +541,105 @@ func (c *Chain) runCurrentTurn(now time.Time, d time.Duration) {
 	}
 }
 
+// catchUp runs the turns that have begun, and settles each of them, the present one included. It
+// returns false if the last one is not settled, because a peer did not answer or the producer has not
+// begun or is not done, and if the chain stops.
+func (c *Chain) catchUp() bool {
+	for c.rt.ctx.Err() == nil {
+		_, d := c.rt.nextTick() // before asking, so that the answer is final if the next turn has begun
+		settled, err := c.settleTurn()
+		if err != nil {
+			c.logEntry().WithError(err).Error("failed to ask a peer about the last turn")
+		}
+		if !settled || c.rt.ctx.Err() != nil {
+			return false
+		}
+		if d <= 0 {
+			c.runCurrentTurn()
+		} else if _, d = c.rt.nextTick(); d > 0 { // the next turn may have begun before the answer
+			return true
+		}
+	}
+	return false
+}
+
 // mainCycle runs main cycle of the sql-chain.
-func (c *Chain) mainCycle(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			c.logEntry().WithError(ctx.Err()).Info("abort main cycle")
-			return
-		default:
-			if err := c.syncHead(); err != nil {
-				if err != ErrInitiating {
-					c.logEntry().WithError(err).Error("failed to sync head")
-					continue
-				}
-			}
-			if t, d := c.rt.nextTick(); d > 0 {
-				time.Sleep(d)
-			} else {
-				c.runCurrentTurn(t, d)
-			}
+func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
+	for ctx.Err() == nil {
+		d := c.rt.tick / 10 // before asking again
+		if c.catchUp() {
+			caughtUp()
+			_, d = c.rt.nextTick()
 		}
+		time.Sleep(d)
 	}
+	c.logEntry().WithError(ctx.Err()).Info("abort main cycle")
 }
 
-// sync synchronizes blocks and queries from the other peers.
-func (c *Chain) sync() (err error) {
-	le := c.logEntry()
-	le.Debug("synchronizing chain state")
-	defer func() {
-		c.stat()
-		c.pruneBlockCache()
-		c.ai.advance(c.rt.getMinValidHeight())
-	}()
-	for {
-		now := c.rt.now()
-		height := c.rt.getHeightFromTime(now)
-		if now.Before(c.rt.chainInitTime) {
-			le.Debug("now time is before genesis time, waiting for genesis")
-			return
-		}
-		if c.rt.getNextTurn() > height {
-			break
-		}
-		for c.rt.getNextTurn() <= height {
-			if err = c.syncHead(); err != nil {
-				if err != ErrInitiating {
-					le.WithError(err).Errorf("failed to sync block at height %d", height)
-					return
-				}
-				// Skip sync and reset error
-				c.rt.SetNextTurn(height + 1)
-				err = nil
-			} else {
-				c.rt.IncNextTurn()
-			}
-		}
-	}
-	return
-}
-
-func (c *Chain) processBlocks(ctx context.Context) {
-	var stash []*types.Block
-
-	// processBlock pushes the block of the current height and stashes newer blocks.
-	processBlock := func(block *types.Block) {
-		height := c.rt.getHeightFromTime(block.Timestamp())
-		c.logEntryWithHeadState().WithFields(log.Fields{
-			"block_height": height,
-			"block_hash":   block.BlockHash().String(),
-		}).Debug("processing new block")
-
-		if height > c.rt.getNextTurn()-1 {
-			// Stash newer blocks for later check
-			stash = append(stash, block)
-		} else {
-			// Process block
-			if height < c.rt.getNextTurn()-1 {
-				// TODO(leventeliu): check and add to fork list.
-			} else {
-				if err := c.CheckAndPushNewBlock(block); err != nil {
-					c.logEntryWithHeadState().WithError(err).Error("failed to check and push new block")
-				}
-			}
-		}
-	}
-
-	for {
-		le := c.logEntryWithHeadState()
-		select {
-		case h := <-c.heights:
-			// Check the stashed blocks first: the block this peer produces in its turn is
-			// stashed until the turn ends, and the billing below must include it.
-			c.logEntryWithHeadState().WithFields(log.Fields{
-				"height": h,
-				"stashs": len(stash),
-			}).Debug("read new height from channel")
-			stashed := stash
-			stash = nil
-			for _, block := range stashed {
-				processBlock(block)
-			}
-
-			// Trigger billing
-			index, total := c.rt.getIndexTotal()
-			period := int32(c.updatePeriod)
-			isBillingPeriod := (h%period == 0)
-			isMyTurnBilling := (h/period%total == index)
-			if isBillingPeriod && isMyTurnBilling {
-				ub, err := c.billing(h, c.rt.getHead().node)
-				if err != nil {
-					le.WithError(err).Error("billing failed")
-					continue
-				}
-				// allocate nonce
-				nonceReq := &types.NextAccountNonceReq{}
-				nonceResp := &types.NextAccountNonceResp{}
-				nonceReq.Addr = *c.addr
-				if err = rpc.RequestBP(route.MCCNextAccountNonce.String(), nonceReq, nonceResp); err != nil {
-					// allocate nonce failed
-					le.WithError(err).Warning("allocate nonce for transaction failed")
-				}
-				ub.Nonce = nonceResp.Nonce
-				if err = ub.Sign(c.pk); err != nil {
-					le.WithError(err).Warning("sign tx failed")
-				}
-
-				addTxReq := &types.AddTxReq{TTL: 1}
-				addTxResp := &types.AddTxResp{}
-				addTxReq.Tx = ub
-				le.Debugf("nonce in processBlocks: %d, addr: %s",
-					addTxReq.Tx.GetAccountNonce(), addTxReq.Tx.GetAccountAddress())
-				if err = rpc.RequestBP(route.MCCAddTx.String(), addTxReq, addTxResp); err != nil {
-					le.WithError(err).Warning("send tx failed")
-				}
-			}
-		case block := <-c.blocks:
-			processBlock(block)
-		case <-ctx.Done():
-			c.logEntryWithHeadState().WithError(ctx.Err()).Debug("abort block processing")
-			return
-		}
-	}
-}
-
-// Start starts the main process of the sql-chain.
-func (c *Chain) Start() (err error) {
-	c.rt.goFunc(c.processBlocks)
-	if err = c.sync(); err != nil {
-		c.logEntryWithHeadState().WithError(err).Error("failed to start, chain process terminated")
-		_ = c.Stop()
+// bill sends the billing of the blocks up to height h if that is up to this node.
+func (c *Chain) bill(h int32) {
+	var (
+		index, total = c.rt.getIndexTotal()
+		period       = int32(c.updatePeriod)
+		le           = c.logEntryWithHeadState()
+	)
+	if h <= c.rt.getLastBillingHeight() || h%period != 0 || total <= 0 || h/period%total != index {
 		return
 	}
-	c.rt.goFunc(c.mainCycle)
+	if !c.billMutex.TryLock() {
+		return // the next billing covers this one
+	}
+	defer c.billMutex.Unlock()
+	ub, err := c.billing(h, c.rt.getHead().node)
+	if err != nil {
+		le.WithError(err).Error("billing failed")
+		return
+	}
+	// allocate nonce
+	nonceReq := &types.NextAccountNonceReq{}
+	nonceResp := &types.NextAccountNonceResp{}
+	nonceReq.Addr = *c.addr
+	if err = rpc.RequestBP(route.MCCNextAccountNonce.String(), nonceReq, nonceResp); err != nil {
+		// allocate nonce failed
+		le.WithError(err).Warning("allocate nonce for transaction failed")
+	}
+	ub.Nonce = nonceResp.Nonce
+	if err = ub.Sign(c.pk); err != nil {
+		le.WithError(err).Warning("sign tx failed")
+	}
+
+	addTxReq := &types.AddTxReq{TTL: 1}
+	addTxResp := &types.AddTxResp{}
+	addTxReq.Tx = ub
+	le.Debugf("nonce in bill: %d, addr: %s",
+		addTxReq.Tx.GetAccountNonce(), addTxReq.Tx.GetAccountAddress())
+	if err = rpc.RequestBP(route.MCCAddTx.String(), addTxReq, addTxResp); err != nil {
+		le.WithError(err).Warning("send tx failed")
+	}
+}
+
+// Start starts the main process of the sql-chain. It calls caughtUp once all turns that have begun are
+// settled, and waits a tick at most for that, because a peer may not answer.
+func (c *Chain) Start(caughtUp func()) {
 	c.rt.startService(c)
+	done := make(chan struct{})
+	c.rt.goFunc(func(ctx context.Context) {
+		c.mainCycle(ctx, sync.OnceFunc(func() {
+			c.caughtUp.Store(true)
+			caughtUp()
+			close(done)
+		}))
+	})
+	select {
+	case <-done:
+	case <-time.After(c.rt.tick):
+	}
 	c.logEntryWithHeadState().Info("started successfully")
-	return
+}
+
+// CaughtUp tells whether the turns that had begun when the sql-chain started are settled.
+func (c *Chain) CaughtUp() bool {
+	return c.caughtUp.Load()
 }
 
 // Stop stops the main process of the sql-chain.
@@ -826,10 +729,7 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	})
 	le.Debug("checking new block from other peer")
 
-	if head.Height == height && head.Head.IsEqual(block.BlockHash()) {
-		// Maybe already set by FetchBlock
-		return nil
-	} else if !block.ParentHash().IsEqual(&head.Head) {
+	if !block.ParentHash().IsEqual(&head.Head) || height != c.rt.getNextTurn()-1 {
 		err = ErrInvalidBlock
 		le.WithError(err).Error("invalid new block for the current chain")
 		return ErrInvalidBlock
@@ -844,15 +744,6 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	}
 	signee := block.Signee()
 
-	// Short circuit the checking process if it's a self-produced block
-	if block.Producer() == c.rt.server {
-		if signee == nil || !signee.IsEqual(c.pk.PubKey()) {
-			err = ErrInvalidProducer
-			le.WithError(err).Error("block of this node is not signed by this node")
-			return
-		}
-		return c.pushBlock(block)
-	}
 	// Check block producer
 	index, found := peers.Find(block.Producer())
 	if !found {
@@ -1139,8 +1030,4 @@ func (c *Chain) updateMetrics() {
 	}
 
 	c.expVars.Get(mwMinerChainBlockTimestamp).(*expvar.String).Set(b.Timestamp().String())
-}
-
-func (c *Chain) getCurrentHeight() int32 {
-	return c.rt.getHead().Height
 }

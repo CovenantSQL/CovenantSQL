@@ -442,15 +442,15 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 		if server == c.rt.getServer() {
 			continue
 		}
-		if c.rt.ctx.Err() != nil {
-			return false, err // a call would dial before it looks at the context
-		}
 		req := &MuxFetchBlockReq{DatabaseID: c.databaseID, FetchBlockReq: FetchBlockReq{Height: h}}
 		resp := &MuxFetchBlockResp{}
 		// There is no time limit, because a block that needs longer would never arrive. The call
 		// ends with the session, which does not outlive a peer that is gone.
 		if cerr := c.cl.CallNodeWithContext(
 			c.rt.ctx, server, route.SQLCFetchBlock.String(), req, resp); cerr != nil {
+			if c.rt.ctx.Err() != nil {
+				return false, err // the next call would dial before it looks at the context
+			}
 			// This includes a peer that does not know the chain: it may be starting or stopping, or have
 			// failed to load the chain, and still have the only copy of the block
 			err = fmt.Errorf("fetch block %d from %s: %w", h, server, cerr)

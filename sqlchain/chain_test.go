@@ -992,6 +992,32 @@ func TestSilentPeer(t *testing.T) {
 	<-stopped
 }
 
+// TestStopBeforeTurn checks that a peer that is stopped while it asks about the last turn does not run
+// the next one, also if another peer has settled the last one.
+func TestStopBeforeTurn(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	c, settled := chains[0].chain, chains[1].chain
+	silent := newHeldPeer(t, chains[2].config.Server, route.SQLChainRPCName)
+	settled.caughtUp.Store(true)
+	settled.rt.SetNextTurn(5)
+	settled.rt.startService(settled)
+	t.Cleanup(func() { _ = settled.Stop() })
+	stopClock(c, 4)
+	c.rt.SetNextTurn(4) // the last one was its own
+	stopped := make(chan struct{})
+	go func() {
+		<-silent.called
+		_ = c.Stop()
+		close(stopped)
+	}()
+	c.catchUp()
+	<-stopped
+	close(silent.release)
+	if next := c.rt.getNextTurn(); next != 4 {
+		t.Errorf("the turn ran after the stop: next turn = %d", next)
+	}
+}
+
 // TestLostBlock checks that a peer that has lost its data runs the writes in its own blocks again, and
 // that the next producer does not go on without such a block meanwhile.
 func TestLostBlock(t *testing.T) {

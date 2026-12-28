@@ -299,6 +299,12 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 				So(chain.Stop(), ShouldBeNil)
 			}
 			check(true)
+			// Another miner that accepts writes has given the offset of w to a shorter one
+			chain = start(ctx)
+			chain.nextOffset++
+			_, err := chain.writesForBlock()
+			So(err, ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
 			for _, lost := range []*types.QueryAsTx{last, w} {
 				So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
 				check(false)

@@ -129,6 +129,9 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 	// Every replica of a database executes the same queries, so none of them may
 	// see the current time: 'now' in any form gives NULL.
 	dsn.AddParam("vfs", "nocurrenttime")
+	// FTS5 keeps parts of its shadow tables in memory, so after a direct write to them a query
+	// gives other results on a miner that was restarted since.
+	dsn.AddParam("_defensive", "1")
 
 	dsn.AddParam("_journal_mode", "WAL")
 	readerDSN := dsn.Clone()

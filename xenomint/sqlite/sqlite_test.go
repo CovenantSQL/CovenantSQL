@@ -190,6 +190,31 @@ func TestStorage(t *testing.T) {
 				So(n, ShouldEqual, 1)
 			})
 		})
+		for _, module := range []string{"fts4", "fts5"} {
+			Convey("The shadow tables of an "+module+" table should be read-only", func() {
+				w := st.Writer()
+				_, err = w.Exec(`CREATE VIRTUAL TABLE "f" USING ` + module + `("a")`)
+				So(err, ShouldBeNil)
+				for _, c := range []struct{ query, refusal string }{
+					{`INSERT INTO "f_content" VALUES (1, 'one')`, "table f_content may not be modified"},
+					{`DELETE FROM "f_content"`, "table f_content may not be modified"},
+					{`DROP TABLE "f_content"`, "table f_content may not be dropped"},
+					{`CREATE INDEX "i" ON "f_content" ("c0")`, "table f_content may not be indexed"},
+					{`CREATE TRIGGER "tr" AFTER INSERT ON "f_content" BEGIN SELECT 1; END`,
+						"cannot create triggers on shadow tables"},
+				} {
+					_, err = w.Exec(c.query)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldEqual, c.refusal)
+				}
+				var n int
+				err = st.Reader().QueryRow(`SELECT count(*) FROM "f_content"`).Scan(&n)
+				So(err, ShouldBeNil)
+				So(n, ShouldEqual, 0)
+				_, err = w.Exec(`DROP TABLE "f"`)
+				So(err, ShouldBeNil)
+			})
+		}
 		Convey("PRAGMAs other than the ones CovenantSQL runs should be denied", func() {
 			w := st.Writer()
 			Convey("Even under EXPLAIN, where SQLite still acts on them when it compiles", func() {

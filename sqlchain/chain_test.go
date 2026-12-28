@@ -301,6 +301,32 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
+		Convey("It should take a write that Kayak lacks from a block", func() {
+			chain := start(ctx)
+			block := produce(chain, write(chain, "CREATE TABLE t (a INT)"), write(chain, "INSERT INTO t VALUES (1)"))
+			last := chain.rt.getHead().node
+			next := write(chain, "INSERT INTO t VALUES (2)")
+			So(chain.Stop(), ShouldBeNil)
+			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
+			So(blkDB.Delete(chain.writeKey(next.Response.LogOffset), nil), ShouldBeNil)
+			So(os.Remove(prefix), ShouldBeNil)
+
+			chain = start(ctx)
+			_, err := chain.WriteAt(next.Request, next.Response.LogOffset, true) // from Kayak
+			So(err, ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 0)
+			_, err = chain.writesForBlock()
+			So(err, ShouldNotBeNil)
+			chain.rt.SetNextTurn(last.height + 1)
+			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 3)
+			writes, err := chain.writesForBlock()
+			So(err, ShouldBeNil)
+			So(writes, ShouldHaveLength, 1)
+			So(writes[0].Request.Header.Hash(), ShouldEqual, next.Request.Header.Hash())
+			produce(chain, writes...)
+			So(chain.Stop(), ShouldBeNil)
+		})
 		Convey("It should leave a gap in the kept writes to Kayak", func() {
 			chain := start(ctx)
 			produce(chain, write(chain, "CREATE TABLE t (a INT)"))

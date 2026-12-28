@@ -365,9 +365,9 @@ func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
 }
 
 // writesForBlock returns the writes that the next block of this node has. It fails if the node has
-// executed one that it no longer has, because LevelDB has lost it in a power failure.
+// executed one that it no longer has, because LevelDB has lost it in a power failure, or if Kayak lacks one.
 func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
-	next, end := c.nextOffset, c.st.Seq()
+	next, end := c.nextOffset, c.st.End()
 	if writes, err = c.keptWrites(end); err != nil || !c.isLeader {
 		return
 	}

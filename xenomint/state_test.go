@@ -1248,8 +1248,8 @@ func TestWriteRequest(t *testing.T) {
 				done()
 			})
 		})
-		Convey("The leader should execute a write only at the next offset", func() {
-			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 3, true)
+		Convey("The leader should not execute a second write at an offset", func() {
+			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 1, true)
 			So(err, ShouldWrap, ErrInvalidOffset)
 			unchanged()
 		})

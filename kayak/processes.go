@@ -98,12 +98,12 @@ func (r *Runtime) doLeaderCommit(ctx context.Context, tm *timer.Timer, prepareLo
 	return
 }
 
-func (r *Runtime) doLeaderRollback(ctx context.Context, tm *timer.Timer, prepareLog *kt.Log) {
+func (r *Runtime) doLeaderRollback(ctx context.Context, tm *timer.Timer, prepareIndex uint64) {
 	defer trace.StartRegion(ctx, "doLeaderRollback").End()
 	// rollback local
 	var rollbackLog *kt.Log
 	var logErr error
-	if rollbackLog, logErr = r.leaderLogRollback(ctx, tm, prepareLog.Index); logErr != nil {
+	if rollbackLog, logErr = r.leaderLogRollback(ctx, tm, prepareIndex); logErr != nil {
 		// serve error, construct rollback log failed, internal error
 		// TODO(): CHANGE LEADER
 		return

@@ -62,29 +62,27 @@ func (r *Runtime) writeWAL(ctx context.Context, l *kt.Log) (err error) {
 	return
 }
 
-// finishCommit executes the request of a commit log if this node stopped after it had written the log
-// and before it had executed the request.
+// finishCommit executes the request of a commit log if this node does not have it any more, or not yet.
 func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
 	var (
 		ctx    = context.Background()
-		seq    = r.sh.Seq()
 		offset uint64
 		req    interface{}
 	)
-	if offset, err = r.commitOffset(l); err != nil || offset < seq {
+	if offset, err = r.commitOffset(l); err != nil || offset < r.sh.Seq() {
 		return
-	}
-	if offset > seq && r.role == proto.Leader {
-		// The leader took this offset because it had executed the request before, and it must not give the
-		// one of that to a new request. A follower gets what it lacks from the next blocks.
-		return fmt.Errorf("request %d is not executed before %d: %w", seq, offset, kt.ErrInvalidLog)
 	}
 	if req, err = r.doDecodePayload(ctx, prepareLog.Data); err != nil {
 		return
 	}
-	if _, commitErr := r.doCommit(ctx, req, offset, r.role == proto.Leader); commitErr != nil {
-		// It may have failed before as well, and then the next request has the same offset
-		log.WithField("i", l.Index).WithError(commitErr).Warning("request in wal failed")
+	if _, err = r.doCommit(ctx, req, offset, r.role == proto.Leader); err != nil {
+		err = fmt.Errorf("execute request %d again: %w", offset, err)
+		if r.role != proto.Leader {
+			// The next blocks bring what this node lacks. The leader has executed the request before, and
+			// must not give its offset to another one.
+			log.WithField("i", l.Index).WithError(err).Warning("request in wal failed")
+			err = nil
+		}
 	}
 	return
 }

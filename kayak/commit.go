@@ -149,6 +149,18 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 		err     error
 	)
 
+	// Execute the request before there is a commit log. If it fails here, for whatever reason, nobody may
+	// execute it, because the next request gets its offset. Not wrapping underlying handler commit error.
+	cr.result, cr.err = r.doCommit(req.ctx, req.data, offset, true)
+
+	req.tm.Add("db_write")
+
+	if cr.err != nil {
+		r.doLeaderRollback(req.ctx, req.tm, req.index)
+		req.result.Set(cr)
+		return
+	}
+
 	logData = append(logData, r.uint64ToBytes(req.index)...)
 	logData = append(logData, r.uint64ToBytes(atomic.LoadUint64(&r.lastCommit))...)
 	logData = append(logData, r.uint64ToBytes(offset)...)
@@ -160,18 +172,12 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 
 	req.tm.Add("write_wal")
 
-	// not wrapping underlying handler commit error
-	cr.result, err = r.doCommit(req.ctx, req.data, offset, true)
-
-	req.tm.Add("db_write")
-
 	// mark last commit
 	atomic.StoreUint64(&r.lastCommit, l.Index)
 
 	// send commit
 	cr.rpc = r.applyRPC(l, r.minCommitFollowers)
 	cr.index = l.Index
-	cr.err = err
 
 	// TODO(): text log for rpc errors
 

@@ -324,7 +324,7 @@ func (r *Runtime) Apply(ctx context.Context, req interface{}) (result interface{
 
 	// rollback
 	if prepareLog != nil {
-		r.doLeaderRollback(ctx, tm, prepareLog)
+		r.doLeaderRollback(ctx, tm, prepareLog.Index)
 	}
 
 	return

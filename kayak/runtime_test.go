@@ -63,7 +63,11 @@ type sqliteStorage struct {
 	st  *storage.Storage
 	dsn string
 	seq uint64
+	// broken makes Commit fail
+	broken bool
 }
+
+var errBroken = errors.New("storage is broken")
 
 type queryStructure struct {
 	ConnID    uint64
@@ -111,6 +115,9 @@ func (s *sqliteStorage) Seq() uint64 {
 }
 
 func (s *sqliteStorage) Commit(data interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
+	if s.broken {
+		return nil, errBroken
+	}
 	if offset != s.Seq() {
 		err = errors.New("invalid offset")
 		return
@@ -431,19 +438,33 @@ func TestRuntime(t *testing.T) {
 		So(rt2.FollowerApply(stranger, &injected), ShouldEqual, kt.ErrNotFromLeader)
 		So(rt2.FollowerApply(node2, &injected), ShouldEqual, kt.ErrNotFromLeader)
 
-		// test rollback
-		q := &queryStructure{
-			Queries: []storage.Query{
-				{
-					Pattern: "INVALID QUERY",
-				},
-			},
+		// test rollback: the follower must not execute a request that fails on the leader, even if only
+		// the leader has a problem, because the next one gets its offset
+		insert := func(t1 string) *queryStructure {
+			return &queryStructure{Queries: []storage.Query{{
+				Pattern: "INSERT INTO test (t1) VALUES(?)", Args: []sql.NamedArg{sql.Named("", t1)},
+			}}}
 		}
-		_, _, err = rt1.Apply(context.Background(), q)
-		So(err, ShouldNotBeNil)
+		db1.broken = true
+		_, _, err = rt1.Apply(context.Background(), insert("refused"))
+		So(err, ShouldEqual, errBroken)
+		db1.broken = false
+		_, index, err := rt1.Apply(context.Background(), insert("accepted"))
+		So(err, ShouldBeNil)
+		atomic.AddUint64(&count, 1)
+		for _, db := range []*sqliteStorage{db1, db2} {
+			_, _, rows, err := db.Query(context.Background(), []storage.Query{
+				{Pattern: "SELECT t1 FROM test WHERE t2 IS NULL"},
+			})
+			So(err, ShouldBeNil)
+			So(fmt.Sprintf("%s", rows), ShouldEqual, "[[accepted]]")
+		}
+		l, err = wal1.Get(index - 2) // before the prepare and the commit log of the last request
+		So(err, ShouldBeNil)
+		So(l.Type, ShouldEqual, kt.LogRollback)
 
 		// test timeout
-		q = &queryStructure{
+		q := &queryStructure{
 			Queries: []storage.Query{
 				{
 					Pattern: "INSERT INTO test (t1, t2, t3) VALUES(?, ?, ?)",
@@ -662,21 +683,19 @@ func TestRuntime(t *testing.T) {
 		So(load(done, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 0, 1}}), ShouldWrap, kt.ErrInvalidLog)
 		So(load(done, request{"a", []uint64{0, 0}}), ShouldWrap, kt.ErrInvalidLog)
 
-		// The node stopped before it executed the last requests
+		// The node lacks the last requests
 		behind := &recorder{seq: 1}
-		So(load(behind, request{"a", []uint64{0, 0, 0}}, request{"bad b", []uint64{2, 1, 1}},
-			request{"c", []uint64{4, 3, 1}}, request{"d", []uint64{6, 5, 2}}), ShouldBeNil)
-		So(behind.requests, ShouldResemble, []string{
-			"bad b at 1, leader true", "c at 1, leader true", "d at 2, leader true",
-		})
+		So(load(behind, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 1, 1}},
+			request{"c", []uint64{4, 3, 2}}), ShouldBeNil)
+		So(behind.requests, ShouldResemble, []string{"b at 1, leader true", "c at 2, leader true"})
 
-		// The first request had succeeded before the restart, but now it fails
-		gap := []request{{"bad a", []uint64{0, 0, 0}}, {"b", []uint64{2, 1, 1}}}
-		So(load(&recorder{}, gap...), ShouldWrap, kt.ErrInvalidLog)
+		// A request that has succeeded before fails now. A follower gets it from a block.
+		fails := request{"bad a", []uint64{0, 0, 0}}
+		So(load(&recorder{}, fails), ShouldNotBeNil)
 		peers.Leader = producer
 		peers.Servers = append(peers.Servers, producer)
 		So(peers.Sign(privKey), ShouldBeNil)
-		So(load(&recorder{}, gap...), ShouldBeNil)
+		So(load(&recorder{}, fails, request{"b", []uint64{2, 1, 1}}), ShouldBeNil)
 	})
 }
 

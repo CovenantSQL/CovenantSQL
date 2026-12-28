@@ -684,7 +684,7 @@ func TestRestartLeader(t *testing.T) {
 		write("INSERT INTO t VALUES (2)")
 		_, err = db.Query(request(types.WriteQuery, "INSERT INTO missing VALUES (1)"))
 		So(err, ShouldNotBeNil)
-		// The leader stops between the Kayak log and the database, after four other pairs of logs
+		// Only Kayak still has the next write. The prepare log before it was rolled back.
 		req := request(types.WriteQuery, "INSERT INTO t VALUES (3)")
 		writes = append(writes, req.Header.Hash())
 		data, err := db.EncodePayload(req)
@@ -693,7 +693,7 @@ func TestRestartLeader(t *testing.T) {
 			LogHeader: kt.LogHeader{Index: 8, Type: kt.LogPrepare, Producer: db.nodeID}, Data: data,
 		}), ShouldBeNil)
 		data = nil
-		for _, n := range []uint64{8, 7, 3} { // the prepare log, the last commit log, and the offset
+		for _, n := range []uint64{8, 5, 3} { // the prepare log, the last commit log, and the offset
 			data = binary.BigEndian.AppendUint64(data, n)
 		}
 		So(db.kayakWal.Write(&kt.Log{

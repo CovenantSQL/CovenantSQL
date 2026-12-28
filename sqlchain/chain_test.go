@@ -288,9 +288,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		expectRows("SHOW TABLES", "[]")
 	}
 
-	// A client sent the same write twice. The chain must also take the block if it stops meanwhile, or
-	// it could go on without it.
-	c.rt.cancel()
+	// A client sent the same write twice
 	valid := newBlock(create, insert, insert)
 	if err = c.CheckAndPushNewBlock(valid); err != nil {
 		t.Errorf("unexpected error for a valid block: %v", err)

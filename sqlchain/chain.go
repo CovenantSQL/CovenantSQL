@@ -388,8 +388,9 @@ func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 			"the write, and start the miner again: it builds the database from the blocks and the Kayak logs",
 			next, end)
 	case next < end:
-		err = fmt.Errorf("this node has the write at offset %d neither in its database nor in a block or log, but a "+
-			"later one, so it waits for another miner that has it in a block", next)
+		err = fmt.Errorf("the write at offset %d is lost, but this node has a later one. Another miner can still have "+
+			"it in a block that this node has made: start the miner again when it can reach all others. If none has "+
+			"the write, the database cannot go on", next)
 	}
 	return
 }

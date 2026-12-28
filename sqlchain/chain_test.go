@@ -366,7 +366,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(chain.Seq(), ShouldEqual, 0)
 			_, err = chain.writesForBlock()
 			So(err, ShouldNotBeNil)
-			So(err.Error(), ShouldContainSubstring, "waits for another miner")
+			So(err.Error(), ShouldContainSubstring, "when it can reach all others")
 			chain.rt.SetNextTurn(last.height + 1)
 			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
 			So(chain.Seq(), ShouldEqual, 3)

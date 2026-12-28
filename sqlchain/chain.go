@@ -290,7 +290,8 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 				err = fmt.Errorf("execute kept write %d: %w", offset, werr)
 				return
 			}
-			// Its commit had failed before as well, or the storage fails now. The next write gets the offset.
+			// Its commit had failed before as well, the storage fails now, or only the connection from before
+			// could execute it. The next write gets the offset.
 			le.WithError(werr).WithField("offset", offset).Error("kept write failed")
 		}
 	}

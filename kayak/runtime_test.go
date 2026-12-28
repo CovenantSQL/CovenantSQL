@@ -28,6 +28,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,10 +132,14 @@ func (s *sqliteStorage) Close() {
 // recorder records the requests that it executes.
 type recorder struct {
 	kt.Handler
+	decoded  func()
 	requests []string
 }
 
 func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
+	if r.decoded != nil {
+		r.decoded()
+	}
 	return string(data), nil
 }
 
@@ -634,7 +639,7 @@ func TestRuntime(t *testing.T) {
 		So(load(1), ShouldBeNil)
 		So(load(0), ShouldWrap, kt.ErrInvalidLog)
 	})
-	Convey("test commit log that a follower gets several times", t, func() {
+	Convey("test commit logs that do not follow the last commit", t, func() {
 		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
 		node := proto.NodeID("000005f4f22c06f76c43c4f48d5a7ec1309cc94030cbf9ebae814172884ac8b5")
 		peers := &proto.Peers{PeersHeader: proto.PeersHeader{Leader: leader, Servers: []proto.NodeID{leader, node}}}
@@ -658,26 +663,32 @@ func TestRuntime(t *testing.T) {
 		}
 		So(apply(0, kt.LogPrepare, []byte("a")), ShouldBeNil)
 		So(apply(1, kt.LogPrepare, []byte("b")), ShouldBeNil)
-
-		// All of them wait for the commit log before, and then go on at once
-		errs := make(chan error, 10)
-		for i := 0; i < cap(errs); i++ {
-			go func() { errs <- apply(3, kt.LogCommit, commitData(1, 2)) }()
-		}
-		time.Sleep(100 * time.Millisecond)
 		So(apply(2, kt.LogCommit, commitData(0, 0)), ShouldBeNil)
-		succeeded := 0
-		for i := 0; i < cap(errs); i++ {
+		So(apply(3, kt.LogPrepare, []byte("c")), ShouldBeNil)
+
+		// None of them gets into the queue before all have come
+		var all sync.WaitGroup
+		all.Add(3)
+		handler.decoded = func() {
+			all.Done()
+			all.Wait()
+		}
+		errs := make(chan error)
+		for _, last := range []uint64{2, 2, 3} { // log 3 is no commit log
+			go func() { errs <- apply(4, kt.LogCommit, commitData(1, last)) }()
+		}
+		refused := 0
+		for i := 0; i < 3; i++ {
 			select {
 			case err := <-errs:
-				if err == nil {
-					succeeded++
+				if errors.Is(err, kt.ErrInvalidLog) {
+					refused++
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("a commit log is neither applied nor refused")
 			}
 		}
-		So(succeeded, ShouldEqual, 1)
+		So(refused, ShouldEqual, 2)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }

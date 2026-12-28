@@ -1280,7 +1280,7 @@ func TestWriteRequest(t *testing.T) {
 				} {
 					So(write(ctx, qs...), ShouldBeNil)
 				}
-				for i := 0; i < 20; i++ { // enough for an automatic merge
+				for i := 0; i < 20; i++ { // enough for the automatic merge of SQLite, which the driver removes
 					var text strings.Builder
 					for j := 0; j < 3000; j++ {
 						fmt.Fprintf(&text, "w%d ", (i*7919+j*104729)%50021)
@@ -1298,7 +1298,9 @@ func TestWriteRequest(t *testing.T) {
 		}
 		Convey("An insert should fail instead of getting a random rowid", func() {
 			So(write(ctx, `INSERT INTO t(rowid, a) VALUES (9223372036854775807, 3)`), ShouldBeNil)
-			So(write(ctx, `INSERT INTO t VALUES (4)`), ShouldNotBeNil)
+			err := write(ctx, `INSERT INTO t VALUES (4)`)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "database or disk is full")
 		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,

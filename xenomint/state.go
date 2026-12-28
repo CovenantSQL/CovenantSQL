@@ -401,13 +401,11 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
 		return
 	}
-	i, found := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
+	// It goes before an older one with the same offset, which then does not run
+	i, _ := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
 		return cmp.Compare(w.offset, offset)
 	})
-	if !found {
-		s.early = slices.Insert(s.early, i, earlyWrite{})
-	}
-	s.early[i] = earlyWrite{offset, req, isLeader}
+	s.early = slices.Insert(s.early, i, earlyWrite{offset, req, isLeader})
 	// The leader needs all of them, because it must not give their offsets to others
 	if !isLeader && len(s.early) > maxEarly {
 		s.dropEarly()

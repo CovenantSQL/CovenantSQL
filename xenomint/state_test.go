@@ -1136,6 +1136,9 @@ func TestWriteRequest(t *testing.T) {
 			{`BEGIN`, `INSERT INTO t VALUES (2)`},
 			{`INSERT INTO t VALUES (2)`, `COMMIT`},
 			{`ROLLBACK`},
+			// SQLite would let these change the sequence
+			{`PRAGMA user_version = 5`},
+			{`PRAGMA application_id = 5`},
 		} {
 			Convey(fmt.Sprintf("A request that fails should change nothing: %q", qs), func() {
 				So(write(ctx, qs...), ShouldNotBeNil)

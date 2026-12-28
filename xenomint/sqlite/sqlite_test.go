@@ -32,6 +32,7 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/crypto/symmetric"
+	"github.com/CovenantSQL/CovenantSQL/storage"
 	xi "github.com/CovenantSQL/CovenantSQL/xenomint/interfaces"
 )
 
@@ -1379,5 +1380,32 @@ func TestRekeyDenied(t *testing.T) {
 		_, err = st.Reader().Exec(`SELECT * FROM "k"`)
 		So(err, ShouldBeNil)
 		So(st.Close(), ShouldBeNil)
+	})
+}
+
+func TestCryptoKey(t *testing.T) {
+	Convey("A database should open with its key and not with another one", t, func() {
+		for i, key := range []string{"a&b", "a&b=c", "a=b", "a;b", "a%zb", "a%62", "a+b", "a#b", "a'b"} {
+			open := func(key string) error {
+				dsn, err := storage.NewDSN(path.Join(testingDataDir, fmt.Sprint(t.Name(), i)))
+				So(err, ShouldBeNil)
+				dsn.AddParam("_crypto_key", key)
+				parsed, err := storage.NewDSN(dsn.Format())
+				So(err, ShouldBeNil)
+				So(parsed, ShouldResemble, dsn)
+				st, err := NewSqlite(dsn.Format())
+				if err != nil {
+					return err
+				}
+				defer func() { _ = st.Close() }()
+				_, err = st.Writer().Exec(`CREATE TABLE IF NOT EXISTS "k" ("a" INT)`)
+				return err
+			}
+			So(open(key), ShouldBeNil)
+			So(open(key), ShouldBeNil)
+			for _, other := range []string{"a", "ab", "a b"} {
+				So(open(other), ShouldNotBeNil)
+			}
+		}
 	})
 }

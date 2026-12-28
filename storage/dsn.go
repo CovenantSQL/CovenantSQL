@@ -18,6 +18,7 @@ package storage
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -47,7 +48,11 @@ func NewDSN(s string) (*DSN, error) {
 			return nil, fmt.Errorf("unrecognized parameter: %s", v)
 		}
 
-		dsn.params[param[0]] = param[1]
+		value, err := url.QueryUnescape(param[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid value of parameter %s", param[0])
+		}
+		dsn.params[param[0]] = value
 	}
 
 	return dsn, nil
@@ -64,7 +69,7 @@ func (dsn *DSN) Format() string {
 	params := make([]string, 0, l)
 
 	for k, v := range dsn.params {
-		params = append(params, strings.Join([]string{k, v}, "="))
+		params = append(params, k+"="+url.QueryEscape(v))
 	}
 
 	return fmt.Sprintf("file:%s?%s", dsn.filename, strings.Join(params, "&"))

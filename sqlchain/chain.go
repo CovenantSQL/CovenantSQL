@@ -275,7 +275,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 				return
 			}
 			if werr != nil {
-				// Its commit had failed before as well. The next write gets the offset.
+				// Its commit had failed before as well, or the storage fails now. The next write gets the offset.
 				le.WithError(werr).WithField("offset", offset).Error("kept write failed")
 			}
 		}

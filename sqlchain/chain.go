@@ -248,6 +248,14 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		return
 	}
 
+	// The leader has lost the writes that are in no block. It numbers new ones from the last block, or
+	// the others would miss a parent of its next one. The others go on with the sequence of their state.
+	if c.Peers.Leader == c.Server {
+		if err = chain.st.SetSeq(id); err != nil {
+			return
+		}
+	}
+
 	// Initiate chain Genesis if block list is empty
 	if last == nil {
 		err = chain.genesis(c.Genesis)
@@ -263,9 +271,6 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	chain.rt.setHead(head)
 	chain.rt.SetNextTurn(head.Height + 1)
 	chain.ai.advance(chain.rt.getMinValidHeight())
-	if err = chain.st.SetSeq(id); err != nil {
-		return
-	}
 
 	// update metric
 	chain.updateMetrics()

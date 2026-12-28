@@ -113,7 +113,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 		So(err, ShouldBeNil)
 		genesis, err := createRandomBlock(genesisHash, true)
 		So(err, ShouldBeNil)
-		prefix := path.Join(testDataDir, t.Name())
+		prefix := path.Join(t.TempDir(), "chain")
 		config := &Config{
 			DatabaseID:      proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
 			ChainFilePrefix: prefix,
@@ -149,6 +149,52 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			_, err = NewChain(config)
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldNotContainSubstring, "key2")
+		})
+		user, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		start := func(leader proto.NodeID) *Chain {
+			config.Peers.Leader = leader
+			chain, err := NewChain(config)
+			So(err, ShouldBeNil)
+			return chain
+		}
+		// write executes a write and returns its offset
+		write := func(chain *Chain, query string) uint64 {
+			req := &types.Request{Payload: types.RequestPayload{Queries: []types.Query{{Pattern: query}}}}
+			req.Header.QueryType = types.WriteQuery
+			req.Header.DatabaseID = config.DatabaseID
+			So(req.Sign(user), ShouldBeNil)
+			resp, err := chain.Query(req, config.Peers.Leader == config.Server)
+			So(err, ShouldBeNil)
+			return resp.Header.LogOffset
+		}
+		const other = proto.NodeID("other")
+		Convey("A follower should go on after its last write, and a leader after the last block", func() {
+			for i, test := range []struct {
+				leader proto.NodeID
+				offset uint64
+			}{{other, 0}, {other, 1}, {config.Server, 0}, {config.Server, 0}} {
+				chain := start(test.leader)
+				So(write(chain, fmt.Sprintf("CREATE TABLE t%d (a INT)", i)), ShouldEqual, test.offset)
+				So(chain.Stop(), ShouldBeNil)
+			}
+		})
+		Convey("A follower that has lost its last block should skip the writes of it", func() {
+			chain := start(config.Server)
+			So(write(chain, "CREATE TABLE t (a INT)"), ShouldEqual, 0)
+			So(chain.produceBlock(genesis.Timestamp().Add(testPeriod)), ShouldBeNil)
+			last := chain.rt.getHead().node
+			block, err := chain.fetchBlockByIndexKey(last.indexKey())
+			So(err, ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
+			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
+
+			chain = start(other)
+			So(chain.rt.getHead().Height, ShouldEqual, 0)
+			chain.rt.SetNextTurn(last.height + 1)
+			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
+			So(write(chain, "INSERT INTO t VALUES (1)"), ShouldEqual, 1)
+			So(chain.Stop(), ShouldBeNil)
 		})
 	})
 }

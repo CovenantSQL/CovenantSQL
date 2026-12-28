@@ -165,6 +165,16 @@ func (w *failingWal) Write(l *kt.Log) error {
 	return w.Wal.Write(l)
 }
 
+// failingCaller counts the calls that it fails.
+type failingCaller struct {
+	calls atomic.Int32
+}
+
+func (c *failingCaller) Call(string, interface{}, interface{}) error {
+	c.calls.Add(1)
+	return errors.New("no answer")
+}
+
 type fakeMux struct {
 	mux map[proto.NodeID]*fakeService
 }
@@ -661,9 +671,11 @@ func TestRuntime(t *testing.T) {
 		So(peers.Sign(privKey), ShouldBeNil)
 		handler, wal := &recorder{}, &failingWal{Wal: kl.NewMemWal()}
 		rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
-			Handler: handler, Peers: peers, Wal: wal, NodeID: node, LogWaitTimeout: time.Hour,
+			Handler: handler, Peers: peers, Wal: wal, NodeID: node, LogWaitTimeout: 10 * time.Millisecond,
 		})
 		So(err, ShouldBeNil)
+		fetches := &failingCaller{}
+		rt.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller { return fetches }
 		So(rt.Start(), ShouldBeNil)
 		defer func() { _ = rt.Shutdown() }()
 		apply := func(index uint64, logType kt.LogType, data []byte) error {
@@ -715,10 +727,16 @@ func TestRuntime(t *testing.T) {
 		// The node stops while a log waits for another one, and while a log is on the way to the queue
 		waiting := make(chan error)
 		go func() { waiting <- apply(7, kt.LogCommit, commitData(3, 6)) }()
-		time.Sleep(100 * time.Millisecond)
+		for fetches.calls.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
 		handler.decoded = func() { _ = rt.Shutdown() }
 		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, kt.ErrStopped)
 		So(<-waiting, ShouldWrap, kt.ErrStopped)
+		time.Sleep(50 * time.Millisecond)
+		calls := fetches.calls.Load()
+		time.Sleep(100 * time.Millisecond)
+		So(fetches.calls.Load(), ShouldEqual, calls)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }

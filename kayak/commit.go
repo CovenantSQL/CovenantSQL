@@ -51,6 +51,8 @@ func (r *Runtime) leaderCommitResult(ctx context.Context, tm *timer.Timer, reqPa
 	select {
 	case <-ctx.Done():
 		res = nil
+	case <-r.stopCh:
+		res.Set(&commitResult{err: kt.ErrStopped})
 	case r.commitCh <- req:
 	}
 

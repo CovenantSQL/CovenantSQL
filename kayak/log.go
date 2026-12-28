@@ -22,6 +22,7 @@ import (
 	"io"
 	"log"
 	"runtime/trace"
+	"sync/atomic"
 
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
 )
@@ -45,6 +46,10 @@ func (r *Runtime) newLog(ctx context.Context, logType kt.LogType, data []byte) (
 
 	// error write will be a fatal error, cause to node to fail fast
 	if err = r.wal.Write(l); err != nil {
+		if atomic.LoadUint32(&r.started) == 2 {
+			// The owner closes the WAL after Shutdown
+			return nil, kt.ErrStopped
+		}
 		log.Fatalf("WRITE LOG FAILED: %v", err)
 	}
 

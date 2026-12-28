@@ -801,6 +801,32 @@ func TestLateBlock(t *testing.T) {
 	waitFor(t, "the late block", func() bool { return other.rt.getHead().Head == producer.rt.getHead().Head })
 }
 
+// TestLateBlockAtTurnEnd checks that a peer asks a producer that has told it that it has no block again
+// before it runs the next turn.
+func TestLateBlockAtTurnEnd(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	other, producer := chains[0].chain, chains[1].chain
+	for _, v := range []*Chain{producer, other} {
+		stopClock(v, 1)
+		v.rt.startService(v)
+		t.Cleanup(func() { _ = v.Stop() })
+	}
+	producer.caughtUp.Store(true)
+	producer.runCurrentTurn()
+	if !other.catchUp() || other.rt.getHead().Height != 0 {
+		t.Fatal("the turn without a block is not settled")
+	}
+	query(t, producer, types.ReadQuery, "SELECT 1")
+	if err := producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	other.rt.updateTime(other.rt.now().Add(time.Hour))
+	other.catchUp()
+	if other.rt.getHead().Head != producer.rt.getHead().Head {
+		t.Errorf("the next turn ran without the late block: head = %d", other.rt.getHead().Height)
+	}
+}
+
 // TestStartAfterBlock checks that a peer runs no new write before those in the blocks of the turns that
 // have begun, also if the last one begins while the peer waits for an answer.
 func TestStartAfterBlock(t *testing.T) {

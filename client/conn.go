@@ -372,18 +372,12 @@ func (c *conn) addQuery(ctx context.Context, queryType types.QueryType, query *t
 		// append queries
 		c.queries = append(c.queries, *query)
 
-		log.WithFields(log.Fields{
-			"pattern": query.Pattern,
-			"args":    query.Args,
-		}).Debug("add query to tx")
+		log.WithField("pattern", query.Pattern).Debug("add query to tx")
 
 		return
 	}
 
-	log.WithFields(log.Fields{
-		"pattern": query.Pattern,
-		"args":    query.Args,
-	}).Debug("execute query")
+	log.WithField("pattern", query.Pattern).Debug("execute query")
 
 	return c.sendQuery(ctx, queryType, []types.Query{*query})
 }

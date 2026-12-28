@@ -1314,6 +1314,8 @@ func TestWriteRequest(t *testing.T) {
 			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
 			So(write(ctx, seen), ShouldBeNil)
 			So(write(ctx, `INSERT INTO t VALUES (4)`, seen), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (4)`), ShouldNotBeNil) // replica does not get it
+			So(write(ctx, seen), ShouldBeNil)
 			ref, resp, err := leader.Query(request(`CREATE TABLE u (a INT)`), true)
 			So(err, ShouldBeNil)
 			ref.UpdateResp(resp)
@@ -1324,6 +1326,7 @@ func TestWriteRequest(t *testing.T) {
 				So(read(st, `SELECT * FROM r`), ShouldResemble, []types.ResponseRow{
 					{Values: []interface{}{int64(0), int64(0)}},
 					{Values: []interface{}{int64(3), int64(1)}},
+					{Values: []interface{}{int64(0), int64(0)}},
 				})
 			}
 		})

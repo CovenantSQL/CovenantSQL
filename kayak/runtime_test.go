@@ -669,6 +669,14 @@ func TestRuntime(t *testing.T) {
 		So(behind.requests, ShouldResemble, []string{
 			"bad b at 1, leader true", "c at 1, leader true", "d at 2, leader true",
 		})
+
+		// The first request had succeeded before the restart, but now it fails
+		gap := []request{{"bad a", []uint64{0, 0, 0}}, {"b", []uint64{2, 1, 1}}}
+		So(load(&recorder{}, gap...), ShouldWrap, kt.ErrInvalidLog)
+		peers.Leader = producer
+		peers.Servers = append(peers.Servers, producer)
+		So(peers.Sign(privKey), ShouldBeNil)
+		So(load(&recorder{}, gap...), ShouldBeNil)
 	})
 }
 

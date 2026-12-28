@@ -67,11 +67,17 @@ func (r *Runtime) writeWAL(ctx context.Context, l *kt.Log) (err error) {
 func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
 	var (
 		ctx    = context.Background()
+		seq    = r.sh.Seq()
 		offset uint64
 		req    interface{}
 	)
-	if offset, err = r.commitOffset(l); err != nil || offset < r.sh.Seq() {
+	if offset, err = r.commitOffset(l); err != nil || offset < seq {
 		return
+	}
+	if offset > seq && r.role == proto.Leader {
+		// The leader took this offset because it had executed the request before, and it must not give the
+		// one of that to a new request. A follower gets what it lacks from the next blocks.
+		return fmt.Errorf("request %d is not executed before %d: %w", seq, offset, kt.ErrInvalidLog)
 	}
 	if req, err = r.doDecodePayload(ctx, prepareLog.Data); err != nil {
 		return

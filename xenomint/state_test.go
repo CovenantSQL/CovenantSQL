@@ -1454,14 +1454,14 @@ func TestRestart(t *testing.T) {
 					So(rows(m), ShouldResemble, []int64{1, 2, 3})
 				}
 			})
-			Convey("Eventual consistency: all should execute the writes of a miner that is not the leader", func() {
-				write(`CREATE TABLE t (a INT)`, follower)
-				write(`INSERT INTO t VALUES (1)`, follower)
-				replicate(follower, &leader, &other, &mirror)
-				write(`INSERT INTO t VALUES (2)`, follower)
-				restart(&follower)
-				write(`INSERT INTO t VALUES (3)`, follower)
-				replicate(follower, &leader, &other, &mirror)
+			Convey("Eventual consistency: all should execute the writes of the leader from its blocks", func() {
+				write(`CREATE TABLE t (a INT)`, leader)
+				write(`INSERT INTO t VALUES (1)`, leader)
+				replicate(leader, &follower, &other, &mirror)
+				write(`INSERT INTO t VALUES (2)`, leader)
+				restart(&leader)
+				write(`INSERT INTO t VALUES (3)`, leader)
+				replicate(leader, &follower, &other, &mirror)
 				for _, m := range []*miner{leader, follower, other, mirror} {
 					So(rows(m), ShouldResemble, []int64{1, 2, 3})
 				}

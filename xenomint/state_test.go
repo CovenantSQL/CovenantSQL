@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1138,6 +1139,7 @@ func TestWriteRequest(t *testing.T) {
 			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT FAIL)`, `INSERT INTO u VALUES (1), (1)`},
 			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT ROLLBACK)`, `INSERT INTO u VALUES (1), (1)`},
 			{`CREATE TABLE u (a INT)`, `INSERT INTO t VALUES (1)`},
+			{`INSERT INTO t(rowid, a) VALUES (9223372036854775807, 2)`, `INSERT INTO t VALUES (4)`}, // no random rowid
 			{`BEGIN`, `INSERT INTO t VALUES (2)`},
 			{`INSERT INTO t VALUES (2)`, `COMMIT`},
 			{`ROLLBACK`},
@@ -1170,6 +1172,12 @@ func TestWriteRequest(t *testing.T) {
 			}), true)
 			So(err, ShouldBeNil)
 			So(read(leader, `SELECT a FROM t`), ShouldResemble, row3)
+		})
+		Convey("A request that is canceled while it runs should change nothing", func() {
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			So(write(short, `INSERT INTO t VALUES (2)`, `INSERT INTO t VALUES (sleep(200000000))`), ShouldWrap, context.DeadlineExceeded)
+			unchanged()
 		})
 		Convey("A request whose transaction cannot be committed should change nothing", func() {
 			setHook := func(hook func() int) {
@@ -1294,8 +1302,16 @@ func TestWriteRequest(t *testing.T) {
 					{`DELETE FROM f WHERE docid = 2`}, {seen},
 					{`INSERT INTO f VALUES ('six')`}, {`INSERT INTO t VALUES (3)`}, {seen},
 					{`INSERT INTO f VALUES ('seven')`, seen, `INSERT INTO f VALUES ('eight')`}, {seen},
+					{`INSERT INTO f(f) VALUES ('automerge=2')`},
 				} {
 					So(write(ctx, qs...), ShouldBeNil)
+				}
+				for i := 0; i < 20; i++ { // enough for the automatic merge of SQLite, which the driver removes
+					var text strings.Builder
+					for j := 0; j < 3000; j++ {
+						fmt.Fprintf(&text, "w%d ", (i*7919+j*104729)%50021)
+					}
+					So(write(ctx, `INSERT INTO f VALUES ('`+text.String()+`')`), ShouldBeNil)
 				}
 				replicate()
 				for _, q := range []string{`SELECT * FROM f_segdir`, `SELECT * FROM r`} {
@@ -1306,6 +1322,27 @@ func TestWriteRequest(t *testing.T) {
 				}
 			})
 		}
+		Convey("A request should not see last_insert_rowid() and changes() of an earlier one", func() {
+			const seen = `INSERT INTO r SELECT last_insert_rowid(), changes()`
+			So(write(ctx, `CREATE TABLE r (id INT, n INT)`), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			So(write(ctx, seen), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (4)`, seen), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (5)`, `INSERT INTO t VALUES (4)`), ShouldNotBeNil) // replica does not run it
+			So(write(ctx, seen), ShouldBeNil)
+			_, resp, err := leader.Query(request(`CREATE TABLE u (a INT)`), true)
+			So(err, ShouldBeNil)
+			So(resp.Header.LastInsertID, ShouldEqual, 0)
+			So(resp.Header.AffectedRows, ShouldEqual, 0)
+			replicate()
+			for _, st := range []*State{leader, follower, replica} {
+				So(read(st, `SELECT * FROM r`), ShouldResemble, []types.ResponseRow{
+					{Values: []interface{}{int64(0), int64(0)}},
+					{Values: []interface{}{int64(3), int64(1)}},
+					{Values: []interface{}{int64(0), int64(0)}},
+				})
+			}
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

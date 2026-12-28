@@ -412,6 +412,7 @@ func (s *State) writeEarly() (err error) {
 			return
 		}
 		if _, err = s.write(context.Background(), w.req, w.isLeader); err != nil {
+			s.pool.removeFailed(w.req) // it has succeeded for its client, and runs again
 			log.WithField("offset", seq).WithError(err).Warning("write of the leader failed, try again with the next")
 			return
 		}

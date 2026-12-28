@@ -1270,6 +1270,31 @@ func TestWriteRequest(t *testing.T) {
 				done()
 			})
 		})
+		Convey("A write that fails when the leader runs it again should not count as failed", func() {
+			at := func(offset uint64, q string) error {
+				_, err := leader.WriteAt(request(q), offset, true)
+				return err
+			}
+			limit := func(length int) (old int) {
+				conn, err := leader.strg.Writer().Conn(ctx)
+				So(err, ShouldBeNil)
+				So(conn.Raw(func(c interface{}) error {
+					old = c.(*sqlite3.SQLiteConn).SetLimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, length)
+					return nil
+				}), ShouldBeNil)
+				So(conn.Close(), ShouldBeNil)
+				return
+			}
+			So(at(3, `INSERT INTO t VALUES (4)`+strings.Repeat(" ", 1000)), ShouldBeNil)
+			So(at(2, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			old := limit(500)
+			So(at(4, `INSERT INTO t VALUES (5)`), ShouldNotBeNil)
+			limit(old)
+			So(leader.Seq(), ShouldEqual, 3)
+			So(at(5, `INSERT INTO t VALUES (6)`), ShouldBeNil)
+			So(leader.Seq(), ShouldEqual, 6)
+			So(failed(leader), ShouldBeEmpty)
+		})
 		Convey("The leader should not execute a second write at an offset", func() {
 			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 1, true)
 			So(err, ShouldWrap, ErrInvalidOffset)

@@ -393,11 +393,9 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 		vars["user_created"] = userInfo.Created
 		vars["user_last_login"] = userInfo.LastLogin
 
-		// no value either, all users without an email would share the rows of ""
-		for _, name := range []string{"user_name", "user_email"} {
-			if vars[name] == "" {
-				vars[name] = nil
-			}
+		if userInfo.Name == "" {
+			// no value either, all users without a name would share the rows of ""
+			vars["user_name"] = nil
 		}
 
 		switch userInfo.State {

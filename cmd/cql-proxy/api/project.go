@@ -681,6 +681,9 @@ func updateProjectMiscConfig(c *gin.Context) {
 		if cfg.EnableSignUpVerification != nil {
 			pmc.EnableSignUpVerification = cfg.EnableSignUpVerification
 		}
+		if cfg.SessionAge != 0 {
+			pmc.SessionAge = cfg.SessionAge
+		}
 		err = model.UpdateProjectConfig(projectDB, p)
 		if err != nil {
 			_ = c.Error(err)

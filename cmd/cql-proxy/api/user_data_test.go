@@ -45,7 +45,7 @@ import (
 // before it answers with the result, or with the error of answering.
 type sqliteNode struct {
 	db        *sql.DB
-	answering func(query string) error
+	answering func(query string, args []interface{}) error
 }
 
 func (n *sqliteNode) QuerySQLChainProfile(
@@ -73,7 +73,7 @@ func (n *sqliteNode) Query(req *types.Request, resp *types.Response) (err error)
 	}
 
 	if n.answering != nil {
-		err = n.answering(query.Pattern)
+		err = n.answering(query.Pattern, args)
 	}
 	return
 }
@@ -154,7 +154,7 @@ func newTestProject(t *testing.T) *testProject {
 }
 
 // onAnswer sets the hook of the node until the end of the test case.
-func (p *testProject) onAnswer(f func(query string) error) {
+func (p *testProject) onAnswer(f func(query string, args []interface{}) error) {
 	p.node.answering = f
 	Reset(func() { p.node.answering = nil })
 }
@@ -165,7 +165,7 @@ func failure(err error) string { return fmt.Sprintf(`{"msg":"%s","success":false
 
 func TestDataRules(t *testing.T) {
 	p := newTestProject(t)
-	for _, user := range [][]string{{"alice", "alice@example.com"}, {"bob", "bob@example.com"}, {"", ""}} {
+	for _, user := range [][]string{{"alice", "alice@example.com"}, {"bob", "bob@example.com"}, {"", "nameless@example.com"}} {
 		_, err := model.EnsureProjectUser(
 			p.db, "github", user[0], user[0], user[1], nil, true, model.ProjectUserStateEnabled)
 		if err != nil {
@@ -180,7 +180,7 @@ func TestDataRules(t *testing.T) {
 		c.Set("project", p.Project)
 	})
 	admin := e.Group("/admin/:db", func(c *gin.Context) {
-		model.NewEmptySession(c).Set("developer_id", 1)
+		c.Set("session", &model.Session{Store: gin.H{"developer_id": 1}})
 	})
 	admin.PUT("/config/misc", updateProjectMiscConfig)
 	admin.PUT("/config/group", updateProjectGroupConfig)
@@ -190,10 +190,11 @@ func TestDataRules(t *testing.T) {
 	admin.DELETE("/table/:table", dropProjectTable)
 	admin.PUT("/table/:table/rules", updateProjectTableRules)
 	data := e.Group("/data/:table", func(c *gin.Context) {
-		s := model.NewEmptySession(c)
+		s := &model.Session{}
 		if user := c.GetHeader("user"); user != "" {
-			s.Set("user_id", user)
+			s.Store = gin.H{"user_id": user}
 		}
+		c.Set("session", s)
 	})
 	data.POST("/find", userDataFind)
 	data.POST("/count", userDataCount)
@@ -216,7 +217,7 @@ func TestDataRules(t *testing.T) {
 		anonymous = ""
 		alice     = "1"
 		bob       = "2"
-		nameless  = "3" // without an email as well
+		nameless  = "3"
 	)
 	query := func(user, path, body string) string {
 		return do("POST", "/data/"+path, user, body).Body.String()
@@ -228,7 +229,7 @@ func TestDataRules(t *testing.T) {
 	// is done.
 	during := func(n int, first, second func() int) (int, int) {
 		done := make(chan int, 1)
-		p.onAnswer(func(string) error {
+		p.onAnswer(func(string, []interface{}) error {
 			if n--; n == 0 {
 				p.node.answering = nil
 				go func() { done <- second() }()
@@ -273,7 +274,7 @@ func TestDataRules(t *testing.T) {
 	Convey("Rules that can not be loaded are not a table without rules", t, func() {
 		createTable("unloaded")
 		refused := 0
-		p.onAnswer(func(query string) error {
+		p.onAnswer(func(query string, _ []interface{}) error {
 			// the config of the project itself is read with LIMIT 1
 			if strings.Contains(query, `"____config"`) && !strings.Contains(query, "LIMIT 1") {
 				refused++
@@ -330,7 +331,7 @@ func TestDataRules(t *testing.T) {
 				`{"rules": {"count": {"default": {"%s": "%s"}}}}`, column, variable)), ShouldEqual, http.StatusOK)
 			So(query(alice, "owned/count", `{}`), ShouldEqual, answer(`{"count":1}`))
 			So(query(anonymous, "owned/count", `{}`), ShouldEqual, denied)
-			if variable != "$user_id" {
+			if variable == "$user_name" {
 				So(query(nameless, "owned/count", `{}`), ShouldEqual, denied)
 			}
 		}
@@ -470,7 +471,7 @@ func TestDataRules(t *testing.T) {
 		}
 		var read string
 		var change, gone int
-		p.onAnswer(func(string) error {
+		p.onAnswer(func(string, []interface{}) error {
 			p.node.answering = nil
 			read = query(anonymous, "waiting/count", `{}`)
 			change = send(time.Second, "PUT", other.DB, "/config/group", `{"groups": {}}`)

@@ -17,6 +17,7 @@
 package model
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -31,7 +32,7 @@ import (
 
 // Session defines the session object for user/admin.
 type Session struct {
-	ID       string `db:"id"`
+	ID       string `db:"id"` // see sessionID
 	RawStore []byte `db:"store"`
 	Store    gin.H  `db:"-"`
 	Created  int64  `db:"created"`
@@ -238,69 +239,74 @@ func (s *Session) MustGetBool(key string) (value bool) {
 	return
 }
 
-// Set stores value to session object.
-func (s *Session) Set(key string, value interface{}) {
-	s.Store[key] = value
-}
-
-// Delete removes value from session object.
-func (s *Session) Delete(key string) {
-	delete(s.Store, key)
-}
-
-// Serialize marshal session object storage to bytes form.
-func (s *Session) Serialize() (err error) {
-	s.RawStore, err = json.Marshal(s.Store)
-	return
-}
-
 // Deserialize unmarshal session object from bytes form.
 func (s *Session) Deserialize() (err error) {
-	err = json.Unmarshal(s.RawStore, &s.Store)
+	return json.Unmarshal(s.RawStore, &s.Store)
+}
+
+// sessionID returns the ID of the session with this token. The blocks of a database contain each query
+// with its arguments, also the ones that only read, so a token must not be in one.
+func sessionID(token string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+}
+
+// sessionTable returns the name of the table of sessions, which a project database has as well.
+func sessionTable(db *gorp.DbMap) (name string, err error) {
+	table, err := db.TableFor(reflect.TypeOf(Session{}), false)
 	if err != nil {
 		return
 	}
-	if s.Store == nil {
-		s.Store = gin.H{}
-	}
-	return
+
+	return db.Dialect.QuotedTableForQuery("", table.TableName), nil
 }
 
-// NewEmptySession returns new session object with empty storage.
-func NewEmptySession(c *gin.Context) (s *Session) {
-	s = &Session{
-		Store: gin.H{},
-	}
-
-	c.Set("session", s)
-
-	return
-}
-
-// NewSession created and save new session to database.
-func NewSession(db *gorp.DbMap, expire int64) (s *Session, err error) {
-	id := uuid.NewString()
+// NewSession saves a new session with the values of store, removes the expired ones and returns the
+// token of the new one.
+func NewSession(db *gorp.DbMap, expire int64, store gin.H) (token string, err error) {
+	token = uuid.NewString()
 	now := time.Now().Unix()
-	s = &Session{
-		ID:      id,
+	s := &Session{
+		ID:      sessionID(token),
 		Created: now,
 		Expire:  now + expire,
-		Store:   gin.H{},
+		Store:   store,
+	}
+
+	s.RawStore, err = json.Marshal(s.Store)
+	if err != nil {
+		err = fmt.Errorf("encode session failed: %w", err)
+		return
+	}
+
+	table, err := sessionTable(db)
+	if err != nil {
+		return
+	}
+
+	_, err = db.Exec(`DELETE FROM `+table+` WHERE "expire" <= ?`, now)
+	if err != nil {
+		err = fmt.Errorf("remove expired sessions failed: %w", err)
+		return
 	}
 
 	err = db.Insert(s)
 	if err != nil {
 		err = fmt.Errorf("new session failed: %w", err)
-		return
 	}
 
 	return
 }
 
-// GetSession returns session object of specified session id.
-func GetSession(db *gorp.DbMap, id string) (s *Session, err error) {
+// GetSession returns session object of specified token, or sql.ErrNoRows if it does not exist or has
+// expired.
+func GetSession(db *gorp.DbMap, token string) (s *Session, err error) {
+	table, err := sessionTable(db)
+	if err != nil {
+		return
+	}
+
 	err = db.SelectOne(&s,
-		`SELECT * FROM "session" WHERE "id" = ? LIMIT 1`, id)
+		`SELECT * FROM `+table+` WHERE "id" = ? AND "expire" > ? LIMIT 1`, sessionID(token), time.Now().Unix())
 	if err != nil {
 		err = fmt.Errorf("get session failed: %w", err)
 		return
@@ -314,59 +320,11 @@ func GetSession(db *gorp.DbMap, id string) (s *Session, err error) {
 	return
 }
 
-// SaveSession saves session object to database.
-func SaveSession(db *gorp.DbMap, s *Session, expire int64) (r *Session, err error) {
-	if s == nil {
-		return NewSession(db, expire)
-	}
-
-	r = s
-	err = r.Serialize()
-	if err != nil {
-		err = fmt.Errorf("encode session failed: %w", err)
-		return
-	}
-
-	_, err = db.Update(r)
-	if err != nil {
-		err = fmt.Errorf("update session failed: %w", err)
-	}
-	return
-}
-
 // DeleteSession removes select session in database.
 func DeleteSession(db *gorp.DbMap, s *Session) (err error) {
 	_, err = db.Delete(s)
 	if err != nil {
 		err = fmt.Errorf("remove session failed: %w", err)
 	}
-	return
-}
-
-// ExpireSessions expires session object in database.
-func ExpireSessions(db *gorp.DbMap) (expireCount int64, err error) {
-	var sessions []*Session
-	_, err = db.Select(&sessions, `SELECT * FROM "session" WHERE "expire" <= ?`,
-		time.Now().Unix())
-	if err != nil {
-		err = fmt.Errorf("get sessions to expire failed: %w", err)
-		return
-	}
-
-	if len(sessions) == 0 {
-		return
-	}
-
-	var args []interface{}
-
-	for _, s := range sessions {
-		args = append(args, s)
-	}
-
-	expireCount, err = db.Delete(args...)
-	if err != nil {
-		err = fmt.Errorf("remove expired sessions failed: %w", err)
-	}
-
 	return
 }

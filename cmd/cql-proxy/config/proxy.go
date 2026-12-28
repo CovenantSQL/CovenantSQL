@@ -47,7 +47,7 @@ type StorageConfig struct {
 type AdminAuthConfig struct {
 	// enable github oauth for admin feature, otherwise use admin password instead.
 	OAuthEnabled bool          `yaml:"OAuthEnabled"`
-	OAuthExpires time.Duration `yaml:"OAuthExpires" validate:"required,gt=0"`
+	OAuthExpires time.Duration `yaml:"OAuthExpires" validate:"required,min=1s"`
 
 	// available if admin oauth enabled, used for public proxy service.
 	GithubAppID     []string `yaml:"GithubAppID" validate:"required_with=OAuthEnabled,dive,required"`

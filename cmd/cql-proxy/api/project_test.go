@@ -128,7 +128,7 @@ func TestRejectedProjectRequests(t *testing.T) {
 	e := gin.New()
 	e.Use(func(c *gin.Context) {
 		c.Set("db", db)
-		model.NewEmptySession(c).Set("developer_id", 1)
+		c.Set("session", &model.Session{Store: gin.H{"developer_id": 1}})
 	})
 	e.PUT("/:db/oauth/:provider", updateProjectOAuthConfig)
 	e.PUT("/:db/config/misc", updateProjectMiscConfig)

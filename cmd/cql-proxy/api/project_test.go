@@ -153,7 +153,6 @@ func TestRejectedProjectRequests(t *testing.T) {
 		{"PUT", "/config/misc", `{"alias": "new"}`, http.StatusInternalServerError, ErrGetProjectConfigFailed},
 		{"PATCH", "/table/t", `{"name": "A", "type": "TEXT"}`, http.StatusBadRequest, ErrColumnAlreadyExists},
 		{"DELETE", "/table/t", "{}", http.StatusNotFound, ErrTableNotExists},
-		{"PUT", "/table/unknown/rules", "{}", http.StatusInternalServerError, ErrTableNotExists},
 	} {
 		Convey(r.method+" "+r.path, t, func() {
 			w := do(projectID, r.method, r.path, r.body)
@@ -166,6 +165,12 @@ func TestRejectedProjectRequests(t *testing.T) {
 		p, err := model.GetProjectByID(db, proto.DatabaseID(projectID), 1)
 		So(err, ShouldBeNil)
 		So(p.Alias, ShouldEqual, projectID[:8])
+	})
+
+	Convey("An unknown table takes no rules", t, func() {
+		w := do(emptyProjectID, "PUT", "/table/t/rules", `{"rules": {}}`)
+		So(w.Code, ShouldEqual, http.StatusInternalServerError)
+		So(w.Body.String(), ShouldContainSubstring, ErrTableNotExists.Error())
 	})
 
 	Convey("The first OAuth config must be complete", t, func() {

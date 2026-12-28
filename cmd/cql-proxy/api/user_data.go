@@ -63,7 +63,7 @@ func userDataFind(c *gin.Context) {
 	var filter map[string]interface{}
 
 	if !adminMode {
-		filter, err = rules.EnforceRulesOnFilter(r.Filter, r.Table, uid, userState, vars, resolver.RuleQueryFind)
+		filter, err = rules.EnforceRulesOnFilter(r.Filter, uid, userState, vars, resolver.RuleQueryFind)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
@@ -125,7 +125,7 @@ func userDataInsert(c *gin.Context) {
 	var insertData map[string]interface{}
 
 	if !adminMode {
-		insertData, err = rules.EnforceRulesOnInsert(r.Data, r.Table, uid, userState, vars)
+		insertData, err = rules.EnforceRulesOnInsert(r.Data, uid, userState, vars)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
@@ -187,14 +187,14 @@ func userDataUpdate(c *gin.Context) {
 	)
 
 	if !adminMode {
-		filter, err = rules.EnforceRulesOnFilter(r.Filter, r.Table, uid, userState, vars, resolver.RuleQueryUpdate)
+		filter, err = rules.EnforceRulesOnFilter(r.Filter, uid, userState, vars, resolver.RuleQueryUpdate)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
 			return
 		}
 
-		update, err = rules.EnforceRulesOnUpdate(r.Update, r.Table, uid, userState, vars)
+		update, err = rules.EnforceRulesOnUpdate(r.Update, uid, userState, vars)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
@@ -251,7 +251,7 @@ func userDataRemove(c *gin.Context) {
 	var filter map[string]interface{}
 
 	if !adminMode {
-		filter, err = rules.EnforceRulesOnFilter(r.Filter, r.Table, uid, userState, vars, resolver.RuleQueryRemove)
+		filter, err = rules.EnforceRulesOnFilter(r.Filter, uid, userState, vars, resolver.RuleQueryRemove)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
@@ -306,7 +306,7 @@ func userDataCount(c *gin.Context) {
 	var filter map[string]interface{}
 
 	if !adminMode {
-		filter, err = rules.EnforceRulesOnFilter(r.Filter, r.Table, uid, userState, vars, resolver.RuleQueryCount)
+		filter, err = rules.EnforceRulesOnFilter(r.Filter, uid, userState, vars, resolver.RuleQueryCount)
 		if err != nil {
 			_ = c.Error(err)
 			abortWithError(c, http.StatusForbidden, ErrEnforceRuleOnQueryFailed)
@@ -377,7 +377,7 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 	vars = map[string]interface{}{}
 
 	if userInfo == nil {
-		vars["user_id"] = 0
+		vars["user_id"] = nil
 		vars["user_name"] = nil
 		vars["user_email"] = nil
 		vars["user_provider"] = nil
@@ -393,6 +393,13 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 		vars["user_created"] = userInfo.Created
 		vars["user_last_login"] = userInfo.LastLogin
 
+		// no value either, all users without an email would share the rows of ""
+		for _, name := range []string{"user_name", "user_email"} {
+			if vars[name] == "" {
+				vars[name] = nil
+			}
+		}
+
 		switch userInfo.State {
 		case model.ProjectUserStateEnabled:
 			userState = resolver.UserStateLoggedIn
@@ -405,21 +412,20 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 		}
 	}
 
-	r, err = loadRules(c, project.DB, projectDB)
+	// load table fields and rules
+	_, ptc, gc, err := model.GetProjectTableRules(projectDB, tableName)
 	if err != nil {
-		err = fmt.Errorf("load rules failed: %w", err)
-		return
-	}
-
-	// load table fields
-	_, ptc, err := model.GetProjectTableConfig(projectDB, tableName)
-	if err != nil {
-		err = fmt.Errorf("get project table config failed: %w", err)
 		return
 	}
 
 	if ptc.IsDeleted {
 		err = errors.New("table does not exists")
+		return
+	}
+
+	r, err = resolver.CompileRules(ptc.Rules, gc.Groups)
+	if err != nil {
+		err = fmt.Errorf("compile rules failed: %w", err)
 		return
 	}
 

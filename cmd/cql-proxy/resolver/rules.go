@@ -17,15 +17,14 @@
 package resolver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
-	"sync"
-
-	"github.com/go-playground/validator/v10"
-
-	"github.com/CovenantSQL/CovenantSQL/proto"
 )
 
 // RuleQueryType defines the rule query type enum.
@@ -57,25 +56,6 @@ const (
 	UserStateDisabled = "disabled"
 )
 
-// RulesManager defines the rules manger object for project rules cache.
-type RulesManager struct {
-	rules sync.Map // map[proto.DatabaseID]*Rules
-}
-
-// Get returns the rules object of specified database.
-func (m *RulesManager) Get(dbID proto.DatabaseID) *Rules {
-	if v, ok := m.rules.Load(dbID); ok && v != nil {
-		return v.(*Rules)
-	}
-
-	return nil
-}
-
-// Set update the global rules cache with new rules object for specified database.
-func (m *RulesManager) Set(dbID proto.DatabaseID, rules *Rules) {
-	m.rules.Store(dbID, rules)
-}
-
 // use various helper types
 type enforceObject = map[string]interface{}
 type queryEnforces = map[string]enforceObject // first dim is group/user/default def, second dim is enforce desc
@@ -91,21 +71,9 @@ type tableEnforces struct {
 	Insert queryEnforces       `json:"insert"`
 }
 
-// RulesConfig defines raw rules config wrapper.
-type RulesConfig struct {
-	Groups map[string][]string      `json:"groups" validate:"omitempty,dive,keys,required,endkeys,required,dive,required"`
-	Rules  map[string]tableEnforces `json:"rules" validate:"omitempty,dive,keys,required,endkeys,required"`
-}
-
-// Rules defines rules object for further enforce execution.
+// Rules defines the rules of a table for further enforce execution.
 type Rules struct {
-	groups     []string
-	userGroups map[string][]string
-	rules      map[string]*TableRules
-}
-
-// TableRules defines rules for single table.
-type TableRules struct {
+	groups      map[string][]int64
 	rules       map[RuleQueryType]*QueryRules
 	updateRules *QueryRules
 }
@@ -123,84 +91,52 @@ type updateMergeItem struct {
 	argument interface{}
 }
 
-// CompileRawRules compiles rules raw json to rules object.
-func CompileRawRules(rules json.RawMessage) (r *Rules, err error) {
-	var cfg *RulesConfig
-	err = json.Unmarshal(rules, &cfg)
-	if err != nil || cfg == nil {
+// CompileRules compiles the rules of a table, groups holds the user IDs of each group.
+func CompileRules(rules json.RawMessage, groups map[string][]int64) (r *Rules, err error) {
+	var enforces tableEnforces
+	// a misspelled query type would leave its queries open
+	d := json.NewDecoder(bytes.NewReader(rules))
+	d.DisallowUnknownFields()
+	if err = d.Decode(&enforces); err != nil {
 		return
 	}
 
-	err = validator.New().Struct(*cfg)
+	r = &Rules{
+		groups: groups,
+		rules:  make(map[RuleQueryType]*QueryRules),
+	}
+
+	r.rules[RuleQueryFind], err = compileQueryEnforces(groups, enforces.Find)
+	if err != nil {
+		return
+	}
+	r.rules[RuleQueryCount], err = compileQueryEnforces(groups, enforces.Count)
+	if err != nil {
+		return
+	}
+	r.rules[RuleQueryRemove], err = compileQueryEnforces(groups, enforces.Remove)
+	if err != nil {
+		return
+	}
+	r.rules[RuleQueryInsert], err = compileQueryEnforces(groups, enforces.Insert)
+	if err != nil {
+		return
+	}
+	r.rules[RuleQueryUpdate], err = compileQueryEnforces(groups, enforces.Update.Filter)
+	if err != nil {
+		return
+	}
+	r.updateRules, err = compileQueryEnforces(groups, enforces.Update.Update)
 	if err != nil {
 		return
 	}
 
-	// compile rules config to rules
-	r = &Rules{
-		userGroups: make(map[string][]string),
-		rules:      make(map[string]*TableRules),
-	}
-
-	for groupName, userNames := range cfg.Groups {
-		for _, userName := range userNames {
-			r.groups = append(r.groups, groupName)
-			r.userGroups[userName] = append(r.userGroups[userName], groupName)
-		}
-	}
-
-	for tableName, tableEnforces := range cfg.Rules {
-		tableRules := &TableRules{
-			rules: make(map[RuleQueryType]*QueryRules),
-		}
-
-		tableRules.rules[RuleQueryFind], err = compileQueryEnforces(cfg, tableEnforces.Find)
-		if err != nil {
-			return
-		}
-		tableRules.rules[RuleQueryCount], err = compileQueryEnforces(cfg, tableEnforces.Count)
-		if err != nil {
-			return
-		}
-		tableRules.rules[RuleQueryRemove], err = compileQueryEnforces(cfg, tableEnforces.Remove)
-		if err != nil {
-			return
-		}
-		tableRules.rules[RuleQueryInsert], err = compileQueryEnforces(cfg, tableEnforces.Insert)
-		if err != nil {
-			return
-		}
-		tableRules.rules[RuleQueryUpdate], err = compileQueryEnforces(cfg, tableEnforces.Update.Filter)
-		if err != nil {
-			return
-		}
-		tableRules.updateRules, err = compileQueryEnforces(cfg, tableEnforces.Update.Update)
-		if err != nil {
-			return
-		}
-
-		err = validateUpdateRules(tableRules.updateRules)
-		if err != nil {
-			return
-		}
-
-		r.rules[tableName] = tableRules
-	}
+	err = validateUpdateRules(r.updateRules)
 
 	return
 }
 
-// CompileRules compiles golang hash object to rules object.
-func CompileRules(rules map[string]interface{}) (r *Rules, err error) {
-	rulesCfg, err := json.Marshal(rules)
-	if err != nil {
-		return
-	}
-
-	return CompileRawRules(json.RawMessage(rulesCfg))
-}
-
-func compileQueryEnforces(cfg *RulesConfig, enforces queryEnforces) (queryRules *QueryRules, err error) {
+func compileQueryEnforces(groups map[string][]int64, enforces queryEnforces) (queryRules *QueryRules, err error) {
 	queryRules = &QueryRules{
 		groupRules:     make(map[string]map[string]interface{}),
 		userRules:      make(map[string]map[string]interface{}),
@@ -218,7 +154,7 @@ func compileQueryEnforces(cfg *RulesConfig, enforces queryEnforces) (queryRules 
 				return
 			}
 
-			if _, ok := cfg.Groups[groupName]; !ok {
+			if _, ok := groups[groupName]; !ok {
 				// invalid group
 				err = fmt.Errorf("%s: unknown group", groupName)
 				return
@@ -248,6 +184,11 @@ func compileQueryEnforces(cfg *RulesConfig, enforces queryEnforces) (queryRules 
 				return
 			}
 
+			if _, ok := queryRules.userStateRules[userState]; ok {
+				err = fmt.Errorf("%s: duplicate user state", userState)
+				return
+			}
+
 			queryRules.userStateRules[userState] = enforceObject
 		case enforceSubject == "default":
 			queryRules.defaultRules = enforceObject
@@ -262,23 +203,18 @@ func compileQueryEnforces(cfg *RulesConfig, enforces queryEnforces) (queryRules 
 }
 
 // EnforceRulesOnFilter combines filter and rules to new filter object.
-func (r *Rules) EnforceRulesOnFilter(f map[string]interface{}, table string,
+func (r *Rules) EnforceRulesOnFilter(f map[string]interface{},
 	uid string, userState string, vars map[string]interface{}, qt RuleQueryType) (
 	filter map[string]interface{}, err error) {
-	resultRules, err := r.findRulesToApply(r.findUserRules(table, RuleQueryUpdate), uid, userState)
+	resultRules, err := r.findRulesToApply(r.rules[qt], uid, userState, vars)
 	if err != nil {
-		return
-	}
-
-	if resultRules == nil {
-		filter = f
 		return
 	}
 
 	var resultAndSubExpr []interface{}
 
 	for _, r := range resultRules {
-		resultAndSubExpr = append(resultAndSubExpr, InjectMagicVars(r, vars))
+		resultAndSubExpr = append(resultAndSubExpr, r)
 	}
 
 	resultAndSubExpr = append(resultAndSubExpr, f)
@@ -291,112 +227,64 @@ func (r *Rules) EnforceRulesOnFilter(f map[string]interface{}, table string,
 }
 
 // EnforceRulesOnUpdate combines update and rules to new update object.
-func (r *Rules) EnforceRulesOnUpdate(d map[string]interface{}, table string,
+func (r *Rules) EnforceRulesOnUpdate(d map[string]interface{},
 	uid string, userState string, vars map[string]interface{}) (update map[string]interface{}, err error) {
-	var (
-		tableRules *TableRules
-		ok         bool
-	)
-
-	if tableRules, ok = r.rules[table]; !ok || tableRules == nil || tableRules.updateRules == nil {
-		update = d
-		return
-	}
-
-	resultRules, err := r.findRulesToApply(tableRules.updateRules, uid, userState)
+	resultRules, err := r.findRulesToApply(r.updateRules, uid, userState, vars)
 	if err != nil {
 		return
 	}
 
-	update, err = mergeUpdate(resultRules...)
-	if err != nil {
-		return
-	}
-
-	update, err = mergeUpdate(d, InjectMagicVars(update, vars))
-
-	return
+	return mergeUpdate(append([]map[string]interface{}{d}, resultRules...)...)
 }
 
 // EnforceRulesOnInsert combines insert and rules to new insert data object.
-func (r *Rules) EnforceRulesOnInsert(d map[string]interface{}, table string,
+func (r *Rules) EnforceRulesOnInsert(d map[string]interface{},
 	uid string, userState string, vars map[string]interface{}) (insert map[string]interface{}, err error) {
-	resultRules, err := r.findRulesToApply(r.findUserRules(table, RuleQueryInsert), uid, userState)
+	resultRules, err := r.findRulesToApply(r.rules[RuleQueryInsert], uid, userState, vars)
 	if err != nil {
 		return
 	}
 
-	if resultRules == nil {
-		insert = d
-		return
-	}
-
-	// merge inserts vars to original query
-	insert = mergeInsert(d, InjectMagicVars(mergeInsert(resultRules...), vars))
-
-	return
+	return mergeInsert(append([]map[string]interface{}{d}, resultRules...)...), nil
 }
 
-func (r *Rules) findUserRules(table string, qt RuleQueryType) (queryRules *QueryRules) {
-	var (
-		tableRules *TableRules
-		ok         bool
-	)
-
-	if tableRules, ok = r.rules[table]; !ok || tableRules == nil {
-		// open privilege
-		return
-	}
-
-	if queryRules, ok = tableRules.rules[qt]; !ok || queryRules == nil {
-		// open privilege
-		return
-	}
-
-	return
-}
-
-func (r *Rules) findRulesToApply(queryRules *QueryRules, uid string, userState string) (
-	resultRules []map[string]interface{}, err error) {
+// findRulesToApply returns the rules of a user with their variables replaced.
+func (r *Rules) findRulesToApply(queryRules *QueryRules, uid string, userState string,
+	vars map[string]interface{}) (resultRules []map[string]interface{}, err error) {
 	// state rule
-	var (
-		stateRule map[string]interface{}
-		ok        bool
-	)
-	if stateRule, ok = queryRules.userStateRules[userState]; !ok {
-		// open privilege
-	} else if stateRule == nil {
-		err = fmt.Errorf("permission denied of user state %s", userState)
-		return
-	}
-
-	resultRules = append(resultRules, stateRule)
-
-	// group rules
-	var groups = r.userGroups[uid]
-	for _, g := range groups {
-		var rule map[string]interface{}
-
-		if rule, ok = queryRules.groupRules[g]; !ok {
-			continue
-		} else if rule == nil {
-			err = fmt.Errorf("permission denied of be in group %s", g)
+	if rule, ok := queryRules.userStateRules[userState]; ok {
+		if rule == nil {
+			err = fmt.Errorf("permission denied of user state %s", userState)
 			return
 		}
 
-		resultRules = append(resultRules, queryRules.groupRules[g])
+		resultRules = append(resultRules, rule)
+	}
+
+	// group rules
+	id, _ := strconv.ParseInt(uid, 10, 64) // no group has the 0 of an anonymous caller
+
+	for _, g := range slices.Sorted(maps.Keys(queryRules.groupRules)) {
+		if slices.Contains(r.groups[g], id) {
+			rule := queryRules.groupRules[g]
+			if rule == nil {
+				err = fmt.Errorf("permission denied of be in group %s", g)
+				return
+			}
+
+			resultRules = append(resultRules, rule)
+		}
 	}
 
 	// user rule
-	var rule map[string]interface{}
-	if rule, ok = queryRules.userRules[uid]; !ok {
-		// open privilege
-	} else if rule == nil {
-		err = errors.New("permission denied of user rule")
-		return
-	}
+	if rule, ok := queryRules.userRules[uid]; ok {
+		if rule == nil {
+			err = errors.New("permission denied of user rule")
+			return
+		}
 
-	resultRules = append(resultRules, rule)
+		resultRules = append(resultRules, rule)
+	}
 
 	// nothing yet founded, apply to default rules
 	if len(resultRules) == 0 {
@@ -406,6 +294,12 @@ func (r *Rules) findRulesToApply(queryRules *QueryRules, uid string, userState s
 		}
 
 		resultRules = append(resultRules, queryRules.defaultRules)
+	}
+
+	for i, rule := range resultRules {
+		if resultRules[i], err = InjectMagicVars(rule, vars); err != nil {
+			return
+		}
 	}
 
 	return
@@ -446,7 +340,7 @@ func mergeInsert(q ...map[string]interface{}) (o map[string]interface{}) {
 	if len(q) == 0 {
 		return
 	}
-	o = make(map[string]interface{}, len(q)*len(q[0]))
+	o = make(map[string]interface{})
 
 	for _, d := range q {
 		for k, v := range d {
@@ -468,6 +362,7 @@ func mergeUpdate(q ...map[string]interface{}) (o map[string]interface{}, err err
 		var (
 			useDollarOp  bool
 			useNormalSet bool
+			fields       = make(map[string]bool)
 		)
 		for k, v := range d {
 			if strings.HasPrefix(k, "$") {
@@ -498,6 +393,12 @@ func mergeUpdate(q ...map[string]interface{}) (o map[string]interface{}, err err
 					}
 
 					for field, argument := range ov {
+						if fields[field] {
+							err = fmt.Errorf("more than one operator for field %s", field)
+							return
+						}
+						fields[field] = true
+
 						result[field] = &updateMergeItem{
 							op:       k,
 							argument: argument,

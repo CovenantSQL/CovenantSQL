@@ -16,48 +16,52 @@
 
 package resolver
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
-// InjectMagicVars replaces the variables symbol in query to real value.
+// InjectMagicVars replaces the variables symbol in query to real value. It fails if the caller has
+// no value for a variable, like an anonymous one for $user_id.
 func InjectMagicVars(q map[string]interface{}, vars map[string]interface{}) (
-	injectedQuery map[string]interface{}) {
-	if q == nil {
-		return
-	}
-
+	injectedQuery map[string]interface{}, err error) {
 	injectedQuery = make(map[string]interface{}, len(q))
 
 	for k, v := range q {
-		injectedQuery[k] = processInject(v, vars)
+		if injectedQuery[k], err = processInject(v, vars); err != nil {
+			return
+		}
 	}
 
 	return
 }
 
-func processInject(v interface{}, vars map[string]interface{}) (r interface{}) {
+func processInject(v interface{}, vars map[string]interface{}) (r interface{}, err error) {
 	switch rv := v.(type) {
 	case []interface{}:
-		var subQueryList []interface{}
+		subQueryList := make([]interface{}, len(rv))
 
-		for _, ov := range rv {
-			subQueryList = append(subQueryList, processInject(ov, vars))
+		for i, ov := range rv {
+			if subQueryList[i], err = processInject(ov, vars); err != nil {
+				return
+			}
 		}
 
-		r = subQueryList
+		return subQueryList, nil
 	case map[string]interface{}:
 		return InjectMagicVars(rv, vars)
 	case string:
-		if !strings.HasPrefix("$", rv) {
-			r = v
-		} else if injectedVar, ok := vars[rv[1:]]; !ok {
-			r = v
-		} else {
-			r = injectedVar
+		if name, ok := strings.CutPrefix(rv, "$"); ok {
+			if injectedVar, ok := vars[name]; ok {
+				if injectedVar == nil {
+					err = fmt.Errorf("permission denied without a value for %s", rv)
+				}
+
+				return injectedVar, err
+			}
 		}
-	default:
-		// let it be
-		r = v
 	}
 
-	return
+	// let it be
+	return v, nil
 }

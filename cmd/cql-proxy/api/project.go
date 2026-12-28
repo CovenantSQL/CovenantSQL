@@ -17,7 +17,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -25,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -47,16 +47,6 @@ const (
 	metaTableSession       = "____session"
 	deletedTablePrefix     = "____deleted"
 )
-
-type projectRulesContext struct {
-	dbID   proto.DatabaseID
-	db     *gorp.DbMap
-	group  *model.ProjectConfig
-	tables map[string]*model.ProjectConfig
-
-	toUpdate *model.ProjectConfig
-	toInsert *model.ProjectConfig
-}
 
 func getProjects(c *gin.Context) {
 	developer := getDeveloperID(c)
@@ -492,12 +482,13 @@ func updateProjectOAuthConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	cfg := &r.ProjectOAuthConfig
 
@@ -572,41 +563,56 @@ func updateProjectGroupConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
-	rulesCtx, err := getRulesContext(r.DB, projectDB)
+	configs, err := model.GetAllProjectConfig(projectDB)
 	if err != nil {
-		// get rules context failed
 		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrGetProjectRulesFailed)
 		return
 	}
 
-	if rulesCtx.group == nil {
-		rulesCtx.group = &model.ProjectConfig{
-			Type:  model.ProjectConfigGroup,
-			Key:   "",
-			Value: &r.ProjectGroupConfig,
+	var p *model.ProjectConfig
+
+	for _, cfg := range configs {
+		switch cfg.Type {
+		case model.ProjectConfigGroup:
+			p = cfg
+		case model.ProjectConfigTable:
+			ptc := cfg.Value.(*model.ProjectTableConfig)
+			if ptc.IsDeleted {
+				continue
+			}
+
+			// the rules of a table can refer to a group that is removed
+			if _, err = resolver.CompileRules(ptc.Rules, r.Groups); err != nil {
+				_ = c.Error(err)
+				abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+				return
+			}
 		}
-		rulesCtx.toInsert = rulesCtx.group
-	} else {
-		rulesCtx.group.Value = &r.ProjectGroupConfig
-		rulesCtx.toUpdate = rulesCtx.group
 	}
 
-	if _, err = populateRulesContext(c, rulesCtx); err != nil {
+	if p == nil {
+		_, err = model.AddProjectConfig(projectDB, model.ProjectConfigGroup, "", &r.ProjectGroupConfig)
+	} else {
+		p.Value = &r.ProjectGroupConfig
+		err = model.UpdateProjectConfig(projectDB, p)
+	}
+	if err != nil {
 		_ = c.Error(err)
-		abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+		abortWithError(c, http.StatusInternalServerError, ErrUpdateProjectConfigFailed)
 		return
 	}
 
 	responseWithData(c, http.StatusOK, gin.H{
-		"group": rulesCtx.group.Value,
+		"group": &r.ProjectGroupConfig,
 	})
 }
 
@@ -624,12 +630,13 @@ func updateProjectMiscConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	cfg := &r.ProjectMiscConfig
 
@@ -999,12 +1006,13 @@ func addFieldsToProjectTable(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	pc, ptc, err := model.GetProjectTableConfig(projectDB, r.Table)
 	if err != nil {
@@ -1067,12 +1075,13 @@ func dropProjectTable(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	pc, ptc, err := model.GetProjectTableConfig(projectDB, r.Table)
 	if err != nil {
@@ -1181,38 +1190,37 @@ func updateProjectTableRules(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
-	rulesCtx, err := getRulesContext(r.DB, projectDB)
+	pc, ptc, gc, err := model.GetProjectTableRules(projectDB, r.Table)
 	if err != nil {
 		_ = c.Error(err)
-		abortWithError(c, http.StatusInternalServerError, ErrGetProjectRulesFailed)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrTableNotExists
+		} else {
+			err = ErrGetProjectRulesFailed
+		}
+		abortWithError(c, http.StatusInternalServerError, err)
 		return
 	}
 
-	var (
-		pc  *model.ProjectConfig
-		ptc *model.ProjectTableConfig
-		ok  bool
-	)
-
-	if pc, ok = rulesCtx.tables[r.Table]; ok {
-		ptc = pc.Value.(*model.ProjectTableConfig)
-		ptc.Rules = r.Rules
-		rulesCtx.toUpdate = pc
-	} else {
-		abortWithError(c, http.StatusInternalServerError, ErrTableNotExists)
-		return
-	}
-
-	if _, err = populateRulesContext(c, rulesCtx); err != nil {
+	if _, err = resolver.CompileRules(r.Rules, gc.Groups); err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+		return
+	}
+
+	ptc.Rules = r.Rules
+
+	if err = model.UpdateProjectConfig(projectDB, pc); err != nil {
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrUpdateProjectConfigFailed)
 		return
 	}
 
@@ -1291,119 +1299,31 @@ func getProjectDB(c *gin.Context, dbID proto.DatabaseID) (project *model.Project
 	return
 }
 
-func getRulesContext(dbID proto.DatabaseID, db *gorp.DbMap) (ctx *projectRulesContext, err error) {
-	ctx = &projectRulesContext{
-		dbID:   dbID,
-		db:     db,
-		tables: map[string]*model.ProjectConfig{},
-	}
+// projectLocks holds a lock of the type chan struct{} for every project that has been changed.
+var projectLocks sync.Map
 
-	var configs []*model.ProjectConfig
-	configs, err = model.GetAllProjectConfig(db)
+// lockProjectDB returns the database of a project for a request that changes a config of the project.
+// Such a request reads the config, checks and changes a part of it, possibly together with a table
+// or the alias, and writes it back, so there is only one at a time until unlock is called.
+//
+// A lock in memory is enough as long as only one proxy uses a proxy database, which the task manager
+// assumes as well: it fails the running tasks that it did not start itself. The lock is taken after
+// the request has been read, because its client can delay that.
+func lockProjectDB(c *gin.Context, dbID proto.DatabaseID) (db *gorp.DbMap, unlock func(), err error) {
+	project, db, err := getProjectDB(c, dbID)
 	if err != nil {
-		err = fmt.Errorf("get project config failed: %w", err)
 		return
 	}
 
-	for _, cfg := range configs {
-		switch cfg.Type {
-		case model.ProjectConfigTable:
-			ctx.tables[cfg.Key] = cfg
-		case model.ProjectConfigGroup:
-			ctx.group = cfg
-		}
+	l, _ := projectLocks.LoadOrStore(project.DB, make(chan struct{}, 1))
+	lock := l.(chan struct{})
+
+	select {
+	case lock <- struct{}{}:
+		unlock = func() { <-lock }
+	case <-c.Request.Context().Done():
+		err = fmt.Errorf("wait for another change of the project failed: %w", c.Request.Context().Err())
 	}
 
 	return
-}
-
-func populateRulesContext(c *gin.Context, ctx *projectRulesContext) (r *resolver.Rules, err error) {
-	var (
-		rm         = getRulesManager(c)
-		groupRules = map[string][]string{}
-		tableRules = map[string]json.RawMessage{}
-	)
-
-	if ctx.group != nil {
-		gc := ctx.group.Value.(*model.ProjectGroupConfig)
-		for groupName, userIDs := range gc.Groups {
-			for _, userID := range userIDs {
-				groupRules[groupName] = append(groupRules[groupName], fmt.Sprint(userID))
-			}
-		}
-	}
-
-	for tableName, ptc := range ctx.tables {
-		tableRule := ptc.Value.(*model.ProjectTableConfig).Rules
-
-		// treat all empty values as nil
-		if len(tableRule) > 0 &&
-			!bytes.Equal(tableRule, []byte("null")) &&
-			!bytes.HasPrefix(tableRule, []byte{'{'}) {
-			switch string(tableRule) {
-			case "0", "false", `""`:
-				tableRules[tableName] = nil
-				continue
-			}
-		}
-
-		tableRules[tableName] = tableRule
-	}
-
-	r, err = resolver.CompileRules(map[string]interface{}{
-		"groups": groupRules,
-		"rules":  tableRules,
-	})
-	if err != nil {
-		err = fmt.Errorf("compile rules failed: %w", err)
-		return
-	}
-
-	if ctx.toUpdate != nil {
-		err = model.UpdateProjectConfig(ctx.db, ctx.toUpdate)
-		if err != nil {
-			err = fmt.Errorf("execute rules config update failed: %w", err)
-			return
-		}
-	}
-
-	if ctx.toInsert != nil {
-		err = model.AddRawProjectConfig(ctx.db, ctx.toInsert)
-		if err != nil {
-			err = fmt.Errorf("execute new rules creation failed: %w", err)
-			return
-		}
-	}
-
-	rm.Set(ctx.dbID, r)
-
-	return
-}
-
-func loadRules(c *gin.Context, dbID proto.DatabaseID, db *gorp.DbMap) (r *resolver.Rules, err error) {
-	rm := getRulesManager(c)
-
-	r = rm.Get(dbID)
-	if r == nil {
-		var ctx *projectRulesContext
-		ctx, err = getRulesContext(dbID, db)
-		if err != nil {
-			err = fmt.Errorf("get rules failed: %w", err)
-			return
-		}
-
-		r, err = populateRulesContext(c, ctx)
-		if err != nil {
-			err = fmt.Errorf("populate rules failed: %w", err)
-			return
-		}
-
-		rm.Set(dbID, r)
-	}
-
-	return
-}
-
-func getRulesManager(c *gin.Context) (r *resolver.RulesManager) {
-	return c.MustGet("rules").(*resolver.RulesManager)
 }

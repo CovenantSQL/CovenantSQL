@@ -84,7 +84,7 @@ func (i *waitItem) run() {
 		select {
 		case <-i.stopCh:
 			return
-		case <-i.r.ctx.Done():
+		case <-i.r.stopCh:
 			return
 		case <-time.After(i.r.logWaitTimeout):
 		}
@@ -177,6 +177,8 @@ func (r *Runtime) waitForLog(ctx context.Context, index uint64) (l *kt.Log, err 
 		r.waitLogMap.Delete(index)
 	case <-ctx.Done():
 		err = ctx.Err()
+	case <-r.stopCh:
+		err = kt.ErrStopped
 	}
 
 	return

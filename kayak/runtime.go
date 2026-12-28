@@ -99,8 +99,7 @@ type Runtime struct {
 
 	/// Sub-routines management.
 	started uint32
-	ctx     context.Context // done after Shutdown
-	stop    context.CancelFunc
+	stopCh  chan struct{}
 	wg      sync.WaitGroup
 }
 
@@ -237,8 +236,10 @@ func NewRuntime(cfg *kt.RuntimeConfig) (rt *Runtime, err error) {
 		commitTimeout:    cfg.CommitTimeout,
 		logWaitTimeout:   cfg.LogWaitTimeout,
 		commitCh:         make(chan *commitReq, commitWindow),
+
+		// stop coordinator
+		stopCh: make(chan struct{}),
 	}
-	rt.ctx, rt.stop = context.WithCancel(context.Background())
 
 	// read from pool to rebuild uncommitted log map
 	if err = rt.readLogs(); err != nil {
@@ -266,7 +267,11 @@ func (r *Runtime) Shutdown() (err error) {
 		return
 	}
 
-	r.stop()
+	select {
+	case <-r.stopCh:
+	default:
+		close(r.stopCh)
+	}
 	r.wg.Wait()
 
 	return
@@ -405,7 +410,7 @@ func (r *Runtime) followerApply(l *kt.Log, checkPrepare bool) (err error) {
 		return
 	}
 
-	ctx, task := trace.NewTask(r.ctx, "Kayak.FollowerApply."+l.Type.String())
+	ctx, task := trace.NewTask(context.Background(), "Kayak.FollowerApply."+l.Type.String())
 	defer task.End()
 
 	tm := timer.NewTimer()

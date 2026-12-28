@@ -89,7 +89,8 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 	}
 
 	select {
-	case <-ctx.Done():
+	case <-r.stopCh:
+		res.Set(&commitResult{err: kt.ErrStopped})
 	case r.commitCh <- req:
 	}
 
@@ -101,7 +102,7 @@ func (r *Runtime) commitCycle() {
 		var cReq *commitReq
 
 		select {
-		case <-r.ctx.Done():
+		case <-r.stopCh:
 			return
 		case cReq = <-r.commitCh:
 		}

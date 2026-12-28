@@ -712,9 +712,13 @@ func TestRuntime(t *testing.T) {
 		So(err1, ShouldWrap, kt.ErrInvalidLog)
 		So(err2, ShouldBeNil)
 
-		// The node stops while a log is on the way to the queue
+		// The node stops while a log waits for another one, and while a log is on the way to the queue
+		waiting := make(chan error)
+		go func() { waiting <- apply(7, kt.LogCommit, commitData(3, 6)) }()
+		time.Sleep(100 * time.Millisecond)
 		handler.decoded = func() { _ = rt.Shutdown() }
-		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, context.Canceled)
+		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, kt.ErrStopped)
+		So(<-waiting, ShouldWrap, kt.ErrStopped)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }

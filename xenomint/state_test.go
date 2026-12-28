@@ -1247,6 +1247,17 @@ func TestWriteRequest(t *testing.T) {
 				So(follow(fifth, 4), ShouldBeNil)
 				done()
 			})
+			Convey("And keep only some of those that come too early", func() {
+				for offset := uint64(100); offset <= 100+maxEarly; offset++ {
+					if err := follow(fifth, offset); err != nil {
+						t.Fatal(err)
+					}
+				}
+				So(follower.early, ShouldHaveLength, maxEarly)
+				So(follow(third, 2), ShouldBeNil)
+				So(follower.early, ShouldHaveLength, maxEarly)
+				So(read(follower, `SELECT a FROM t`), ShouldResemble, row3)
+			})
 			Convey("But not after a block that is refused", func() {
 				setHook(func() int { return 1 })
 				So(follow(third, 2), ShouldNotBeNil)

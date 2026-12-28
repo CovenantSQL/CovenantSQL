@@ -48,6 +48,10 @@ type State struct {
 	early map[uint64]earlyWrite
 }
 
+// maxEarly limits the memory that a follower uses if its storage refuses a write for a long time. It is more
+// than the writes of a minute, so usually the next block brings the one that the follower lacks before.
+const maxEarly = 1 << 16
+
 type earlyWrite struct {
 	req      *types.Request
 	isLeader bool
@@ -381,15 +385,20 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	}
 	s.Lock()
 	defer s.Unlock()
-	switch seq := s.Seq(); {
-	case isLeader && offset == seq:
+	seq := s.Seq()
+	if isLeader && offset == seq {
 		return s.write(context.Background(), req, isLeader)
-	case isLeader && offset < seq:
-		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
-	case offset >= seq: // else a block has brought it already
-		s.early[offset] = earlyWrite{req, isLeader}
-		err = s.writeEarly()
 	}
+	if isLeader && offset < seq {
+		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
+		return
+	}
+	// A block has brought a write before seq already, and brings a follower those over the limit. The leader
+	// must know all of them, because it must not give their offsets to others.
+	if offset == seq || offset > seq && (isLeader || len(s.early) < maxEarly) {
+		s.early[offset] = earlyWrite{req, isLeader}
+	}
+	err = s.writeEarly()
 	return
 }
 

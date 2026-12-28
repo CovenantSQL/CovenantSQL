@@ -233,9 +233,6 @@ func (r *Runtime) getPrepareLog(ctx context.Context, l *kt.Log) (lastCommitIndex
 }
 
 func (r *Runtime) doCommitCycle(req *commitReq) {
-	r.peersLock.RLock()
-	defer r.peersLock.RUnlock()
-
 	if r.role == proto.Leader {
 		defer trace.StartRegion(req.ctx, "commitCycle").End()
 		r.leaderDoCommit(req)

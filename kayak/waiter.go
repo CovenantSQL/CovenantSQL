@@ -60,9 +60,6 @@ func (i *waitItem) startFetch() {
 
 func (i *waitItem) run() {
 	// startFetch and apply and trigger pending
-	i.r.peersLock.RLock()
-	defer i.r.peersLock.RUnlock()
-
 	// check log existence
 	if l, err := i.r.wal.Get(i.index); err == nil {
 		i.set(l)

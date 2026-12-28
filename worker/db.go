@@ -203,10 +203,6 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 
 // UpdatePeers defines peers update query interface.
 func (db *Database) UpdatePeers(peers *proto.Peers) (err error) {
-	if err = db.kayakRuntime.UpdatePeers(peers); err != nil {
-		return
-	}
-
 	return db.chain.UpdatePeers(peers)
 }
 

@@ -377,7 +377,9 @@ func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 	if next < end {
 		err = fmt.Errorf("the write at offset %d is lost and in no block, the next one gets %d. Stop the miner, "+
 			"remove the storage.db3 files of the database, and start the miner again: it builds the database from "+
-			"the blocks and the Kayak logs, without the writes that are in neither", next, end)
+			"the blocks and the Kayak logs. Then stop the followers one after the other, remove the whole "+
+			"directory of the database there, and start them again: they may have writes that are in neither, "+
+			"and would skip the new ones that get their offsets", next, end)
 	}
 	return
 }

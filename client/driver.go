@@ -107,7 +107,7 @@ type ResourceMeta struct {
 	EncryptionKey          string                 `json:"encrypt-key,omitempty"`          // encryption key for database instance
 	UseEventualConsistency bool                   `json:"eventual-consistency,omitempty"` // use eventual consistency replication if enabled
 	ConsistencyLevel       float64                `json:"consistency-level,omitempty"`    // customized strong consistency level
-	IsolationLevel         int                    `json:"isolation-level,omitempty"`      // customized isolation level
+	IsolationLevel         int                    `json:"isolation-level,omitempty"`      // no effect, each write request is one transaction
 
 	GasPrice       uint64 `json:"gas-price"`       // customized gas price
 	AdvancePayment uint64 `json:"advance-payment"` // customized advance payment

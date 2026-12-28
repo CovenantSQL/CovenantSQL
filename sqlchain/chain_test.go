@@ -103,10 +103,23 @@ func TestIndexKey(t *testing.T) {
 	}
 }
 
-// fullStorage fails once to create a journal, when failAfter gets to 0.
+// fullStorage fails once to create a journal, when failAfter gets to 0, and to sync one while failSync is set.
 type fullStorage struct {
 	storage.Storage
 	failAfter int
+	failSync  bool
+}
+
+type journal struct {
+	storage.Writer
+	disk *fullStorage
+}
+
+func (j journal) Sync() error {
+	if j.disk.failSync {
+		return syscall.EIO
+	}
+	return j.Writer.Sync()
 }
 
 func (s *fullStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
@@ -116,7 +129,8 @@ func (s *fullStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
 			return nil, syscall.ENOSPC
 		}
 	}
-	return s.Storage.Create(fd)
+	w, err := s.Storage.Create(fd)
+	return journal{w, s}, err
 }
 
 func TestNewChainAfterFailedOpen(t *testing.T) {
@@ -307,6 +321,40 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 
 			chain = start(ctx)
 			produce(chain, first, write(chain, "INSERT INTO t VALUES (1)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should lose no write after LevelDB could not sync the removal of one", func() {
+			config.DataFile += "?_busy_timeout=1"
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			var err error
+			blkDB, err = leveldb.Open(disk, &leveldbConf)
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			disk.failSync = true
+			// This one needs the lock only for the sequence
+			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
+			So(err, ShouldWrap, syscall.EIO)
+			disk.failSync = false
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+			// The next start would not find this one
+			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1)"), true)
+			So(err, ShouldWrap, leveldb.ErrReadOnly)
+			So(chain.Stop(), ShouldBeNil)
+
+			So(blkDB.Close(), ShouldBeNil)
+			blkDB, err = leveldb.Open(disk, &leveldbConf)
+			So(err, ShouldBeNil)
+			chain = start(ctx)
+			produce(chain, first, write(chain, "INSERT INTO t VALUES (2)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should execute the writes that its state has lost", func() {

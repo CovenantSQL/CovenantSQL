@@ -335,9 +335,14 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func()
 		return
 	}
 	key := c.writeKey(resp.Header.LogOffset)
-	drop = func() error {
+	drop = func() (err error) {
 		// Without Sync, a power failure could bring it back instead of the next write with this offset
-		return blkDB.Delete(key, &opt.WriteOptions{Sync: true})
+		if err = blkDB.Delete(key, &opt.WriteOptions{Sync: true}); err != nil {
+			// The journal may have the removal, but LevelDB gives its sequence number to the next write too,
+			// and then skips that one at the next start
+			err = errors.Join(err, blkDB.SetReadOnly())
+		}
+		return
 	}
 	err = store(&leveldb.Batch{}, key, enc.Bytes())
 	return

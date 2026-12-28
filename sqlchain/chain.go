@@ -350,8 +350,8 @@ func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 		return
 	}
 	for _, w := range writes {
-		if offset := w.Response.LogOffset; offset <= next {
-			next = max(next, offset+uint64(len(w.Request.Payload.Queries)))
+		if w.Response.LogOffset == next {
+			next += uint64(len(w.Request.Payload.Queries))
 		}
 	}
 	if next < end {

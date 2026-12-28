@@ -25,6 +25,8 @@ var (
 	ErrMissingParent = errors.New("query missing parent")
 	// ErrInvalidOffset indicates that a write does not have the next offset.
 	ErrInvalidOffset = errors.New("invalid offset")
+	// ErrStorage indicates that this miner could not store a write, which others may have executed.
+	ErrStorage = errors.New("storage failed")
 	// ErrInvalidRequest indicates the query is invalid.
 	ErrInvalidRequest = errors.New("invalid request")
 	// ErrMuxServiceNotFound indicates that the multiplexing service endpoint is not found.

@@ -269,10 +269,12 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	}
 	for _, w := range writes {
 		if offset := w.Response.LogOffset; offset >= st.Seq() {
-			if _, err = st.WriteAt(w.Request, offset, false); err != nil {
-				err = fmt.Errorf("execute kept write %d: %w", offset, err)
+			_, werr := st.WriteAt(w.Request, offset, false)
+			if errors.Is(werr, x.ErrStorage) || errors.Is(werr, x.ErrInvalidOffset) {
+				err = fmt.Errorf("execute kept write %d: %w", offset, werr)
 				return
 			}
+			// Because of any other error, it was not committed before either
 		}
 	}
 
@@ -658,7 +660,7 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 	for ctx.Err() == nil {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
-			if !c.CaughtUp() {
+			if !c.caughtUp.Load() {
 				if _, err := c.writesForBlock(); err != nil {
 					c.logEntry().WithError(err).Error("cannot serve this database")
 				} else {
@@ -736,9 +738,9 @@ func (c *Chain) Start(caughtUp func()) {
 }
 
 // CaughtUp tells whether the turns that had begun when the sql-chain started are settled, and no write
-// is lost.
+// is lost or could not be stored since.
 func (c *Chain) CaughtUp() bool {
-	return c.caughtUp.Load()
+	return c.caughtUp.Load() && !c.st.Failed()
 }
 
 // Stop stops the main process of the sql-chain.

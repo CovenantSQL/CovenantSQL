@@ -19,9 +19,11 @@ package sqlchain
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path"
@@ -46,6 +48,7 @@ import (
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
+	x "github.com/CovenantSQL/CovenantSQL/xenomint"
 )
 
 var (
@@ -220,8 +223,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, write(chain, "INSERT INTO t VALUES (3)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("A write that was kept but not committed", func() {
-			// Its client got an error or no answer
+		Convey("A write that was kept but not committed before a kill should run at the next start", func() {
 			chain := start(ctx)
 			first := write(chain, "CREATE TABLE t (a INT)")
 			req := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
@@ -230,16 +232,56 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			}}}
 			So(chain.keepWrite(req, resp), ShouldBeNil)
 			produce(chain, first)
-			Convey("should give way to the next one", func() {
-				produce(chain, write(chain, "INSERT INTO t VALUES (2)"))
-			})
-			Convey("should run after a restart", func() {
-				So(chain.Stop(), ShouldBeNil)
-				chain = start(ctx)
-				last := write(chain, "INSERT INTO t VALUES (2)")
-				So(last.Response.LogOffset, ShouldEqual, 2)
-				produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
-			})
+			So(chain.Stop(), ShouldBeNil)
+			chain = start(ctx)
+			last := write(chain, "INSERT INTO t VALUES (2)")
+			So(last.Response.LogOffset, ShouldEqual, 2)
+			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that failed at the commit because of its queries should give way to the next one", func() {
+			config.DataFile += "?_foreign_keys=1"
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INTEGER PRIMARY KEY, b INT REFERENCES t DEFERRABLE INITIALLY DEFERRED)")
+			_, err := chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1, 2)"), true)
+			So(err, ShouldNotBeNil)
+			So(chain.Stop(), ShouldBeNil)
+			chain = start(ctx)
+			chain.st.CommitEx() // the request
+			produce(chain, first, write(chain, "INSERT INTO t VALUES (1, 1)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that failed at the commit because of the storage should run at the next start", func() {
+			config.DataFile += "?_busy_timeout=1"
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			stopClock(chain, 1)
+			chain.caughtUp.Store(true)
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			// This one needs the lock only for the sequence
+			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
+			So(err, ShouldWrap, x.ErrStorage)
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+
+			So(chain.CaughtUp(), ShouldBeFalse)
+			chain.runCurrentTurn()
+			So(chain.rt.getHead().Height, ShouldEqual, 0)
+			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1)"), true)
+			So(err, ShouldWrap, x.ErrStorage)
+			kept, err := chain.keptWrites(math.MaxUint64)
+			So(err, ShouldBeNil)
+			So(kept, ShouldHaveLength, 2)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			produce(chain, first, kept[1], write(chain, "INSERT INTO t VALUES (2)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should execute the writes that its state has lost", func() {

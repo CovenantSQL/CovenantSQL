@@ -123,8 +123,7 @@ func TestState(t *testing.T) {
 					buildQuery(`CREATE TABLE t1 (k INT, v TEXT, PRIMARY KEY(k))`),
 				})
 				_, _, err = st1.Query(req, true)
-				So(err, ShouldNotBeNil)
-				So(err.Error(), ShouldEqual, "sql: database is closed")
+				So(err, ShouldWrap, ErrStorage)
 			})
 		})
 		Convey("A zero time argument should be NULL at the producer and at a peer", func() {
@@ -1184,6 +1183,68 @@ func TestWriteRequest(t *testing.T) {
 		request := func(q string) *types.Request {
 			return buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
 		}
+		Convey("If the storage of a miner fails", func() {
+			st := open("failing?_busy_timeout=1")
+			write := func(q string, isLeader bool) error {
+				_, _, err := st.Query(request(q), isLeader)
+				return err
+			}
+			So(write(`CREATE TABLE t (a INTEGER PRIMARY KEY AUTOINCREMENT)`, true), ShouldBeNil)
+			// locked runs a write while another connection holds the lock of the database
+			locked := func(q string, isLeader bool) error {
+				conn, err := st.strg.Writer().Conn(ctx)
+				So(err, ShouldBeNil)
+				defer func() { _ = conn.Close() }()
+				_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+				So(err, ShouldBeNil)
+				err = write(q, isLeader)
+				_, rerr := conn.ExecContext(ctx, "ROLLBACK")
+				So(rerr, ShouldBeNil)
+				return err
+			}
+			failed := func() int {
+				reqs, _ := st.CommitEx()
+				return len(reqs)
+			}
+			const insert = `INSERT INTO t VALUES (1)`
+			for _, c := range []struct {
+				step string
+				fail func(isLeader bool) error
+			}{
+				{"execution", func(isLeader bool) error { return locked(insert, isLeader) }},
+				// This one needs the lock only for the sequence
+				{"commit", func(isLeader bool) error { return locked(`SELECT 1`, isLeader) }},
+				{"keep", func(isLeader bool) error {
+					defer func(keep func(*types.Request, *types.Response) error) { st.keep = keep }(st.keep)
+					st.keep = func(*types.Request, *types.Response) error { return errors.New("no space") }
+					return write(insert, isLeader)
+				}},
+			} {
+				Convey("At the "+c.step+", the leader should give the offset to no other write", func() {
+					So(c.fail(true), ShouldWrap, ErrStorage)
+					So(st.Failed(), ShouldBeTrue)
+					So(write(insert, true), ShouldWrap, ErrStorage)
+					So(st.Seq(), ShouldEqual, 1)
+					So(failed(), ShouldEqual, 0) // the write can still get into a block
+				})
+				if c.step == "keep" {
+					continue
+				}
+				Convey("At the "+c.step+", a follower should get the write from a block", func() {
+					So(c.fail(false), ShouldWrap, ErrStorage)
+					So(st.ReplayBlock(blockOf(request(insert), 1)), ShouldBeNil)
+					So(failed(), ShouldEqual, 0)
+				})
+			}
+			Convey("A table without a free key should not count as a full disk", func() {
+				So(write(`INSERT INTO t VALUES (9223372036854775807)`, true), ShouldBeNil)
+				var err sqlite3.Error
+				So(errors.As(write(`INSERT INTO t VALUES (NULL)`, true), &err), ShouldBeTrue)
+				So(err.Code, ShouldEqual, sqlite3.ErrFull)
+				So(failed(), ShouldEqual, 1)
+				So(write(insert, true), ShouldBeNil)
+			})
+		})
 		Convey("Reads should finish while tables are created", func() {
 			var (
 				readErrs = make(chan error, 4)

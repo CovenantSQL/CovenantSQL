@@ -332,8 +332,8 @@ func (s *State) write(
 		_ = tx.Rollback()
 	}()
 	if affectedRows, lastInsertID, err = execute(ctx, conn, tx, req); err != nil {
-		// Only here: a write that comes from the leader has not failed there, and a failure of the storage is
-		// not one of the request
+		// Only here: a write that comes from the leader has not failed there, and one that cannot be kept or
+		// committed has not failed by itself
 		if isLeader {
 			s.pool.setFailed(req)
 		}
@@ -403,7 +403,7 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	s.early = append(s.early, earlyWrite{offset, req, isLeader})
 	// The leader needs all of them, because it must not give their offsets to others
 	if !isLeader && len(s.early) > maxEarly {
-		s.early = s.early[1:]
+		s.dropEarly()
 	}
 	err = s.writeEarly()
 	return
@@ -424,9 +424,15 @@ func (s *State) writeEarly() (err error) {
 				return
 			}
 		}
-		s.early = s.early[1:]
+		s.dropEarly()
 	}
 	return
+}
+
+// dropEarly drops the first early write. The array behind the list must not keep it in memory.
+func (s *State) dropEarly() {
+	s.early[0] = earlyWrite{}
+	s.early = s.early[1:]
 }
 
 // ReplayBlock replays the writes of block and skips those that this miner has already executed.

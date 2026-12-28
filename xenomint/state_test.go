@@ -1229,8 +1229,10 @@ func TestWriteRequest(t *testing.T) {
 				So(follow(fourth, 3), ShouldBeNil)
 				So(follow(fifth, 4), ShouldBeNil)
 				So(read(follower, `SELECT a FROM t`), ShouldResemble, row1)
+				early := follower.early
 				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
 				done()
+				So(early, ShouldResemble, []earlyWrite{{}, {}}) // not kept in memory
 			})
 			Convey("If a block brings some that came too early as well", func() {
 				So(follow(fourth, 3), ShouldBeNil)

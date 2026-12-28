@@ -1152,6 +1152,12 @@ func TestWriteRequest(t *testing.T) {
 			So(write(canceled, `INSERT INTO t VALUES (2)`), ShouldWrap, context.Canceled)
 			unchanged()
 		})
+		Convey("A request that is canceled while it runs should change nothing", func() {
+			short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			So(write(short, `INSERT INTO t VALUES (2)`, `INSERT INTO t VALUES (sleep(200000000))`), ShouldWrap, context.DeadlineExceeded)
+			unchanged()
+		})
 		Convey("A request whose transaction cannot be committed should change nothing", func() {
 			setHook := func(hook func() int) {
 				for _, st := range []*State{leader, follower} {

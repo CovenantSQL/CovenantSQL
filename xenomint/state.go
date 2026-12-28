@@ -250,7 +250,8 @@ func (s *State) executeRequest(
 	defer func() {
 		_ = conn.Close()
 	}()
-	tx, err := conn.BeginTx(ctx, nil)
+	// ctx only cancels the queries. If it canceled the transaction too, that would close conn at any time.
+	tx, err := conn.BeginTx(context.Background(), nil)
 	if err != nil {
 		return
 	}

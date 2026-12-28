@@ -116,7 +116,7 @@ CQL 支持两种共识算法：
 #### 注释：
 - <a name="bft-raft">BFT-Raft</a>: 在一个 CQL leader 离线的情况下，有两种可能的选择：等待 leader 上线，以保证数据的完整性，或者提拔 follwers 以保证服务可用性；目前是需要一定的人工介入来进行策略选择，这部分仍在迭代中，欢迎任何建议。
 
-- <a name="transaction">事务 (Transaction)</a>: 说到 `ACID`，CQL 具有完整的 "一致性，隔离性，持久化" 和特定的 `Atomicity` 支持。即使在强一致性的模式下，CQL 事务只支持在 leader 节点上执行。如果你想要并发执行事务："读取 `v`, `v++`, 写回 `v` ", 仅有的办法是："从 leader 读取 `v` , `v++`, 从 leader 写回 `v`"
+- <a name="transaction">事务 (Transaction)</a>: 每个写请求在每个 miner 上都作为一个事务执行。Go 客户端在提交 `sql.Tx` 时，把其中的写操作作为一个请求发送；`sql.Tx` 中不能读取数据。如果要原子地读取并修改一个值，请使用一条语句，例如 `UPDATE t SET v = v + 1`。包含 `BEGIN`、`COMMIT` 或 `ROLLBACK` 的查询会被拒绝。
 
 
 ## Demos

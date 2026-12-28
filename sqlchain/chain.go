@@ -62,6 +62,8 @@ var (
 
 	leveldbConf = opt.Options{
 		Compression: opt.SnappyCompression,
+		// If the disk is full, such a transaction never gives back the lock that all writes need
+		DisableLargeBatchTransaction: true,
 	}
 	leveldbLock sync.Mutex
 	blkDB       *leveldb.DB
@@ -344,9 +346,19 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func()
 		// Without Sync, a power failure could bring it back instead of the next write with this offset
 		return blkDB.Delete(key, &opt.WriteOptions{Sync: true})
 	}
-	if err = blkDB.Put(key, enc.Bytes(), nil); err != nil {
-		// LevelDB may have stored it before the error
-		err = errors.Join(err, drop())
+	err = store(&leveldb.Batch{}, key, enc.Bytes())
+	return
+}
+
+// store writes batch and value at key. LevelDB may need a new file after it has stored them. If it cannot
+// create that one, it returns an error, which must not count, because the next start finds what is stored.
+func store(batch *leveldb.Batch, key, value []byte) (err error) {
+	batch.Put(key, value)
+	if err = blkDB.Write(batch, nil); err != nil {
+		if stored, getErr := blkDB.Get(key, nil); getErr == nil && bytes.Equal(stored, value) {
+			log.WithError(err).Warning("stored, but the next write may fail")
+			err = nil
+		}
 	}
 	return
 }
@@ -415,7 +427,6 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 
 	// Put block, which takes the place of the kept writes that it has
 	batch := &leveldb.Batch{}
-	batch.Put(blockKey, encBlock.Bytes())
 	if b.Producer() == c.rt.getServer() {
 		for _, q := range b.QueryTxs {
 			if q.Request.Header.QueryType == types.WriteQuery {
@@ -423,7 +434,7 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 			}
 		}
 	}
-	if err = blkDB.Write(batch, nil); err != nil {
+	if err = store(batch, blockKey, encBlock.Bytes()); err != nil {
 		err = fmt.Errorf("put %s: %w", string(node.indexKey()), err)
 		return
 	}

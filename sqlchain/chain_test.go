@@ -257,22 +257,34 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("A write that LevelDB stored with an error should not run at the next start", func() {
+		Convey("It should go on after LevelDB could not create a file", func() {
 			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			conf := leveldbConf
+			conf.WriteBuffer = 4 * opt.KiB
 			var err error
-			blkDB, err = leveldb.Open(disk, &opt.Options{WriteBuffer: 4 * opt.KiB})
+			blkDB, err = leveldb.Open(disk, &conf)
 			So(err, ShouldBeNil)
 			chain := start(ctx)
 			first := write(chain, "CREATE TABLE t (a TEXT)")
 			// It is larger than the buffer, so LevelDB creates a journal before it, and another one after it
-			disk.failAfter = 2
-			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES ('"+strings.Repeat("a", 8*opt.KiB)+"')"), true)
+			insert := "INSERT INTO t VALUES ('" + strings.Repeat("a", 8*opt.KiB) + "')"
+			disk.failAfter = 1
+			_, err = chain.Query(request(types.WriteQuery, insert), true)
 			So(err, ShouldWrap, syscall.ENOSPC)
+			disk.failAfter = 2
+			large := write(chain, insert)
+			So(disk.failAfter, ShouldEqual, 0)
 			So(chain.Stop(), ShouldBeNil)
 
 			chain = start(ctx)
-			So(chain.Seq(), ShouldEqual, 1)
-			produce(chain, first, write(chain, "INSERT INTO t VALUES ('b')"))
+			disk.failAfter = 2
+			produce(chain, first, large)
+			So(disk.failAfter, ShouldEqual, 0)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			So(chain.rt.getHead().Height, ShouldEqual, 1)
+			produce(chain, write(chain, "INSERT INTO t VALUES ('b')"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("A write that failed at the commit should not run at the next start", func() {

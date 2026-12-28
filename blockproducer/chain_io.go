@@ -176,6 +176,7 @@ func (c *Chain) queryAccountSQLChainProfiles(account proto.AccountAddress) (prof
 			dbs = append(dbs, proto.DatabaseID(id))
 		}
 
+		err = rows.Err()
 		return
 	}()
 

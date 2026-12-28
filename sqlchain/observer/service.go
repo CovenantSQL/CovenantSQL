@@ -168,6 +168,9 @@ func NewService() (service *Service, err error) {
 		service.subscription.Store(dbID, newSubscribeWorker(dbID, count, service))
 	}
 
+	if err = rows.Err(); err != nil {
+		err = fmt.Errorf("read subscriptions failed: %w", err)
+	}
 	return
 }
 

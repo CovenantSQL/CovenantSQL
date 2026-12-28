@@ -456,6 +456,7 @@ func loadTxPool(st xi.Storage) (txPool map[hash.Hash]pi.Transaction, err error) 
 	}
 
 	txPool = pool
+	err = rows.Err()
 	return
 }
 
@@ -554,6 +555,9 @@ func loadBlocks(
 		}
 		headsIndex[bh] = bn
 	}
+	if err = rows.Err(); err != nil {
+		return
+	}
 
 	if lastIrre, ok = index[irreHash]; !ok {
 		err = fmt.Errorf("irreversible block %s not found: %w", ph.Short(4), ErrParentNotFound)
@@ -594,6 +598,7 @@ func loadAndCacheAccounts(st xi.Storage, view *metaState) (err error) {
 		view.readonly.accounts[proto.AccountAddress(addr)] = dec
 	}
 
+	err = rows.Err()
 	return
 }
 
@@ -620,6 +625,7 @@ func loadAndCacheShardChainProfiles(st xi.Storage, view *metaState) (err error) 
 		view.readonly.databases[proto.DatabaseID(id)] = dec
 	}
 
+	err = rows.Err()
 	return
 }
 
@@ -650,6 +656,7 @@ func loadAndCacheProviders(st xi.Storage, view *metaState) (err error) {
 		view.readonly.provider[proto.AccountAddress(addr)] = dec
 	}
 
+	err = rows.Err()
 	return
 }
 

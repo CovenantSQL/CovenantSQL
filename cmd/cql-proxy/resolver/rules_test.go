@@ -19,6 +19,7 @@ package resolver
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 
 	. "github.com/smartystreets/goconvey/convey"
@@ -77,9 +78,11 @@ func TestEnforceRules(t *testing.T) {
 		name, rules, uid string
 		added            object
 	}{
-		{"no rules", `{}`, "", object{}},
 		{"denied state", `{"s:anonymous": null}`, "", nil},
-		{"denied other state", `{"s:anonymous": null}`, "1", object{}},
+		{"denied other state", `{"s:anonymous": null}`, "1", nil},
+		{"allowed other state", `{"s:anonymous": {}}`, "1", nil},
+		{"allowed group of others", `{"g:c": {}}`, "1", nil},
+		{"allowed other user", `{"u:2": {}}`, "1", nil},
 		{"denied group", `{"s:logged_in": {}, "g:a": null}`, "1", nil},
 		{"denied group of others", `{"g:c": null, "default": {"d": "default"}}`, "1", object{"d": "default"}},
 		{"denied user", `{"s:logged_in": {}, "u:1": null}`, "1", nil},
@@ -108,6 +111,35 @@ func TestEnforceRules(t *testing.T) {
 		{"variable name without $", `{"default": {"owner": "user_id"}}`,
 			"", object{"owner": "user_id"}},
 		{"empty string", `{"default": {"owner": ""}}`, "", object{"owner": ""}},
+	}
+
+	// What the rules of a table do not mention is refused, but a table without any is open.
+	for _, c := range []struct {
+		rules   string
+		allowed []string
+	}{
+		{`null`, []string{"count", "find", "insert", "remove", "update.filter", "update.update"}},
+		{`{"find": {}, "update": {}}`, []string{"count", "find", "insert", "remove", "update.filter", "update.update"}},
+		{`{"find": {"default": {}}}`, []string{"find", "update.update"}},
+		{`{"insert": {"default": {}}, "count": {"default": {}}}`, []string{"count", "insert", "update.update"}},
+		{`{"remove": {"default": {}}}`, []string{"remove", "update.update"}},
+		// an update needs both, and the filter alone allows it
+		{`{"update": {"filter": {"default": {}}}}`, []string{"update.filter", "update.update"}},
+		{`{"update": {"update": {"default": {}}}}`, []string{"update.update"}},
+		{`{"find": {"default": null}}`, []string{"update.update"}},
+	} {
+		Convey("allowed by "+c.rules, t, func() {
+			r, err := CompileRules(json.RawMessage(c.rules), nil)
+			So(err, ShouldBeNil)
+			var allowed []string
+			for query, enforce := range enforcers {
+				if _, err = enforce(r, "", UserStateAnonymous, nil); err == nil {
+					allowed = append(allowed, query)
+				}
+			}
+			slices.Sort(allowed)
+			So(allowed, ShouldResemble, c.allowed)
+		})
 	}
 
 	for query, enforce := range enforcers {

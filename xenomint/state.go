@@ -323,14 +323,14 @@ func (s *State) write(
 }
 
 // WriteAt executes a write request that got its offset before, which must be the next one.
-func (s *State) WriteAt(req *types.Request, offset uint64) (err error) {
+func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
 	s.Lock()
 	defer s.Unlock()
 	if seq := s.Seq(); offset != seq {
-		return fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
+		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
+		return
 	}
-	_, err = s.write(context.Background(), req, false)
-	return
+	return s.write(context.Background(), req, isLeader)
 }
 
 // ReplayBlock replays the writes of block and skips those that this miner has already executed.

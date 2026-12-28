@@ -81,9 +81,14 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 		return
 	}
 
+	offset, err := r.commitOffset(commitLog)
+	if err != nil {
+		res.Set(&commitResult{err: err})
+		return
+	}
+
 	// decode prepare log
 	var logReq interface{}
-	var err error
 	if logReq, err = r.doDecodePayload(ctx, prepareLog.Data); err != nil {
 		res.Set(&commitResult{err: fmt.Errorf("decode log payload failed: %w", err)})
 		return
@@ -96,6 +101,7 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 		data:       logReq,
 		index:      prepareLog.Index,
 		lastCommit: lastCommit,
+		offset:     offset,
 		result:     res,
 		log:        commitLog,
 		tm:         tm,
@@ -138,12 +144,14 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 	var (
 		l       *kt.Log
 		logData []byte
+		offset  = r.sh.Seq()
 		cr      = &commitResult{}
 		err     error
 	)
 
 	logData = append(logData, r.uint64ToBytes(req.index)...)
 	logData = append(logData, r.uint64ToBytes(atomic.LoadUint64(&r.lastCommit))...)
+	logData = append(logData, r.uint64ToBytes(offset)...)
 
 	if l, err = r.newLog(req.ctx, kt.LogCommit, logData); err != nil {
 		// serve error, leader could not write log
@@ -153,7 +161,7 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 	req.tm.Add("write_wal")
 
 	// not wrapping underlying handler commit error
-	cr.result, err = r.doCommit(req.ctx, req.data, true)
+	cr.result, err = r.doCommit(req.ctx, req.data, offset, true)
 
 	req.tm.Add("db_write")
 
@@ -210,8 +218,9 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 
 	req.tm.Add("write_wal")
 
-	// do commit, not wrapping underlying handler commit error
-	_, storageErr := r.doCommit(req.ctx, req.data, false)
+	// do commit, not wrapping underlying handler commit error. It fails if a block has brought the
+	// request already, or if the block has yet to bring one before it.
+	_, storageErr := r.doCommit(req.ctx, req.data, req.offset, false)
 
 	req.tm.Add("db_write")
 
@@ -253,6 +262,15 @@ func (r *Runtime) getPrepareLog(ctx context.Context, l *kt.Log) (lastCommitIndex
 	}
 
 	return
+}
+
+// commitOffset returns the offset of the request in a commit log.
+func (r *Runtime) commitOffset(l *kt.Log) (offset uint64, err error) {
+	if len(l.Data) < 24 {
+		err = fmt.Errorf("commit log does not contain an offset: %w", kt.ErrInvalidLog)
+		return
+	}
+	return r.bytesToUint64(l.Data[16:])
 }
 
 func (r *Runtime) doCommitCycle(req *commitReq) {

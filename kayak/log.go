@@ -20,10 +20,11 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"runtime/trace"
 
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
+	"github.com/CovenantSQL/CovenantSQL/proto"
+	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
 func (r *Runtime) newLog(ctx context.Context, logType kt.LogType, data []byte) (l *kt.Log, err error) {
@@ -58,6 +59,27 @@ func (r *Runtime) writeWAL(ctx context.Context, l *kt.Log) (err error) {
 		err = fmt.Errorf("write follower log failed: %w", err)
 	}
 
+	return
+}
+
+// finishCommit executes the request of a commit log if this node stopped after it had written the log
+// and before it had executed the request.
+func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
+	var (
+		ctx    = context.Background()
+		offset uint64
+		req    interface{}
+	)
+	if offset, err = r.commitOffset(l); err != nil || offset < r.sh.Seq() {
+		return
+	}
+	if req, err = r.doDecodePayload(ctx, prepareLog.Data); err != nil {
+		return
+	}
+	if _, commitErr := r.doCommit(ctx, req, offset, r.role == proto.Leader); commitErr != nil {
+		// It may have failed before as well, and then the next request has the same offset
+		log.WithField("i", l.Index).WithError(commitErr).Warning("request in wal failed")
+	}
 	return
 }
 
@@ -98,6 +120,9 @@ func (r *Runtime) readLogs() (err error) {
 			r.lastCommit = l.Index
 			// resolve previous prepared
 			delete(r.pendingPrepares, prepareLog.Index)
+			if err = r.finishCommit(l, prepareLog); err != nil {
+				return
+			}
 		case kt.LogRollback:
 			var prepareLog *kt.Log
 			if _, prepareLog, err = r.getPrepareLog(context.Background(), l); err != nil {

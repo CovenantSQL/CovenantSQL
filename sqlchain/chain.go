@@ -267,7 +267,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	}
 	for _, w := range writes {
 		if offset := w.Response.LogOffset; offset >= st.Seq() {
-			if err = st.WriteAt(w.Request, offset); err != nil {
+			if _, err = st.WriteAt(w.Request, offset, false); err != nil {
 				err = fmt.Errorf("execute kept write %d: %w", offset, err)
 				return
 			}
@@ -682,6 +682,8 @@ func (c *Chain) bill(h int32) {
 // Start starts the main process of the sql-chain. It calls caughtUp once all turns that have begun are
 // settled, and waits a tick at most for that, because a peer may not answer.
 func (c *Chain) Start(caughtUp func()) {
+	// Kayak may have executed failed requests again, which can be in a block already
+	c.st.CommitEx()
 	c.rt.startService(c)
 	done := make(chan struct{})
 	c.rt.goFunc(func(ctx context.Context) {
@@ -903,6 +905,18 @@ func (c *Chain) Query(
 	// Block producing must not depend on the caller receiving or indexing the response.
 	tracker.UpdateResp(resp)
 	return
+}
+
+// Seq returns the offset of the next write.
+func (c *Chain) Seq() uint64 {
+	return c.st.Seq()
+}
+
+// WriteAt executes a write that has its offset from the leader. It fails at any other offset, and it
+// cannot be canceled.
+func (c *Chain) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
+	c.expVars.Get(mwMinerChainRequestsCount).(mw.Metric).Add(1)
+	return c.st.WriteAt(req, offset, isLeader)
 }
 
 func (c *Chain) completeResponse(resp *types.Response) (err error) {

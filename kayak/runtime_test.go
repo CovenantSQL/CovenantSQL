@@ -28,6 +28,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,6 +62,7 @@ func RandStringRunes(n int) string {
 type sqliteStorage struct {
 	st  *storage.Storage
 	dsn string
+	seq uint64
 }
 
 type queryStructure struct {
@@ -104,7 +106,15 @@ func (s *sqliteStorage) Check(data interface{}) (err error) {
 	return nil
 }
 
-func (s *sqliteStorage) Commit(data interface{}, isLeader bool) (result interface{}, err error) {
+func (s *sqliteStorage) Seq() uint64 {
+	return atomic.LoadUint64(&s.seq)
+}
+
+func (s *sqliteStorage) Commit(data interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
+	if offset != s.Seq() {
+		err = errors.New("invalid offset")
+		return
+	}
 	var d *queryStructure
 	var ok bool
 	if d, ok = data.(*queryStructure); !ok {
@@ -112,7 +122,9 @@ func (s *sqliteStorage) Commit(data interface{}, isLeader bool) (result interfac
 		return
 	}
 
-	result, err = s.st.Exec(context.Background(), d.Queries)
+	if result, err = s.st.Exec(context.Background(), d.Queries); err == nil {
+		atomic.AddUint64(&s.seq, 1)
+	}
 
 	return
 }
@@ -126,6 +138,30 @@ func (s *sqliteStorage) Close() {
 	if s.st != nil {
 		s.st.Close()
 	}
+}
+
+// recorder records the requests that it executes. It fails those that start with "bad".
+type recorder struct {
+	kt.Handler
+	seq      uint64
+	requests []string
+}
+
+func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
+	return string(data), nil
+}
+
+func (r *recorder) Seq() uint64 {
+	return r.seq
+}
+
+func (r *recorder) Commit(req interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
+	r.requests = append(r.requests, fmt.Sprint(req, " at ", offset, ", leader ", isLeader))
+	if strings.HasPrefix(req.(string), "bad") {
+		return nil, errors.New("bad request")
+	}
+	r.seq++
+	return
 }
 
 type fakeMux struct {
@@ -496,7 +532,7 @@ func TestRuntime(t *testing.T) {
 			Data: []byte("happy1"),
 		})
 		So(err, ShouldBeNil)
-		data := make([]byte, 16)
+		data := make([]byte, 24)
 		binary.BigEndian.PutUint64(data, 0) // prepare log index
 		binary.BigEndian.PutUint64(data, 0) // last commit index
 		err = w.Write(&kt.Log{
@@ -539,7 +575,7 @@ func TestRuntime(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		cfg := &kt.RuntimeConfig{
-			Handler:          nil,
+			Handler:          &recorder{seq: 1},
 			PrepareThreshold: 1.0,
 			CommitThreshold:  1.0,
 			PrepareTimeout:   time.Second,
@@ -560,7 +596,7 @@ func TestRuntime(t *testing.T) {
 		So(rt.Shutdown(), ShouldBeNil)
 		So(func() { rt.Shutdown() }, ShouldNotPanic)
 	})
-	Convey("test log loading checks the last commit of each commit", t, func() {
+	Convey("test log loading checks each commit", t, func() {
 		node1 := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
 		peers := &proto.Peers{
 			PeersHeader: proto.PeersHeader{
@@ -573,24 +609,30 @@ func TestRuntime(t *testing.T) {
 		So(peers.Sign(privKey), ShouldBeNil)
 
 		producer := proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
-		commitData := func(prepareIndex, lastCommit uint64) []byte {
-			data := make([]byte, 16)
-			binary.BigEndian.PutUint64(data, prepareIndex)
-			binary.BigEndian.PutUint64(data[8:], lastCommit)
-			return data
+		commitData := func(numbers ...uint64) (data []byte) {
+			for _, n := range numbers {
+				data = binary.BigEndian.AppendUint64(data, n)
+			}
+			return
 		}
-		// load replays a WAL whose second commit names lastCommit as the previous one.
-		load := func(lastCommit uint64) error {
+		type request struct {
+			payload string
+			// commit has the index of the prepare log, that of the last commit log, and the offset
+			commit []uint64
+		}
+		// load replays a WAL with a prepare and a commit log for each request.
+		load := func(handler kt.Handler, requests ...request) error {
 			dir := filepath.Join(t.TempDir(), "wal.db")
 			w, err := kl.NewLevelDBWal(dir)
 			So(err, ShouldBeNil)
-			for _, l := range []*kt.Log{
-				{LogHeader: kt.LogHeader{Index: 0, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy1")},
-				{LogHeader: kt.LogHeader{Index: 1, Type: kt.LogCommit, Producer: producer}, Data: commitData(0, 0)},
-				{LogHeader: kt.LogHeader{Index: 2, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy2")},
-				{LogHeader: kt.LogHeader{Index: 3, Type: kt.LogCommit, Producer: producer}, Data: commitData(2, lastCommit)},
-			} {
-				So(w.Write(l), ShouldBeNil)
+			for i, r := range requests {
+				index := uint64(i) * 2
+				So(w.Write(&kt.Log{
+					LogHeader: kt.LogHeader{Index: index, Type: kt.LogPrepare, Producer: producer}, Data: []byte(r.payload),
+				}), ShouldBeNil)
+				So(w.Write(&kt.Log{
+					LogHeader: kt.LogHeader{Index: index + 1, Type: kt.LogCommit, Producer: producer}, Data: commitData(r.commit...),
+				}), ShouldBeNil)
 			}
 			w.Close()
 
@@ -598,6 +640,7 @@ func TestRuntime(t *testing.T) {
 			So(err, ShouldBeNil)
 			defer w.Close()
 			_, err = kayak.NewRuntime(&kt.RuntimeConfig{
+				Handler:          handler,
 				PrepareThreshold: 1.0,
 				CommitThreshold:  1.0,
 				PrepareTimeout:   time.Second,
@@ -612,8 +655,20 @@ func TestRuntime(t *testing.T) {
 			return err
 		}
 
-		So(load(1), ShouldBeNil)
-		So(load(0), ShouldWrap, kt.ErrInvalidLog)
+		done := &recorder{seq: 2}
+		So(load(done, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 1, 1}}), ShouldBeNil)
+		So(done.requests, ShouldBeEmpty)
+		// The last commit is wrong, and the offset is missing
+		So(load(done, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 0, 1}}), ShouldWrap, kt.ErrInvalidLog)
+		So(load(done, request{"a", []uint64{0, 0}}), ShouldWrap, kt.ErrInvalidLog)
+
+		// The node stopped before it executed the last requests
+		behind := &recorder{seq: 1}
+		So(load(behind, request{"a", []uint64{0, 0, 0}}, request{"bad b", []uint64{2, 1, 1}},
+			request{"c", []uint64{4, 3, 1}}, request{"d", []uint64{6, 5, 2}}), ShouldBeNil)
+		So(behind.requests, ShouldResemble, []string{
+			"bad b at 1, leader true", "c at 1, leader true", "d at 2, leader true",
+		})
 	})
 }
 

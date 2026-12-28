@@ -111,6 +111,7 @@ type commitReq struct {
 	data       interface{}
 	index      uint64
 	lastCommit uint64
+	offset     uint64
 	log        *kt.Log
 	result     *commitFuture
 	tm         *timer.Timer

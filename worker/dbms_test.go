@@ -74,8 +74,7 @@ func TestDBMS(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// init
-		err = dbms.Init()
-		So(err, ShouldBeNil)
+		dbms.Init()
 		dbms.busService.Stop()
 
 		// add database
@@ -620,15 +619,13 @@ func TestDBMS(t *testing.T) {
 				So(err, ShouldBeNil)
 
 				// shutdown
-				err = dbms.Shutdown()
-				So(err, ShouldBeNil)
+				dbms.Shutdown()
 			})
 		})
 
 		Reset(func() {
 			// shutdown
-			err = dbms.Shutdown()
-			So(err, ShouldBeNil)
+			dbms.Shutdown()
 
 			// cleanup
 			os.RemoveAll(rootDir)
@@ -710,23 +707,26 @@ func TestSyncDatabases(t *testing.T) {
 		start := func() {
 			dbms, err = NewDBMS(&DBMSConfig{
 				RootDir:          rootDir,
-				Server:           server,
+				Server:           rpc.NewServer(),
 				MaxReqTimeGap:    time.Minute,
 				OnCreateDatabase: func() { created <- struct{}{} },
 			})
 			So(err, ShouldBeNil)
-			So(dbms.Init(), ShouldBeNil)
+			dbms.Init()
 		}
 		var seqNo uint64
-		query := func(pattern string) error {
+		send := func(queryType types.QueryType, patterns ...string) (*types.Response, error) {
 			seqNo++
-			req, err := buildQueryWithDatabaseID(types.ReadQuery, 1, seqNo, dbID, []string{pattern})
+			req, err := buildQueryWithDatabaseID(queryType, 1, seqNo, dbID, patterns)
 			So(err, ShouldBeNil)
-			_, err = dbms.Query(req)
+			return dbms.Query(req)
+		}
+		query := func(pattern string) error {
+			_, err := send(types.ReadQuery, pattern)
 			return err
 		}
 		Reset(func() {
-			So(dbms.Shutdown(), ShouldBeNil)
+			dbms.Shutdown()
 			cleanup()
 		})
 
@@ -755,6 +755,25 @@ func TestSyncDatabases(t *testing.T) {
 			So(query("SELECT 1"), ShouldBeNil)
 			bp.update(2, nil, profile(0))
 			So(created, ShouldBeEmpty)
+		})
+
+		Convey("It should start when the first request fails and open its databases later", func() {
+			bp.set(2, nil, profile(0))
+			start()
+			_, err := send(types.WriteQuery, "CREATE TABLE kept (v INT)", "INSERT INTO kept VALUES (7)")
+			So(err, ShouldBeNil)
+			dbms.Shutdown()
+
+			bp.set(2, errors.New("unavailable"))
+			start()
+			So(query("SELECT 1"), ShouldNotBeNil)
+			bp.set(2, nil, profile(0))
+			for i := 0; i < 100 && query("SELECT 1") != nil; i++ {
+				time.Sleep(50 * time.Millisecond)
+			}
+			resp, err := send(types.ReadQuery, "SELECT v FROM kept")
+			So(err, ShouldBeNil)
+			So(resp.Payload.Rows, ShouldResemble, []types.ResponseRow{{Values: []interface{}{int64(7)}}})
 		})
 
 		Convey("It should keep the data of a database that cannot be opened and try it again", func() {

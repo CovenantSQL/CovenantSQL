@@ -126,9 +126,7 @@ func startTestService() (stopTestService func(), tempDir string, err error) {
 	}
 
 	// init
-	if err = dbms.Init(); err != nil {
-		return
-	}
+	dbms.Init()
 
 	// add database
 	var req *types.UpdateService

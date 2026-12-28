@@ -1157,6 +1157,10 @@ func TestWriteRequest(t *testing.T) {
 				unchanged()
 			})
 		}
+		Convey("A request without queries should be refused", func() {
+			So(write(ctx), ShouldEqual, ErrInvalidRequest)
+			unchanged()
+		})
 		Convey("A canceled request should change nothing", func() {
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()

@@ -290,6 +290,11 @@ func (s *State) write(
 		drop = func() error { return nil }
 	)
 
+	if len(req.Payload.Queries) == 0 {
+		err = ErrInvalidRequest // it would have no offset of its own, so no block could have it
+		return
+	}
+
 	defer func() {
 		var fields = log.Fields{}
 		fields["lastSeq"] = lastSeq

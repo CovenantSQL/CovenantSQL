@@ -237,6 +237,13 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		if nid, ok := block.CalcNextID(); ok && nid > id {
 			id = nid
 		}
+		// After a power failure, the state may lack the writes of the last blocks
+		if id > strg.Seq() {
+			if err = st.ReplayBlock(block); err != nil {
+				err = fmt.Errorf("replay stored block %s: %w", block.BlockHash(), err)
+				return
+			}
+		}
 
 		// do not cache block in memory in reloading
 		last = newBlockNodeEx(

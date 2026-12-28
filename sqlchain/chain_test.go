@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"path"
 	"sync"
 	"syscall"
@@ -194,6 +195,25 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			chain.rt.SetNextTurn(last.height + 1)
 			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
 			So(write(chain, "INSERT INTO t VALUES (1)"), ShouldEqual, 1)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should replay the stored blocks whose writes its state has lost", func() {
+			chain := start(config.Server)
+			for i := 0; i < 3; i++ {
+				So(write(chain, fmt.Sprintf("CREATE TABLE t%d (a INT)", i)), ShouldEqual, i)
+				So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(i+1)*testPeriod)), ShouldBeNil)
+				if i == 0 {
+					So(chain.Stop(), ShouldBeNil)
+					data, err := os.ReadFile(prefix)
+					So(err, ShouldBeNil)
+					So(os.WriteFile(prefix+"-old", data, 0600), ShouldBeNil)
+					chain = start(config.Server)
+				}
+			}
+			So(chain.Stop(), ShouldBeNil)
+			config.DataFile = prefix + "-old"
+			chain = start(other)
+			So(write(chain, "INSERT INTO t2 VALUES (1)"), ShouldEqual, 3)
 			So(chain.Stop(), ShouldBeNil)
 		})
 	})

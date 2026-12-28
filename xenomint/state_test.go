@@ -1137,6 +1137,7 @@ func TestWriteRequest(t *testing.T) {
 			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT FAIL)`, `INSERT INTO u VALUES (1), (1)`},
 			{`CREATE TABLE u (a INT UNIQUE ON CONFLICT ROLLBACK)`, `INSERT INTO u VALUES (1), (1)`},
 			{`CREATE TABLE u (a INT)`, `INSERT INTO t VALUES (1)`},
+			{`INSERT INTO t(rowid, a) VALUES (9223372036854775807, 2)`, `INSERT INTO t VALUES (4)`}, // no random rowid
 			{`BEGIN`, `INSERT INTO t VALUES (2)`},
 			{`INSERT INTO t VALUES (2)`, `COMMIT`},
 			{`ROLLBACK`},
@@ -1302,12 +1303,6 @@ func TestWriteRequest(t *testing.T) {
 				}
 			})
 		}
-		Convey("An insert should fail instead of getting a random rowid", func() {
-			So(write(ctx, `INSERT INTO t(rowid, a) VALUES (9223372036854775807, 3)`), ShouldBeNil)
-			err := write(ctx, `INSERT INTO t VALUES (4)`)
-			So(err, ShouldNotBeNil)
-			So(err.Error(), ShouldContainSubstring, "database or disk is full")
-		})
 		Convey("A request should not see last_insert_rowid() and changes() of an earlier one", func() {
 			const seen = `INSERT INTO r SELECT last_insert_rowid(), changes()`
 			So(write(ctx, `CREATE TABLE r (id INT, n INT)`), ShouldBeNil)

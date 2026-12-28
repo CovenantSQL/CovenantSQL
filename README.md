@@ -137,7 +137,7 @@ CQL database consistency mode and node count can be selected in database creatio
 
 - <a name="bft-raft">BFT-Raft</a>: A CQL leader offline needs CQL Block Producer to decide whether to wait for leader online for data integrity or promote a follower node for availability. This part is still under construction and any advice is welcome.  
 
-- <a name="transaction">Transaction</a>: A write request is executed as one transaction on every miner. The Go client sends the writes of a `sql.Tx` as one request when it is committed, and refuses reads in it. To read and change a value atomically, use one statement, such as `UPDATE t SET v = v + 1`. A query with `BEGIN`, `COMMIT` or `ROLLBACK` is refused.
+- <a name="transaction">Transaction</a>: A write request is executed as one transaction on every miner. The Go client sends the writes of a `sql.Tx` as one request when it is committed, and refuses reads in it. To read and change a value atomically, use one statement, such as `UPDATE t SET v = v + 1`. `last_insert_rowid()` and `changes()` start at 0 in each request. A query with `BEGIN`, `COMMIT` or `ROLLBACK` is refused.
 
 ### Network Stack
 

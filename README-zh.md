@@ -118,7 +118,7 @@ CQL 支持两种共识算法：
 #### 注释：
 - <a name="bft-raft">BFT-Raft</a>: 在一个 CQL leader 离线的情况下，有两种可能的选择：等待 leader 上线，以保证数据的完整性，或者提拔 follwers 以保证服务可用性；目前是需要一定的人工介入来进行策略选择，这部分仍在迭代中，欢迎任何建议。
 
-- <a name="transaction">事务 (Transaction)</a>: 每个写请求在每个 miner 上都作为一个事务执行。Go 客户端在提交 `sql.Tx` 时，把其中的写操作作为一个请求发送；`sql.Tx` 中不能读取数据。如果要原子地读取并修改一个值，请使用一条语句，例如 `UPDATE t SET v = v + 1`。包含 `BEGIN`、`COMMIT` 或 `ROLLBACK` 的查询会被拒绝。
+- <a name="transaction">事务 (Transaction)</a>: 每个写请求在每个 miner 上都作为一个事务执行。Go 客户端在提交 `sql.Tx` 时，把其中的写操作作为一个请求发送；`sql.Tx` 中不能读取数据。如果要原子地读取并修改一个值，请使用一条语句，例如 `UPDATE t SET v = v + 1`。`last_insert_rowid()` 和 `changes()` 在每个请求开始时都是 0。包含 `BEGIN`、`COMMIT` 或 `ROLLBACK` 的查询会被拒绝。
 
 
 ## Demos

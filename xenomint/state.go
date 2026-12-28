@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
+
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
@@ -198,11 +200,21 @@ func (s *State) readTx(
 	return
 }
 
-// execute runs the queries of a write request in tx. It ends with a savepoint, where full-text
-// tables write their buffered terms. Without it they would do that at the commit, which comes after
-// each request on some miners and after a whole block on others, and their shadow tables and
-// last_insert_rowid() would differ.
-func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error) {
+// execute runs the queries of a write request in tx, which is open on conn. It starts with
+// last_insert_rowid() and changes() at 0, because the requests that conn has run before are not the
+// same on every miner. It ends with a savepoint, where full-text tables write their buffered terms.
+// Without it they would do that at the commit, which comes after each request on some miners and after
+// a whole block on others. Their shadow tables would differ, and writes after the reset of the next
+// request could set both values again.
+func execute(
+	ctx context.Context, conn *sql.Conn, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error,
+) {
+	if err = conn.Raw(func(c interface{}) error {
+		c.(*sqlite3.SQLiteConn).ResetChanges()
+		return nil
+	}); err != nil {
+		return
+	}
 	for i, q := range req.Payload.Queries {
 		var (
 			pattern string
@@ -232,14 +244,22 @@ func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows,
 func (s *State) executeRequest(
 	ctx context.Context, req *types.Request) (affectedRows, lastInsertID int64, err error,
 ) {
-	var tx *sql.Tx
-	if tx, err = s.strg.Writer().BeginTx(ctx, nil); err != nil {
+	conn, err := s.strg.Writer().Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	// ctx only cancels the queries. If it canceled the transaction too, that would close conn at any time.
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
 		return
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
-	if affectedRows, lastInsertID, err = execute(ctx, tx, req); err != nil {
+	if affectedRows, lastInsertID, err = execute(ctx, conn, tx, req); err != nil {
 		return
 	}
 	if err = tx.Commit(); err != nil {
@@ -331,10 +351,18 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 	s.Lock()
 	defer s.Unlock()
 	var (
-		tx  *sql.Tx
+		ctx = context.Background()
 		seq = s.getSeq()
 	)
-	if tx, err = s.strg.Writer().Begin(); err != nil {
+	conn, err := s.strg.Writer().Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
 		return
 	}
 	defer func() {
@@ -358,7 +386,7 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 			err = fmt.Errorf("replay block at %d: %w", i, ErrInvalidRequest)
 			return
 		}
-		if _, _, err = execute(context.Background(), tx, q.Request); err != nil {
+		if _, _, err = execute(ctx, conn, tx, q.Request); err != nil {
 			err = fmt.Errorf("replay block at %d: %w", i, err)
 			return
 		}

@@ -91,8 +91,8 @@ func (s *State) Failed() bool {
 }
 
 // markStorageError marks err, from the execution or the commit of a request, as an ErrStorage if it comes
-// from this miner and not from the queries. SQLite reports a full disk like a table that has no
-// AUTOINCREMENT key left, but the latter not at the commit.
+// from this miner and not from the queries. SQLite reports a full disk like a table without a free rowid,
+// which a client can make, but the latter not at the commit.
 func markStorageError(err error, committing bool) error {
 	var e sqlite3.Error
 	if errors.As(err, &e) {

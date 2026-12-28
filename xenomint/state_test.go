@@ -1239,7 +1239,7 @@ func TestWriteRequest(t *testing.T) {
 					So(failed(), ShouldEqual, 0)
 				})
 			}
-			Convey("A table without a free key should not count as a full disk", func() {
+			Convey("A table without a free rowid should not count as a full disk", func() {
 				So(write(`INSERT INTO t VALUES (9223372036854775807)`, true), ShouldBeNil)
 				var err sqlite3.Error
 				So(errors.As(write(`INSERT INTO t VALUES (NULL)`, true), &err), ShouldBeTrue)

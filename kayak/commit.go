@@ -169,31 +169,17 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 		return
 	}
 
-	waitCommitTask := trace.StartRegion(req.ctx, "waitForLastCommit")
-
-	// check for last commit availability
-	myLastCommit := atomic.LoadUint64(&r.lastCommit)
-	if req.lastCommit < myLastCommit {
-		// leader pushed a early index before commit, or this node has fetched a log that it also got from it
+	// getPrepareLog has waited for the last commit, so a log that does not follow it now never will. This
+	// node may have got it twice, from the leader and by a fetch.
+	if myLastCommit := atomic.LoadUint64(&r.lastCommit); req.lastCommit != myLastCommit {
 		log.WithFields(log.Fields{
 			"head":     myLastCommit,
 			"supplied": req.lastCommit,
 		}).Warning("invalid last commit log")
 		req.result.Set(&commitResult{err: fmt.Errorf("invalid last commit log index: %w", kt.ErrInvalidLog)})
-		waitCommitTask.End()
-		return
-	}
-	if req.lastCommit != myLastCommit {
-		// TODO(): need counter for retries, infinite commit re-order would cause troubles
-		go func(req *commitReq) {
-			_, _ = r.waitForLog(req.ctx, req.lastCommit)
-			r.commitCh <- req
-		}(req)
-		waitCommitTask.End()
 		return
 	}
 
-	waitCommitTask.End()
 	req.tm.Add("queue")
 
 	defer trace.StartRegion(req.ctx, "commitCycle").End()

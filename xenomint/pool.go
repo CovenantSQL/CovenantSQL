@@ -79,3 +79,8 @@ func (p *pool) failedList() (reqs []*types.Request) {
 	}
 	return
 }
+
+func (p *pool) removeFailed(req *types.Request) {
+	delete(p.failed, req.Header.Hash())
+	atomic.StoreInt32(&p.failedRequestCount, int32(len(p.failed)))
+}

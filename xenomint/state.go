@@ -409,7 +409,14 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 		}
 		seq += uint64(len(q.Request.Payload.Queries))
 	}
-	return s.commit(tx, seq)
+	if err = s.commit(tx, seq); err != nil {
+		return
+	}
+	// Remove duplicate failed queries from local pool
+	for _, r := range block.FailedReqs {
+		s.pool.removeFailed(r)
+	}
+	return
 }
 
 // CommitEx returns the failed requests and the reads in the pool, and resets it.

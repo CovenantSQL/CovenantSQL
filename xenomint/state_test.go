@@ -1263,6 +1263,13 @@ func TestWriteRequest(t *testing.T) {
 				So(kept.block(leader.Seq()).QueryTxs, ShouldHaveLength, 1)
 			})
 		})
+		Convey("A failed read should not get into a block after that of another miner that has it", func() {
+			req := buildRequest(types.ReadQuery, []types.Query{buildQuery(`SELECT a FROM missing`)})
+			_, _, err := follower.Query(req, false)
+			So(err, ShouldNotBeNil)
+			So(follower.ReplayBlock(&types.Block{FailedReqs: []*types.Request{req}}), ShouldBeNil)
+			So(failed(follower), ShouldBeEmpty)
+		})
 		for _, c := range []struct {
 			name string
 			last *types.Block

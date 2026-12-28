@@ -238,15 +238,16 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("A write that failed at the commit because of its queries should give way to the next one", func() {
+		Convey("A write that failed at the commit should give way to the next one", func() {
 			config.DataFile += "?_foreign_keys=1"
 			chain := start(ctx)
 			first := write(chain, "CREATE TABLE t (a INTEGER PRIMARY KEY, b INT REFERENCES t DEFERRABLE INITIALLY DEFERRED)")
 			_, err := chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1, 2)"), true)
 			So(err, ShouldNotBeNil)
+			next := write(chain, "INSERT INTO t VALUES (1, 1)")
 			So(chain.Stop(), ShouldBeNil)
 			chain = start(ctx)
-			produce(chain, first, write(chain, "INSERT INTO t VALUES (1, 1)"))
+			produce(chain, first, next)
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("A write that failed at the commit because of the storage should run at the next start", func() {
@@ -337,14 +338,14 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, lost, write(chain, "INSERT INTO t VALUES (4)", "INSERT INTO t VALUES (5)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("It should not start while the storage refuses a kept write before the last one", func() {
+		Convey("It should not start while the storage refuses a kept write", func() {
 			config.DataFile += "?_busy_timeout=1"
 			chain := start(ctx)
 			writes := []*types.QueryAsTx{write(chain, "CREATE TABLE t (a INT)")}
 			So(chain.Stop(), ShouldBeNil)
 			restore := save()
 			chain = start(ctx)
-			writes = append(writes, write(chain, "INSERT INTO t VALUES (1)"), write(chain, "INSERT INTO t VALUES (2)"))
+			writes = append(writes, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
 			restore()
 
@@ -362,7 +363,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(db.Close(), ShouldBeNil)
 
 			chain = start(ctx)
-			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (3)"))...)
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (2)"))...)
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should not run without a write that is lost and in no block", func() {

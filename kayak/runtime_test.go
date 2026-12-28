@@ -853,7 +853,7 @@ func TestRuntime(t *testing.T) {
 		write(0, func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
 			w.written = func() { _ = rt.Shutdown() }
 		})
-		// The log is closed before the commit log, but after the execution
+		// The log is closed after the prepare log, so the request runs, but gets no commit log
 		write(1, func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
 	})
 }

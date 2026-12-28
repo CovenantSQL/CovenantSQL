@@ -103,11 +103,11 @@ func TestIndexKey(t *testing.T) {
 	}
 }
 
-// fullStorage fails once to create a journal, when failAfter gets to 0, and to sync one while failSync is set.
+// fullStorage fails once to create a journal, when failAfter gets to 0, and to sync one after it calls failSync.
 type fullStorage struct {
 	storage.Storage
 	failAfter int
-	failSync  bool
+	failSync  func()
 }
 
 type journal struct {
@@ -116,7 +116,8 @@ type journal struct {
 }
 
 func (j journal) Sync() error {
-	if j.disk.failSync {
+	if j.disk.failSync != nil {
+		j.disk.failSync()
 		return syscall.EIO
 	}
 	return j.Writer.Sync()
@@ -338,14 +339,19 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldBeNil)
 			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
 			So(err, ShouldBeNil)
-			disk.failSync = true
+			other := make(chan error, 1)
+			disk.failSync = func() { // another chain waits to write
+				go func() { other <- store(&leveldb.Batch{}, []byte("other"), nil) }()
+				time.Sleep(10 * time.Millisecond)
+			}
 			// This one needs the lock only for the sequence
 			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
 			So(err, ShouldWrap, syscall.EIO)
-			disk.failSync = false
+			disk.failSync = nil
 			So(lock.Close(), ShouldBeNil)
 			So(db.Close(), ShouldBeNil)
-			// The next start would not find this one
+			// The next start would not find the next write
+			So(<-other, ShouldWrap, leveldb.ErrReadOnly)
 			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1)"), true)
 			So(err, ShouldWrap, leveldb.ErrReadOnly)
 			So(chain.Stop(), ShouldBeNil)

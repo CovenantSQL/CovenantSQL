@@ -66,7 +66,8 @@ var (
 		// If the disk is full, such a transaction never gives back the lock that all writes need
 		DisableLargeBatchTransaction: true,
 	}
-	leveldbLock sync.Mutex
+	// leveldbLock is held to open blkDB, to write it (RLock), and to write it alone
+	leveldbLock sync.RWMutex
 	blkDB       *leveldb.DB
 
 	chainVars = expvar.NewMap(mwMinerChain)
@@ -337,6 +338,8 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func()
 	}
 	key := c.writeKey(resp.Header.LogOffset)
 	drop = func() (err error) {
+		leveldbLock.Lock() // no chain may write between a failed Sync and SetReadOnly
+		defer leveldbLock.Unlock()
 		// Without Sync, a power failure could bring it back instead of the next write with this offset
 		if err = blkDB.Delete(key, &opt.WriteOptions{Sync: true}); err != nil {
 			// The journal may have the removal, but LevelDB gives its sequence number to the next write too,
@@ -353,6 +356,8 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func()
 // create that one, it returns an error, which must not count, because the next start finds what is stored.
 func store(batch *leveldb.Batch, key, value []byte) (err error) {
 	batch.Put(key, value)
+	leveldbLock.RLock()
+	defer leveldbLock.RUnlock()
 	if err = blkDB.Write(batch, nil); err != nil {
 		if stored, getErr := blkDB.Get(key, nil); getErr == nil && bytes.Equal(stored, value) {
 			log.WithError(err).Warning("stored, but the next write may fail")

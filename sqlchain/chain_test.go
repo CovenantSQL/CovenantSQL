@@ -126,7 +126,6 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			MuxService:      &MuxService{},
 			Server:          peers.Servers[0],
 			Peers:           peers,
-			AcceptsWrites:   true,
 			QueryTTL:        testQueryTTL,
 			UpdatePeriod:    testUpdatePeriod,
 		}
@@ -303,8 +302,8 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 				So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
 				check(false)
 			}
-			// All writes of a follower of Kayak are missing until the leader makes its next block
-			config.AcceptsWrites = false
+			// All writes of a follower are missing until the leader makes its next block
+			config.Peers.Leader = ""
 			check(true)
 		})
 	})

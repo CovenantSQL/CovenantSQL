@@ -147,8 +147,6 @@ func NewDatabase(cfg *DBConfig, peers *proto.Peers,
 		MuxService: cfg.ChainMux,
 		Server:     db.nodeID,
 
-		AcceptsWrites: cfg.UseEventualConsistency || peers.Leader == db.nodeID,
-
 		Period:            conf.GConf.SQLChainPeriod,
 		Tick:              conf.GConf.SQLChainTick,
 		QueryTTL:          conf.GConf.SQLChainTTL,

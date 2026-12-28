@@ -36,8 +36,6 @@ type Config struct {
 	MuxService *MuxService
 	Peers      *proto.Peers
 	Server     proto.NodeID
-	// AcceptsWrites tells whether Server executes writes of clients on its own.
-	AcceptsWrites bool
 
 	// QueryTTL sets the unacknowledged query TTL in block periods.
 	QueryTTL      int32

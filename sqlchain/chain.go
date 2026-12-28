@@ -103,7 +103,8 @@ type Chain struct {
 	metaBlockIndex []byte
 	metaWriteIndex []byte
 
-	acceptsWrites bool
+	// isLeader tells whether this node is the one that accepts writes from clients
+	isLeader bool
 	// nextOffset is the offset of the first write that is in no block
 	nextOffset uint64
 
@@ -180,7 +181,7 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		addr:           &addr,
 		metaBlockIndex: utils.ConcatAll(metaKeyPrefix[:], metaBlockIndex[:]),
 		metaWriteIndex: utils.ConcatAll(metaKeyPrefix[:], metaWriteIndex[:]),
-		acceptsWrites:  c.AcceptsWrites,
+		isLeader:       c.Peers.Leader == c.Server,
 
 		expVars: new(expvar.Map).Init(),
 	}
@@ -346,7 +347,7 @@ func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
 // executed one that it no longer has, because LevelDB has lost it in a power failure.
 func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 	next, end := c.nextOffset, c.st.Seq()
-	if writes, err = c.keptWrites(end); err != nil || !c.acceptsWrites {
+	if writes, err = c.keptWrites(end); err != nil || !c.isLeader {
 		return
 	}
 	for _, w := range writes {

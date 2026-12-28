@@ -376,27 +376,58 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, writes...)
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("It should leave a gap in the kept writes to Kayak", func() {
+		Convey("It should run the kept writes after a gap once Kayak has filled it", func() {
 			chain := start(ctx)
 			produce(chain, write(chain, "CREATE TABLE t (a INT)"))
 			lost := write(chain, "INSERT INTO t VALUES (1)")
-			write(chain, "INSERT INTO t VALUES (2)")
-			write(chain, "INSERT INTO t VALUES (3)")
+			writes := []*types.QueryAsTx{
+				lost, write(chain, "INSERT INTO t VALUES (2)"), write(chain, "INSERT INTO t VALUES (3)"),
+			}
 			So(chain.Stop(), ShouldBeNil)
 			So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
 			So(os.Remove(prefix), ShouldBeNil)
 			for i := 0; i < 2; i++ { // the first time it stops before Kayak has run
 				chain = start(ctx)
 				So(chain.Seq(), ShouldEqual, 1)
+				_, err := chain.writesForBlock()
+				So(err, ShouldNotBeNil)
 				if i == 0 {
 					So(chain.Stop(), ShouldBeNil)
 				}
 			}
-			resp, err := chain.WriteAt(lost.Request, 1, true)
+			_, err := chain.WriteAt(lost.Request, 1, true)
 			So(err, ShouldBeNil)
-			lost.Response = &resp.Header
-			// Kayak lacks the others, and another write gets their offsets
-			produce(chain, lost, write(chain, "INSERT INTO t VALUES (4)", "INSERT INTO t VALUES (5)"))
+			So(chain.Seq(), ShouldEqual, 4)
+			kept, err := chain.writesForBlock()
+			So(err, ShouldBeNil)
+			So(kept, ShouldHaveLength, len(writes))
+			for i, w := range kept {
+				So(w.Request.Header.Hash(), ShouldEqual, writes[i].Request.Header.Hash())
+			}
+			produce(chain, append(kept, write(chain, "INSERT INTO t VALUES (4)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not run before all writes from Kayak are in its state", func() {
+			config.Period = time.Hour // no turn begins
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			conf := leveldbConf
+			conf.WriteBuffer = 4 * opt.KiB
+			var err error
+			blkDB, err = leveldb.Open(disk, &conf)
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			write(chain, "CREATE TABLE t (a TEXT)")
+			// The second one comes first, and LevelDB cannot store it when its turn has come
+			large := "INSERT INTO t VALUES ('" + strings.Repeat("a", 8*opt.KiB) + "')"
+			_, err = chain.WriteAt(request(types.WriteQuery, large), 2, true)
+			So(err, ShouldBeNil)
+			disk.failAfter = 1
+			_, err = chain.WriteAt(request(types.WriteQuery, "INSERT INTO t VALUES ('b')"), 1, true)
+			So(err, ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 2)
+			chain.Start(func() {})
+			So(chain.CaughtUp(), ShouldBeTrue)
+			So(chain.Seq(), ShouldEqual, 3)
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should not start while the storage refuses a kept write", func() {

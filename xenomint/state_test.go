@@ -1267,9 +1267,8 @@ func TestWriteRequest(t *testing.T) {
 				So(follow(fifth, 3), ShouldBeNil)
 				So(follow(third, 4), ShouldBeNil)
 				So(follow(fourth, 3), ShouldBeNil)
-				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
-				So(follower.Seq(), ShouldEqual, 4)
 				So(follow(fifth, 4), ShouldBeNil)
+				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
 				done()
 			})
 			Convey("But not after a block that is refused", func() {
@@ -1300,13 +1299,14 @@ func TestWriteRequest(t *testing.T) {
 				return
 			}
 			So(at(3, `INSERT INTO t VALUES (4)`+strings.Repeat(" ", 1000)), ShouldBeNil)
-			So(at(2, `INSERT INTO t VALUES (3)`), ShouldBeNil)
 			old := limit(500)
-			So(at(4, `INSERT INTO t VALUES (5)`), ShouldNotBeNil)
-			limit(old)
+			So(at(2, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			So(leader.RunEarly(), ShouldNotBeNil)
 			So(leader.Seq(), ShouldEqual, 3)
-			So(at(5, `INSERT INTO t VALUES (6)`), ShouldBeNil)
-			So(leader.Seq(), ShouldEqual, 6)
+			So(leader.End(), ShouldEqual, 4)
+			limit(old)
+			So(leader.RunEarly(), ShouldBeNil)
+			So(leader.Seq(), ShouldEqual, 4)
 			So(failed(leader), ShouldBeEmpty)
 		})
 		Convey("The leader should not execute a second write at an offset", func() {

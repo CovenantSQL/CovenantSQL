@@ -17,10 +17,12 @@
 package xenomint
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -390,23 +392,35 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	defer s.Unlock()
 	seq := s.Seq()
 	if isLeader && offset == seq {
-		return s.write(context.Background(), req, isLeader)
+		if resp, err = s.write(context.Background(), req, isLeader); err == nil {
+			_ = s.writeEarly()
+		}
+		return
 	}
 	if isLeader && offset < seq {
 		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
 		return
 	}
-	// If the leader has lost its last writes, it gives their offsets again
-	for i := len(s.early) - 1; i >= 0 && s.early[i].offset >= offset; i-- {
-		s.early = s.early[:i]
+	i, found := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
+		return cmp.Compare(w.offset, offset)
+	})
+	if !found {
+		s.early = slices.Insert(s.early, i, earlyWrite{})
 	}
-	s.early = append(s.early, earlyWrite{offset, req, isLeader})
+	s.early[i] = earlyWrite{offset, req, isLeader}
 	// The leader needs all of them, because it must not give their offsets to others
 	if !isLeader && len(s.early) > maxEarly {
 		s.dropEarly()
 	}
 	err = s.writeEarly()
 	return
+}
+
+// RunEarly executes the early writes up to the first one that this miner lacks, and fails if one of them does.
+func (s *State) RunEarly() error {
+	s.Lock()
+	defer s.Unlock()
+	return s.writeEarly()
 }
 
 // writeEarly executes the early writes up to the first one that this miner lacks. One that fails stays,

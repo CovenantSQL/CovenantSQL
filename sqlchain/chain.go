@@ -264,30 +264,18 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		return
 	}
 
-	// Execute the writes that a kill has kept from the state, or that it has lost in a power failure
+	// Execute the writes that a kill has kept from the state, or that it has lost in a power failure. If
+	// LevelDB has lost one of them as well, those after it wait until Kayak or a block brings it.
 	writes, err := chain.keptWrites(math.MaxUint64)
 	if err != nil {
 		return
 	}
-	for i, w := range writes {
+	for _, w := range writes {
 		offset, seq := w.Response.LogOffset, st.Seq()
 		if offset < seq {
 			continue
 		}
-		if offset > seq {
-			// LevelDB has lost the writes in between, and an earlier start got w from the Kayak logs. Now they
-			// have to bring all of these writes, because a block must not have w if others get their offsets.
-			le.WithFields(log.Fields{"offset": offset, "seq": seq}).Error("kept writes after a gap removed")
-			batch := &leveldb.Batch{}
-			for _, w := range writes[i:] {
-				batch.Delete(chain.writeKey(w.Response.LogOffset))
-			}
-			if err = blkDB.Write(batch, nil); err != nil {
-				return
-			}
-			break
-		}
-		if _, err = st.WriteAt(w.Request, offset, false); err != nil {
+		if _, err = st.WriteAt(w.Request, offset, offset > seq); err != nil {
 			err = fmt.Errorf("execute kept write %d: %w", offset, err)
 			return
 		}
@@ -697,7 +685,11 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
 			if !c.CaughtUp() {
-				if _, err := c.writesForBlock(); err != nil {
+				err := c.st.RunEarly()
+				if err == nil {
+					_, err = c.writesForBlock()
+				}
+				if err != nil {
 					c.logEntry().WithError(err).Error("cannot serve this database")
 				} else {
 					c.caughtUp.Store(true)

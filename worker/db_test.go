@@ -809,6 +809,62 @@ func TestCatchUpFirst(t *testing.T) {
 	})
 }
 
+func TestFollowerRefusesWrites(t *testing.T) {
+	Convey("A follower should answer reads and refuse writes in both consistency modes", t, func() {
+		defer func(period time.Duration) { conf.GConf.SQLChainPeriod = period }(conf.GConf.SQLChainPeriod)
+		cleanup, server, err := initNode()
+		So(err, ShouldBeNil)
+		defer cleanup()
+		conf.GConf.SQLChainPeriod = time.Hour // no turn ends, so nothing is asked of the leader
+		kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
+		So(err, ShouldBeNil)
+
+		peers, err := getPeers(1)
+		So(err, ShouldBeNil)
+		peers.Leader = proto.NodeID("0000000000000000000000000000000000000000000000000000000000000001")
+		peers.Servers = append(peers.Servers, peers.Leader)
+		privateKey, _, err := getKeys()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privateKey), ShouldBeNil)
+
+		for _, eventual := range []bool{false, true} {
+			rootDir, err := os.MkdirTemp("", "db_test_")
+			So(err, ShouldBeNil)
+			defer os.RemoveAll(rootDir)
+			genesis, err := types.CreateRandomBlock(rootHash, true)
+			So(err, ShouldBeNil)
+			cfg := &DBConfig{
+				DatabaseID:             proto.DatabaseID(hash.THashH([]byte(rootDir)).String()),
+				RootDir:                rootDir,
+				DataDir:                rootDir,
+				KayakMux:               kayakMuxService,
+				ChainMux:               &sqlchain.MuxService{},
+				MaxWriteTimeGap:        5 * time.Second,
+				UpdateBlockCount:       2,
+				UseEventualConsistency: eventual,
+			}
+			db, err := NewDatabase(cfg, peers, genesis)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Shutdown() }()
+			for i := 0; i < 100 && !db.chain.CaughtUp(); i++ {
+				time.Sleep(100 * time.Millisecond)
+			}
+
+			write, err := buildQueryWithDatabaseID(types.WriteQuery, 1, 1, cfg.DatabaseID,
+				[]string{"CREATE TABLE t (v INT)"})
+			So(err, ShouldBeNil)
+			_, err = db.Query(write)
+			So(err, ShouldWrap, kt.ErrNotLeader)
+			read, err := buildQueryWithDatabaseID(types.ReadQuery, 1, 2, cfg.DatabaseID,
+				[]string{"SELECT name FROM sqlite_master"})
+			So(err, ShouldBeNil)
+			resp, err := db.Query(read)
+			So(err, ShouldBeNil)
+			So(resp.Payload.Rows, ShouldBeEmpty)
+		}
+	})
+}
+
 func TestInitFailed(t *testing.T) {
 	Convey("test database", t, func() {
 		var err error

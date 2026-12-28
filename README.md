@@ -111,6 +111,8 @@ CQL supports 2 kinds of consensus algorithm:
 1. DPoS (Delegated Proof-of-Stake) is applied in `Eventually consistency mode` database and also `Layer 1 (Global Consensus Layer)` in BlockProducer. CQL miners pack all SQL queries and its signatures by the client into blocks thus form a blockchain. We named the algorithm [`Xenomint`](https://github.com/CovenantSQL/CovenantSQL/tree/develop/xenomint). 
 2. BFT-Raft (Byzantine Fault-Toleranted Raft)<sup>[bft-raft](#bft-raft)</sup> is applied in `Strong consistency mode` database. We named our implementation [`Kayak`](https://github.com/CovenantSQL/CovenantSQL/tree/develop/kayak).  The CQL miner leader does a `Two-Phase Commit` with `Kayak` to support `Transaction`.<sup>[transaction](#transaction)</sup>
 
+In both modes only the miner leader accepts writes, and its followers answer reads.
+
 CQL database consistency mode and node count can be selected in database creation with command  `cql create '{"UseEventualConsistency": true, "Node": 3}'`
 
 ## Comparison
@@ -205,7 +207,7 @@ If you are a developper of password management tools just like [1Password](https
 
 #### IoT storage
 
-CQL miners are deployed globally, IoT node can write to nearest CQL miner directly.
+CQL miners are deployed globally, IoT nodes can write to a CQL miner directly.
 
 1. Cheaper: Without passing all the traffic through a gateway, you can save a large bandwidth fee. And, CQL is a shared economic database which makes storage cheaper.
 2. Faster: CQL consensus protocol is designed for Internet where network latency is unavoidable.

@@ -17,6 +17,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,8 +38,13 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
 
-// droppedTableNode is the block producer and the miner of a project. It
-// answers every query with the config of a dropped table "t" with a column "a".
+// emptyProjectID is a project without any config.
+var emptyProjectID = strings.Repeat("1", 64)
+
+// droppedTableNode is the block producer and the miner of emptyProjectID and
+// another project. For the other one, it answers a query with the config of a
+// dropped table "t" with a column "a", and refuses to read any other type of
+// config.
 type droppedTableNode struct{}
 
 func (droppedTableNode) QuerySQLChainProfile(
@@ -47,7 +53,13 @@ func (droppedTableNode) QuerySQLChainProfile(
 	return nil
 }
 
-func (droppedTableNode) Query(_ *types.Request, resp *types.Response) error {
+func (droppedTableNode) Query(req *types.Request, resp *types.Response) error {
+	if string(req.Header.DatabaseID) == emptyProjectID {
+		return nil
+	}
+	if args := req.Payload.Queries[0].Args; len(args) > 0 && args[0].Value != int64(model.ProjectConfigTable) {
+		return errors.New("refused")
+	}
 	resp.Payload = types.ResponsePayload{
 		Columns:   []string{"type", "key", "value"},
 		DeclTypes: []string{"INTEGER", "TEXT", "BLOB"},
@@ -107,8 +119,10 @@ func TestRejectedProjectRequests(t *testing.T) {
 	account, err := model.AddNewPrivateKey(db, 1)
 	noError(err)
 	projectID := strings.Repeat("0", 64)
-	_, err = model.AddProject(db, proto.DatabaseID(projectID), 1, account.ID)
-	noError(err)
+	for _, id := range []string{projectID, emptyProjectID} {
+		_, err = model.AddProject(db, proto.DatabaseID(id), 1, account.ID)
+		noError(err)
+	}
 
 	gin.SetMode(gin.TestMode)
 	e := gin.New()
@@ -117,9 +131,17 @@ func TestRejectedProjectRequests(t *testing.T) {
 		model.NewEmptySession(c).Set("developer_id", 1)
 	})
 	e.PUT("/:db/oauth/:provider", updateProjectOAuthConfig)
+	e.PUT("/:db/config/misc", updateProjectMiscConfig)
 	e.PATCH("/:db/table/:table", addFieldsToProjectTable)
 	e.DELETE("/:db/table/:table", dropProjectTable)
 	e.PUT("/:db/table/:table/rules", updateProjectTableRules)
+	do := func(projectID, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/"+projectID+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		return w
+	}
 
 	for _, r := range []struct {
 		method, path, body string
@@ -127,17 +149,33 @@ func TestRejectedProjectRequests(t *testing.T) {
 		err                error
 	}{
 		{"PUT", "/oauth/github", "{}", http.StatusBadRequest, ErrIncompleteOAuthConfig},
+		{"PUT", "/oauth/github", `{"client_id": "id"}`, http.StatusInternalServerError, ErrGetProjectConfigFailed},
+		{"PUT", "/config/misc", `{"alias": "new"}`, http.StatusInternalServerError, ErrGetProjectConfigFailed},
 		{"PATCH", "/table/t", `{"name": "A", "type": "TEXT"}`, http.StatusBadRequest, ErrColumnAlreadyExists},
 		{"DELETE", "/table/t", "{}", http.StatusNotFound, ErrTableNotExists},
 		{"PUT", "/table/unknown/rules", "{}", http.StatusInternalServerError, ErrTableNotExists},
 	} {
 		Convey(r.method+" "+r.path, t, func() {
-			req := httptest.NewRequest(r.method, "/"+projectID+r.path, strings.NewReader(r.body))
-			req.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			e.ServeHTTP(w, req)
+			w := do(projectID, r.method, r.path, r.body)
 			So(w.Code, ShouldEqual, r.status)
 			So(w.Body.String(), ShouldContainSubstring, r.err.Error())
 		})
 	}
+
+	Convey("A request that fails before its first write keeps the alias", t, func() {
+		p, err := model.GetProjectByID(db, proto.DatabaseID(projectID), 1)
+		So(err, ShouldBeNil)
+		So(p.Alias, ShouldEqual, projectID[:8])
+	})
+
+	Convey("The first OAuth config must be complete", t, func() {
+		w := do(emptyProjectID, "PUT", "/oauth/github", `{"client_id": "id"}`)
+		So(w.Code, ShouldEqual, http.StatusBadRequest)
+		So(w.Body.String(), ShouldContainSubstring, ErrIncompleteOAuthConfig.Error())
+	})
+
+	Convey("The first misc config is created", t, func() {
+		w := do(emptyProjectID, "PUT", "/config/misc", `{"enabled": true}`)
+		So(w.Code, ShouldEqual, http.StatusOK)
+	})
 }

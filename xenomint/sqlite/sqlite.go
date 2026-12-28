@@ -45,10 +45,10 @@ var deniedFuncs = map[string]bool{
 	"fts3_tokenizer": true, "fts5_source_id": true, "sqlcipher_export": true,
 }
 
-// allowedPragmas are the only PRAGMAs allowed once the authorizer is installed: the table_info
-// that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may report the
-// build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite compiles
-// them, even under EXPLAIN.
+// allowedPragmas are, with seqPragmas, the only PRAGMAs allowed once the authorizer is installed:
+// the table_info that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may
+// report the build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite
+// compiles them, even under EXPLAIN.
 var allowedPragmas = map[string]bool{"table_info": true}
 
 // seqPragmas may be set but not read, because clients can read a PRAGMA as a table.

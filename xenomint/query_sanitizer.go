@@ -84,7 +84,9 @@ var (
 	}
 )
 
-func convertQueryAndBuildArgs(pattern string, args []types.NamedArg) (p string, ifs []interface{}, err error) {
+// convertQueryAndBuildArgs returns the query and the arguments for SQLite, and whether the query is DDL for
+// the parser. Others can change the schema too: the first merge of an FTS3 table f creates f_stat.
+func convertQueryAndBuildArgs(pattern string, args []types.NamedArg) (p string, ifs []interface{}, ddl bool, err error) {
 	var statements []sqlparser.Statement
 	if _, statements, err = sqlparser.ParseMultiple(sqlparser.NewStringTokenizer(pattern)); err != nil {
 		err = fmt.Errorf("parse sql failed: %w", err)
@@ -144,6 +146,7 @@ AND name NOT LIKE "sqlite%%"`, name)
 
 		p = query
 	case *sqlparser.DDL:
+		ddl = true
 		if stmt.TableSpec != nil {
 			// walk table default values for invalid stateful expressions
 			for _, c := range stmt.TableSpec.Columns {

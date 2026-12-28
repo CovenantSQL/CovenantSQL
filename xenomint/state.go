@@ -131,7 +131,7 @@ func readSingle(
 		args    []interface{}
 	)
 
-	if pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
+	if pattern, args, _, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
 		return
 	}
 	if rows, err = tx.QueryContext(ctx, pattern, args...); err != nil {
@@ -237,31 +237,51 @@ func (s *State) readTx(
 	return
 }
 
-// execute runs the queries of a write request in tx, which is open on conn. It starts with
-// last_insert_rowid() and changes() at 0, because the requests that conn has run before are not the
-// same on every miner. It ends with a savepoint, where full-text tables write their buffered terms.
-// Without it they would do that at the commit, which comes after each request on some miners and after
-// a whole block on others. Their shadow tables would differ, and writes after the reset of the next
-// request could set both values again.
+// execute runs the queries of a write request in tx, which is open on conn. What conn knows from the
+// requests before is not the same on every miner. So the request starts with last_insert_rowid() and
+// changes() at 0, and conn forgets the schema before and after a request with DDL: a full-text table reads
+// parts of the schema only when a connection opens it, so conn could know an older state of it than the
+// connection of a miner that has opened its database again since.
+//
+// The request ends with a savepoint, where full-text tables write their buffered terms. Without it they
+// would do that at the commit, which comes after each request on some miners and after a whole block on
+// others. Their shadow tables would differ, and writes after the reset of the next request could set
+// both values again. A request whose terms cannot be written would also fail only after the leader has
+// kept it.
 func execute(
 	ctx context.Context, conn *sql.Conn, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error,
 ) {
+	var (
+		patterns = make([]string, len(req.Payload.Queries))
+		args     = make([][]interface{}, len(req.Payload.Queries))
+		hasDDL   bool
+	)
+	for i, q := range req.Payload.Queries {
+		var ddl bool
+		if patterns[i], args[i], ddl, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err != nil {
+			err = fmt.Errorf("execute at #%d failed: %w", i, err)
+			return
+		}
+		hasDDL = hasDDL || ddl
+	}
+	resetSchema := func() error {
+		if !hasDDL {
+			return nil
+		}
+		return conn.Raw(func(c interface{}) error { return c.(*sqlite3.SQLiteConn).ResetSchema() })
+	}
 	if err = conn.Raw(func(c interface{}) error {
 		c.(*sqlite3.SQLiteConn).ResetChanges()
 		return nil
 	}); err != nil {
 		return
 	}
-	for i, q := range req.Payload.Queries {
-		var (
-			pattern string
-			args    []interface{}
-			res     sql.Result
-		)
-		if pattern, args, err = convertQueryAndBuildArgs(q.Pattern, q.Args); err == nil {
-			res, err = tx.ExecContext(ctx, pattern, args...)
-		}
-		if err != nil {
+	if err = resetSchema(); err != nil {
+		return
+	}
+	for i, pattern := range patterns {
+		var res sql.Result
+		if res, err = tx.ExecContext(ctx, pattern, args[i]...); err != nil {
 			err = fmt.Errorf("execute at #%d failed: %w", i, err)
 			return
 		}
@@ -272,7 +292,10 @@ func execute(
 	if _, err = tx.ExecContext(ctx, `SAVEPOINT "request"`); err != nil {
 		return
 	}
-	_, err = tx.ExecContext(ctx, `RELEASE "request"`)
+	if _, err = tx.ExecContext(ctx, `RELEASE "request"`); err != nil {
+		return
+	}
+	err = resetSchema()
 	return
 }
 

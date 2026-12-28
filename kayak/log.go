@@ -18,11 +18,13 @@ package kayak
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"runtime/trace"
 
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
+	"github.com/CovenantSQL/CovenantSQL/kayak/wal"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
@@ -44,8 +46,11 @@ func (r *Runtime) newLog(ctx context.Context, logType kt.LogType, data []byte) (
 		Data: data,
 	}
 
-	// error write will be a fatal error, cause to node to fail fast
+	// error write will be a fatal error, cause to node to fail fast, unless the owner has closed the log
 	if err = r.wal.Write(l); err != nil {
+		if errors.Is(err, wal.ErrWalClosed) {
+			return nil, kt.ErrStopped
+		}
 		log.Fatalf("WRITE LOG FAILED: %v", err)
 	}
 

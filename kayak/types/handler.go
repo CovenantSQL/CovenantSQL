@@ -25,4 +25,7 @@ type Handler interface {
 	Seq() uint64
 	// Commit executes a request, but only at its offset.
 	Commit(request interface{}, offset uint64, isLeader bool) (result interface{}, err error)
+	// OffsetOf returns the offset at which this leader has executed a request, or false. After a kill it
+	// has to know the requests whose commit logs can be missing.
+	OffsetOf(request interface{}) (offset uint64, ok bool, err error)
 }

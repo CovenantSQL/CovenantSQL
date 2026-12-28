@@ -767,8 +767,8 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 		return
 	}
 
-	// Only the leader executes the writes of clients, so a follower has none in its blocks. There can be
-	// some among its failed requests, which are not replayed.
+	// Only the leader takes writes from clients and puts them in its blocks. A follower can have some among
+	// its failed requests, which are not replayed.
 	if block.Producer() != peers.Leader && slices.ContainsFunc(block.QueryTxs, func(q *types.QueryAsTx) bool {
 		return q.Request.Header.QueryType != types.ReadQuery
 	}) {

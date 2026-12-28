@@ -235,10 +235,14 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 			ParentHash: c.rt.getHead().Head,
 			Timestamp:  genesis.Timestamp().Add(testPeriod*time.Duration(turn) + testPeriod/2),
 		}}}
-		for i, req := range reqs {
+		var offset uint64
+		for _, req := range reqs {
 			resp := &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
-				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: uint64(i),
+				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: offset,
 			}}
+			if req.Header.QueryType == types.WriteQuery {
+				offset++
+			}
 			must(resp.BuildHash())
 			block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: req, Response: resp})
 		}
@@ -261,15 +265,19 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	create := request(types.WriteQuery, "CREATE TABLE t (v INT)")
 	insert := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
 	read := request(types.ReadQuery, "SELECT 1")
-	if err = c.CheckAndPushNewBlock(newBlock(create, read)); !errors.Is(err, ErrInvalidProducer) {
+	if err = c.CheckAndPushNewBlock(newBlock(read, create)); !errors.Is(err, ErrInvalidProducer) {
 		t.Errorf("unexpected error for a block of a follower with a write: %v", err)
 	}
 	expectRows("SHOW TABLES", "[]")
 	if height := c.rt.getHead().Height; height != 0 {
 		t.Errorf("unexpected height after a block that was refused: %d", height)
 	}
-	if err = c.CheckAndPushNewBlock(newBlock(read)); err != nil {
-		t.Errorf("unexpected error for a block of a follower with a read: %v", err)
+	// The leader sends a write that failed there to the followers too
+	failed := newBlock(read)
+	failed.FailedReqs = []*types.Request{insert}
+	must(failed.PackAndSignBlock(pk))
+	if err = c.CheckAndPushNewBlock(failed); err != nil {
+		t.Errorf("unexpected error for a block of a follower with a read and a failed write: %v", err)
 	}
 
 	c.rt.SetNextTurn(3) // the turn of the leader just ended

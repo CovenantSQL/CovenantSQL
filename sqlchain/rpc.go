@@ -53,7 +53,7 @@ func (s *ChainRPCService) FetchBlock(
 	// In this order, because a block is pushed before its turn ends
 	resp.NextTurn = s.chain.rt.getNextTurn()
 	resp.Producing = s.chain.producing.Load()
-	if !s.chain.caughtUp.Load() {
+	if !s.chain.settled.Load() {
 		// This node may have made a block in its last turn and lost it with its data. It knows
 		// better once it has asked the others.
 		resp.NextTurn--

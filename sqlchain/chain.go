@@ -83,8 +83,9 @@ type Chain struct {
 
 	// producing tells whether this node is making the block of its next turn right now
 	producing atomic.Bool
-	// caughtUp is set once this node has settled all turns that have begun and, if it is the leader, has
-	// lost no write
+	// settled is set once this node has settled all turns that have begun
+	settled atomic.Bool
+	// caughtUp is set once settled is, unless this node is the leader and has lost a write
 	caughtUp atomic.Bool
 	// billMutex is held while a billing is made
 	billMutex sync.Mutex
@@ -708,6 +709,7 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 	for ctx.Err() == nil {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
+			c.settled.Store(true)
 			if !c.CaughtUp() {
 				var err error
 				if c.isLeader { // a follower tries again with the next write

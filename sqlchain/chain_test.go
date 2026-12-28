@@ -538,6 +538,11 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 				}
 				chain.Start(func() {})
 				So(chain.CaughtUp(), ShouldEqual, ok)
+				// The other miners go on in any case
+				resp := &FetchBlockResp{}
+				err = (&ChainRPCService{chain: chain}).FetchBlock(config.Server, &FetchBlockReq{Height: 1}, resp)
+				So(err, ShouldBeNil)
+				So(resp.NextTurn, ShouldEqual, 2)
 				So(chain.Stop(), ShouldBeNil)
 			}
 			check(true)
@@ -1247,6 +1252,7 @@ func TestLateBlockAtTurnEnd(t *testing.T) {
 		v.rt.startService(v)
 		t.Cleanup(func() { _ = v.Stop() })
 	}
+	producer.settled.Store(true)
 	producer.caughtUp.Store(true)
 	producer.runCurrentTurn()
 	if !other.catchUp() || other.rt.getHead().Height != 0 {
@@ -1276,7 +1282,7 @@ func TestStartAfterBlock(t *testing.T) {
 	// There was no block in turn 1, and the producer has made that of turn 2
 	silent.rt.startService(silent)
 	silent.rt.SetNextTurn(2)
-	silent.caughtUp.Store(true)
+	silent.settled.Store(true)
 	producer.rt.startService(producer)
 	query(t, producer, types.WriteQuery, create, "INSERT INTO t VALUES (1)")
 	if err := producer.produceBlock(producer.rt.now()); err != nil {
@@ -1435,7 +1441,7 @@ func TestStopBeforeTurn(t *testing.T) {
 	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
 	c, settled := chains[0].chain, chains[1].chain
 	silent := newHeldPeer(t, chains[2].config.Server, route.SQLChainRPCName)
-	settled.caughtUp.Store(true)
+	settled.settled.Store(true)
 	settled.rt.SetNextTurn(5)
 	settled.rt.startService(settled)
 	t.Cleanup(func() { _ = settled.Stop() })
@@ -1684,7 +1690,7 @@ func TestSettleTurn(t *testing.T) {
 			}
 			v.chain.rt.SetNextTurn(p.nextTurn)
 			v.chain.producing.Store(p.producing)
-			v.chain.caughtUp.Store(!p.starting)
+			v.chain.settled.Store(!p.starting)
 		}
 		c.rt.SetNextTurn(4)
 		c.rt.updateTime(c.rt.chainInitTime.Add(time.Duration(test.current)*period + time.Minute))

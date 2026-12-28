@@ -267,17 +267,31 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	if err != nil {
 		return
 	}
-	for _, w := range writes {
-		if offset := w.Response.LogOffset; offset >= st.Seq() {
-			_, werr := st.WriteAt(w.Request, offset, false)
-			if errors.Is(werr, x.ErrInvalidOffset) {
+	for i, w := range writes {
+		offset, seq := w.Response.LogOffset, st.Seq()
+		if offset < seq {
+			continue
+		}
+		if offset > seq {
+			// LevelDB has lost the writes in between, and an earlier start got w from the Kayak logs. Now they
+			// have to bring all of these writes, because a block must not have w if others get their offsets.
+			le.WithFields(log.Fields{"offset": offset, "seq": seq}).Error("kept writes after a gap removed")
+			batch := &leveldb.Batch{}
+			for _, w := range writes[i:] {
+				batch.Delete(chain.writeKey(w.Response.LogOffset))
+			}
+			if err = blkDB.Write(batch, nil); err != nil {
+				return
+			}
+			break
+		}
+		if _, werr := st.WriteAt(w.Request, offset, false); werr != nil {
+			if i < len(writes)-1 {
 				err = fmt.Errorf("execute kept write %d: %w", offset, werr)
 				return
 			}
-			if werr != nil {
-				// Its commit had failed before as well, or the storage fails now. The next write gets the offset.
-				le.WithError(werr).WithField("offset", offset).Error("kept write failed")
-			}
+			// Its commit had failed before as well, or the storage fails now. The next write gets the offset.
+			le.WithError(werr).WithField("offset", offset).Error("kept write failed")
 		}
 	}
 

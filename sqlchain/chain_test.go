@@ -314,6 +314,57 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
+		Convey("It should leave a gap in the kept writes to Kayak", func() {
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)"))
+			lost := write(chain, "INSERT INTO t VALUES (1)")
+			write(chain, "INSERT INTO t VALUES (2)")
+			write(chain, "INSERT INTO t VALUES (3)")
+			So(chain.Stop(), ShouldBeNil)
+			So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
+			So(os.Remove(prefix), ShouldBeNil)
+			for i := 0; i < 2; i++ { // the first time it stops before Kayak has run
+				chain = start(ctx)
+				So(chain.Seq(), ShouldEqual, 1)
+				if i == 0 {
+					So(chain.Stop(), ShouldBeNil)
+				}
+			}
+			resp, err := chain.WriteAt(lost.Request, 1, true)
+			So(err, ShouldBeNil)
+			lost.Response = &resp.Header
+			// Kayak lacks the others, and another write gets their offsets
+			produce(chain, lost, write(chain, "INSERT INTO t VALUES (4)", "INSERT INTO t VALUES (5)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not start while the storage refuses a kept write before the last one", func() {
+			config.DataFile += "?_busy_timeout=1"
+			chain := start(ctx)
+			writes := []*types.QueryAsTx{write(chain, "CREATE TABLE t (a INT)")}
+			So(chain.Stop(), ShouldBeNil)
+			restore := save()
+			chain = start(ctx)
+			writes = append(writes, write(chain, "INSERT INTO t VALUES (1)"), write(chain, "INSERT INTO t VALUES (2)"))
+			So(chain.Stop(), ShouldBeNil)
+			restore()
+
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			_, err = NewChain(config)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "execute kept write 1")
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+
+			chain = start(ctx)
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (3)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
 		Convey("It should not run without a write that is lost and in no block", func() {
 			config.Period = time.Hour // no turn begins
 			chain := start(ctx)

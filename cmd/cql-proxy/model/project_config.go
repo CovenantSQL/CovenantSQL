@@ -73,7 +73,7 @@ type ProjectMiscConfig struct {
 	Enabled                  *bool         `json:"enabled,omitempty" form:"enabled"`
 	EnableSignUp             *bool         `json:"enable_sign_up,omitempty" form:"enable_sign_up"`
 	EnableSignUpVerification *bool         `json:"sign_up_verify,omitempty" form:"sign_up_verify"`
-	SessionAge               time.Duration `json:"session_age" form:"session_age"`
+	SessionAge               time.Duration `json:"session_age" form:"session_age" binding:"omitempty,min=1s"`
 }
 
 // IsEnabled checks for project is enabled for service or not.

@@ -227,6 +227,11 @@ func handleUserOAuthCallbackSuccess(
 			newUserState = model.ProjectUserStateWaitSignedConfirm
 		}
 
+		if user.Email == "" {
+			// use dummy email, it is unique for the users of a provider
+			user.Email = user.UID + "@fake.email." + provider + ".com"
+		}
+
 		var u *model.ProjectUser
 		u, err = model.EnsureProjectUser(
 			projectDB,

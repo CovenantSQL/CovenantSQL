@@ -17,6 +17,7 @@
 package model
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -213,10 +214,9 @@ func EnsureProjectUser(db *gorp.DbMap, provider string,
 	err = db.SelectOne(&u,
 		`SELECT * FROM "____user" WHERE "provider" = ? AND "provider_uid" = ? LIMIT 1`,
 		provider, uid)
-	exists := true
 	now := time.Now().Unix()
 
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		// find by provider and email or provider and name
 		switch provider {
 		case "weibo":
@@ -231,13 +231,20 @@ func EnsureProjectUser(db *gorp.DbMap, provider string,
 		}
 	}
 
-	if err != nil && !enableSignUp {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		err = fmt.Errorf("find user failed: %w", err)
+		return
+	}
+
+	exists := err == nil
+
+	if !exists && !enableSignUp {
 		// new user, not even pre-registered
 		err = errors.New("user does not exists, sign up disabled")
 		return
 	}
 
-	if err != nil {
+	if !exists {
 		u = &ProjectUser{
 			Name:        name,
 			Email:       email,
@@ -248,9 +255,6 @@ func EnsureProjectUser(db *gorp.DbMap, provider string,
 			Created:     now,
 			LastLogin:   now,
 		}
-
-		exists = false
-		err = nil
 	} else {
 		if u.State == ProjectUserStateDisabled {
 			// disabled
@@ -272,7 +276,12 @@ func EnsureProjectUser(db *gorp.DbMap, provider string,
 
 	// update user info
 	if exists {
-		_, err = db.Update(u)
+		// write only what a login changes, an admin can have disabled the user in the meantime
+		if err = u.SaveExtra(); err == nil {
+			_, err = db.Exec(`UPDATE "____user" SET "provider_uid" = ?, "name" = ?, "email" = ?, "extra" = ?,
+				"last_login" = ?, "state" = CASE "state" WHEN ? THEN ? ELSE "state" END WHERE "id" = ?`,
+				uid, name, email, u.RawExtra, now, ProjectUserStatePreRegistered, signUpState, u.ID)
+		}
 		if err != nil {
 			err = fmt.Errorf("update user info failed: %w", err)
 		}

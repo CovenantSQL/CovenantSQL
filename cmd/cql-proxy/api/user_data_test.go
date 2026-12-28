@@ -165,7 +165,7 @@ func failure(err error) string { return fmt.Sprintf(`{"msg":"%s","success":false
 
 func TestDataRules(t *testing.T) {
 	p := newTestProject(t)
-	for _, user := range [][]string{{"alice", "alice@example.com"}, {"bob", "bob@example.com"}, {"", ""}} {
+	for _, user := range [][]string{{"alice", "alice@example.com"}, {"bob", "bob@example.com"}, {"", "nameless@example.com"}} {
 		_, err := model.EnsureProjectUser(
 			p.db, "github", user[0], user[0], user[1], nil, true, model.ProjectUserStateEnabled)
 		if err != nil {
@@ -217,7 +217,7 @@ func TestDataRules(t *testing.T) {
 		anonymous = ""
 		alice     = "1"
 		bob       = "2"
-		nameless  = "3" // without an email as well
+		nameless  = "3"
 	)
 	query := func(user, path, body string) string {
 		return do("POST", "/data/"+path, user, body).Body.String()
@@ -331,7 +331,7 @@ func TestDataRules(t *testing.T) {
 				`{"rules": {"count": {"default": {"%s": "%s"}}}}`, column, variable)), ShouldEqual, http.StatusOK)
 			So(query(alice, "owned/count", `{}`), ShouldEqual, answer(`{"count":1}`))
 			So(query(anonymous, "owned/count", `{}`), ShouldEqual, denied)
-			if variable != "$user_id" {
+			if variable == "$user_name" {
 				So(query(nameless, "owned/count", `{}`), ShouldEqual, denied)
 			}
 		}

@@ -36,25 +36,33 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 	"golang.org/x/oauth2"
 
+	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/auth"
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/config"
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
 )
 
-// providerUser answers the requests of a GitHub login.
+// providerUser answers the requests of a GitHub or Facebook login.
 type providerUser struct{ user, emails string }
 
 func (g providerUser) RoundTrip(r *http.Request) (*http.Response, error) {
 	const token = `{"access_token": "token", "token_type": "bearer"}`
-	body := map[string]string{
-		"github.com/login/oauth/access_token": token,
-		"api.github.com/user":                 g.user,
-		"api.github.com/user/emails":          g.emails,
+	status := http.StatusOK
+	body, ok := map[string]string{
+		"github.com/login/oauth/access_token":        token,
+		"api.github.com/user":                        g.user,
+		"api.github.com/user/emails":                 g.emails,
+		"graph.facebook.com/v3.2/oauth/access_token": token,
+		"graph.facebook.com/me":                      g.user,
 	}[r.URL.Host+r.URL.Path]
+	if !ok || body == "" {
+		status, body = http.StatusBadRequest, `{"error": {"message": "refused"}}`
+	}
 	return &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": {"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(body)),
-		Request:    r,
+		StatusCode:    status,
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r,
 	}, nil
 }
 
@@ -68,9 +76,11 @@ func (l *queryLog) contains(part string) bool { return strings.Contains(l.String
 func TestUserSessions(t *testing.T) {
 	p := newTestProject(t)
 	enabled := true
-	if _, err := model.AddProjectConfig(p.db, model.ProjectConfigOAuth, "github",
-		&model.ProjectOAuthConfig{ClientID: "id", ClientSecret: "secret", Enabled: &enabled}); err != nil {
-		t.Fatal(err)
+	for _, provider := range []string{"github", "facebook", "google"} {
+		if _, err := model.AddProjectConfig(p.db, model.ProjectConfigOAuth, provider,
+			&model.ProjectOAuthConfig{ClientID: "id", ClientSecret: "secret", Enabled: &enabled}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -81,8 +91,11 @@ func TestUserSessions(t *testing.T) {
 		c.Set("config", &config.Config{AdminAuth: &config.AdminAuthConfig{OAuthExpires: time.Hour}})
 	})
 	admin := e.Group("/admin/:db", adminSessionInject, adminCheck)
+	admin.PUT("/config/misc", updateProjectMiscConfig)
 	admin.POST("/table", createProjectTable)
 	admin.PUT("/table/:table/rules", updateProjectTableRules)
+	admin.POST("/user", preRegisterProjectUser)
+	admin.PUT("/user/:id", updateProjectUser)
 	user := e.Group("/", userSessionInject)
 	user.GET("/authorize/:provider", userOAuthAuthorize)
 	user.POST("/callback/:provider", userOAuthAPICallback)
@@ -264,5 +277,163 @@ func TestUserSessions(t *testing.T) {
 		alice := mustLogin("alice", 11)
 		refuse(`SELECT * FROM "____session"`)
 		So(do("POST", count, alice, `{}`), ShouldEqual, failure(ErrGetSessionFailed))
+	})
+
+	Convey("A session has the age that is configured", t, func() {
+		setAge := func(age time.Duration) string {
+			return do("PUT", path+"/config/misc", developer(1), fmt.Sprintf(`{"session_age": %d}`, age))
+		}
+		So(setAge(time.Minute), ShouldContainSubstring, `"success":true`)
+		for _, age := range []time.Duration{time.Second - 1, -time.Minute} {
+			So(setAge(age), ShouldContainSubstring, `"success":false`)
+		}
+		mustLogin("alice", 11)
+		var age int
+		So(p.node.db.QueryRow(`SELECT MIN("expire" - "created") FROM "____session"`).Scan(&age), ShouldBeNil)
+		So(age, ShouldEqual, 60)
+	})
+
+	Convey("A login asks the provider for what it reads", t, func() {
+		for provider, scope := range map[string]string{
+			"google": "openid profile email", "facebook": "email", "github": "user:email read:user",
+		} {
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, httptest.NewRequest("GET", "/authorize/"+provider, nil))
+			location, err := url.Parse(w.Header().Get("Location"))
+			So(err, ShouldBeNil)
+			So(location.Query().Get("scope"), ShouldEqual, scope)
+		}
+	})
+
+	Convey("Users without an email are told apart", t, func() {
+		tokens := map[string]bool{}
+		for i, name := range []string{"carol", "dave", "carol"} {
+			token, status, _ := login("facebook", providerUser{
+				user: fmt.Sprintf(`{"id": "%d", "name": "%s"}`, i%2+21, name)})
+			So(status, ShouldEqual, http.StatusOK)
+			So(do("GET", "/userinfo", token, ""), ShouldContainSubstring, `"name":"`+name+`"`)
+			tokens[token] = true
+		}
+		So(tokens, ShouldHaveLength, 3)
+		var users int
+		So(p.node.db.QueryRow(`SELECT COUNT(1) FROM "____user" WHERE "provider" = 'facebook'`).Scan(&users), ShouldBeNil)
+		So(users, ShouldEqual, 2)
+	})
+
+	Convey("Two users of a provider never have the same email", t, func() {
+		token, status, _ := login("github", providerUser{
+			user:   `{"id": 13, "name": "eve"}`,
+			emails: `[{"email": "alice@example.com", "primary": true, "verified": true}]`,
+		})
+		So(status, ShouldEqual, http.StatusInternalServerError)
+		So(token, ShouldBeEmpty)
+		So(do("PUT", path+"/user/2", developer(1), `{"email": "alice@example.com"}`),
+			ShouldEqual, failure(ErrUpdateUserConflictWithExisting))
+	})
+
+	Convey("A login changes the state only of a user registered in advance", t, func() {
+		state := func(name string) (state model.ProjectUserState) {
+			So(p.node.db.QueryRow(`SELECT "state" FROM "____user" WHERE "name" = ?`, name).Scan(&state), ShouldBeNil)
+			return
+		}
+		So(do("POST", path+"/user", developer(1), `{"provider": "github", "name": "frank", "email": "frank@example.com"}`),
+			ShouldContainSubstring, `"success":true`)
+		So(state("frank"), ShouldEqual, model.ProjectUserStatePreRegistered)
+		frank := mustLogin("frank", 14)
+		So(state("frank"), ShouldEqual, model.ProjectUserStateEnabled)
+		So(do("GET", "/userinfo", frank, ""), ShouldContainSubstring, `"provide_id":"14"`)
+
+		p.onAnswer(func(query string, _ []interface{}) error {
+			if !strings.HasPrefix(query, `SELECT * FROM "____user" WHERE "provider" = ?`) {
+				return nil
+			}
+			_, err := p.node.db.Exec(`UPDATE "____user" SET "state" = ? WHERE "name" = 'frank'`,
+				model.ProjectUserStateDisabled)
+			return err
+		})
+		frank = mustLogin("frank", 14)
+		So(state("frank"), ShouldEqual, model.ProjectUserStateDisabled)
+		So(do("POST", count, frank, `{}`), ShouldEqual, denied)
+	})
+
+	Convey("A user that can not be read is not a new one", t, func() {
+		refuse(`SELECT * FROM "____user"`)
+		_, status, _ := login("github", providerUser{
+			user:   `{"id": 11, "name": "alice"}`,
+			emails: `[{"email": "new@example.com", "primary": true, "verified": true}]`,
+		})
+		So(status, ShouldEqual, http.StatusInternalServerError)
+		var users int
+		So(p.node.db.QueryRow(`SELECT COUNT(1) FROM "____user" WHERE "email" = 'new@example.com'`).Scan(&users),
+			ShouldBeNil)
+		So(users, ShouldEqual, 0)
+	})
+
+	Convey("A login that the provider does not confirm fails", t, func() {
+		for _, g := range []providerUser{
+			{`null`, `[]`},
+			{`{"id": 13}`, `null`},
+			{`{"id": 13}`, `[{"email": "a@example.com", "primary": true, "verified": false}]`},
+			{`{"id": 13}`, `[{"email": "a@example.com", "primary": false, "verified": true}]`},
+		} {
+			token, status, body := login("github", g)
+			So(token, ShouldBeEmpty)
+			So(status, ShouldEqual, http.StatusBadRequest)
+			So(body, ShouldContainSubstring, "could not get user")
+		}
+		token, status, body := login("facebook", providerUser{})
+		So(token, ShouldBeEmpty)
+		So(status, ShouldEqual, http.StatusBadRequest)
+		So(body, ShouldContainSubstring, "could not get user id")
+	})
+}
+
+func TestAdminPassword(t *testing.T) {
+	p := newTestProject(t)
+	cfg := &config.AdminAuthConfig{OAuthExpires: time.Hour, AdminPassword: "password"}
+
+	gin.SetMode(gin.TestMode)
+	e := gin.New()
+	e.Use(func(c *gin.Context) {
+		c.Set("db", p.proxyDB)
+		c.Set("config", &config.Config{AdminAuth: cfg})
+		c.Set("auth", auth.NewAdminAuth(cfg))
+	}, adminSessionInject)
+	e.GET("/authorize", adminOAuthAuthorize)
+	e.POST("/callback", adminOAuthCallback)
+	e.GET("/userinfo", adminCheck, getDeveloperInfo)
+	e.POST("/logout", adminOAuthLogout)
+	do := func(method, path, token string) (status int, body string) {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("X-CQL-Token", token)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		return w.Code, w.Body.String()
+	}
+
+	Convey("The password logs in the admin", t, func() {
+		var start struct{ Data struct{ State string } }
+		_, body := do("GET", "/authorize", "")
+		So(json.Unmarshal([]byte(body), &start), ShouldBeNil)
+		callback := "/callback?state=" + start.Data.State + "&code="
+		status, _ := do("POST", callback+"wrong", "")
+		So(status, ShouldEqual, http.StatusForbidden)
+
+		for i := 0; i < 2; i++ {
+			status, body := do("POST", callback+"password", "")
+			So(status, ShouldEqual, http.StatusOK)
+			var resp struct{ Data struct{ Token string } }
+			So(json.Unmarshal([]byte(body), &resp), ShouldBeNil)
+
+			_, body = do("GET", "/userinfo", resp.Data.Token)
+			So(body, ShouldEqual, answer(`{"email":"","extra":{},"name":"admin"}`))
+			_, body = do("POST", "/logout", resp.Data.Token)
+			So(body, ShouldEqual, answer("null"))
+			_, body = do("GET", "/userinfo", resp.Data.Token)
+			So(body, ShouldEqual, failure(ErrNotAuthorizedAdmin))
+		}
+		developers, err := p.proxyDB.SelectInt(`SELECT COUNT(1) FROM "developer"`)
+		So(err, ShouldBeNil)
+		So(developers, ShouldEqual, 1)
 	})
 }

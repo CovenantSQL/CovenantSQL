@@ -108,7 +108,7 @@ func (a *AdminAuth) AuthURL(state string, clientID string, callback string) (rea
 		return state, oauthCfg.AuthCodeURL(state, opts...)
 	}
 
-	return "", ""
+	return state, ""
 }
 
 // HandleLogin returns the tokens for github oauth authentication.
@@ -159,10 +159,12 @@ func (a *AdminAuth) HandleLogin(ctx context.Context, state string, auth string) 
 		}
 
 		// decode necessary fields to struct
-		if err = json.Unmarshal(respBytes, &userInfo); err != nil || userInfo == nil {
-			if err != nil {
-				err = fmt.Errorf("decode github user info failed: %w", err)
-			}
+		if err = json.Unmarshal(respBytes, &userInfo); err != nil {
+			err = fmt.Errorf("decode github user info failed: %w", err)
+			return
+		}
+		if userInfo == nil {
+			err = ErrOAuthGetUserFailed
 			return
 		}
 
@@ -180,7 +182,11 @@ func (a *AdminAuth) HandleLogin(ctx context.Context, state string, auth string) 
 		// use auth as password
 		if a.cfg == nil || auth != a.cfg.AdminPassword {
 			err = ErrIncorrectPassword
+			return
 		}
+
+		// the only admin, no github user has this id
+		userInfo = &AdminUserInfo{Name: "admin", Extra: gin.H{}}
 	}
 
 	return

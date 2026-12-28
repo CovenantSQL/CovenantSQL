@@ -157,6 +157,7 @@ func getGoogleConfig(clientID string, clientSecret string, callback string) *oau
 		ClientSecret: clientSecret,
 		RedirectURL:  callback,
 		Endpoint:     googleOAuth2.Endpoint,
+		Scopes:       []string{"openid", "profile", "email"},
 	}
 }
 
@@ -166,6 +167,7 @@ func getFacebookConfig(clientID string, clientSecret string, callback string) *o
 		ClientSecret: clientSecret,
 		RedirectURL:  callback,
 		Endpoint:     facebookOAuth2.Endpoint,
+		Scopes:       []string{"email"},
 	}
 }
 
@@ -267,6 +269,12 @@ func facebookAuthCallback(c *gin.Context, success UserSuccessCallback, fail User
 				Get("me?fields=id,name,email,picture").ReceiveSuccess(&resp)
 			if err != nil {
 				err = fmt.Errorf("request facebook user info failed: %w", err)
+				fail(err)
+				return
+			}
+			if resp.ID == "" {
+				// an answer with an error status is not decoded
+				err = errors.New("could not get user id")
 				fail(err)
 				return
 			}
@@ -388,6 +396,7 @@ func githubAuthCallback(c *gin.Context, success UserSuccessCallback, fail UserFa
 
 			if primaryEmail == "" {
 				err = errors.New("could not get user email")
+				fail(err)
 				return
 			}
 
@@ -453,7 +462,6 @@ func sinaWeiboAuthCallback(c *gin.Context, success UserSuccessCallback, fail Use
 			success(&UserInfo{
 				UID:    idStr,
 				Name:   screenName,
-				Email:  idStr + "@fake.email.weibo.com", // use dummy email
 				Avatar: avatar,
 				Extra:  userInfo,
 			})

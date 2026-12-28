@@ -691,25 +691,26 @@ func TestRuntime(t *testing.T) {
 		wal.err = errors.New("no space")
 		So(apply(4, kt.LogCommit, commitData(1, 2)), ShouldWrap, wal.err)
 		wal.err = nil
+		// Log 3 is no commit log
+		So(apply(4, kt.LogCommit, commitData(1, 3)), ShouldWrap, kt.ErrInvalidLog)
 
-		// None of them gets into the queue before all have come
-		var all sync.WaitGroup
-		all.Add(3)
+		// The same log twice: none gets into the queue before both have come
+		var both sync.WaitGroup
+		both.Add(2)
 		handler.decoded = func() {
-			all.Done()
-			all.Wait()
+			both.Done()
+			both.Wait()
 		}
 		errs := make(chan error)
-		for _, last := range []uint64{2, 2, 3} { // log 3 is no commit log
-			go func() { errs <- apply(4, kt.LogCommit, commitData(1, last)) }()
+		for i := 0; i < 2; i++ {
+			go func() { errs <- apply(4, kt.LogCommit, commitData(1, 2)) }()
 		}
-		refused := 0
-		for i := 0; i < 3; i++ {
-			if errors.Is(<-errs, kt.ErrInvalidLog) {
-				refused++
-			}
+		err1, err2 := <-errs, <-errs
+		if err1 == nil {
+			err1, err2 = err2, err1
 		}
-		So(refused, ShouldEqual, 2)
+		So(err1, ShouldWrap, kt.ErrInvalidLog)
+		So(err2, ShouldBeNil)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }

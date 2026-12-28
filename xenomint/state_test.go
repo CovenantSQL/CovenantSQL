@@ -1267,6 +1267,14 @@ func TestWriteRequest(t *testing.T) {
 				So(follower.early, ShouldHaveLength, maxEarly)
 				So(follower.early[0].offset, ShouldEqual, 4) // a block brings those before
 			})
+			Convey("But the leader should keep all of them", func() {
+				for offset := uint64(3); offset <= 3+maxEarly; offset++ {
+					if _, err := leader.WriteAt(fifth, offset, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				So(leader.early, ShouldHaveLength, maxEarly+1)
+			})
 			Convey("And the last one that came for an offset", func() {
 				So(follow(fifth, 3), ShouldBeNil)
 				So(follow(third, 4), ShouldBeNil)

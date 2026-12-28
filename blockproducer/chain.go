@@ -330,8 +330,6 @@ func (c *Chain) Start() {
 	c.goFunc(c.processTxs)
 	// Synchronize heads to current block period
 	c.syncHeads()
-	// TODO(leventeliu): subscribe ChainBus.
-	// ...
 	// Start main cycle and service
 	c.goFunc(c.mainCycle)
 	c.startService(c)
@@ -828,8 +826,6 @@ func (c *Chain) replaceAndSwitchToBranch(
 		return
 	}
 	expvar.Get(mwKeyTxConfirmed).(mw.Metric).Add(float64(txCount))
-	// TODO(leventeliu): trigger ChainBus.Publish.
-	// ...
 	return
 }
 

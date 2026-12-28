@@ -629,6 +629,23 @@ func TestCommitFetchedLogs(t *testing.T) {
 			restart()
 			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2), int64(3)})
 		})
+		Convey("It should not execute a write before the one that it lacks", func() {
+			push("CREATE TABLE t (v INT)")
+			// The leader has executed the first one, but a kill has kept it from the log
+			first := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
+			second := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (2)")
+			offset++
+			apply(second)
+			So(rows(), ShouldBeEmpty)
+			restart()
+			So(rows(), ShouldBeEmpty)
+			for i, req := range []*types.Request{first, second} { // the next block brings both
+				_, err := db.chain.WriteAt(req, uint64(i+1), false)
+				So(err, ShouldBeNil)
+			}
+			push("INSERT INTO t VALUES (3)")
+			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2), int64(3)})
+		})
 	})
 }
 

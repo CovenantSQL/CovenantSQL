@@ -126,6 +126,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			MuxService:      &MuxService{},
 			Server:          peers.Servers[0],
 			Peers:           peers,
+			AcceptsWrites:   true,
 			QueryTTL:        testQueryTTL,
 			UpdatePeriod:    testUpdatePeriod,
 		}
@@ -160,15 +161,18 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			return chain
 		}
 		ctx := context.Background()
-		request := func(qt types.QueryType, query string) *types.Request {
-			req := &types.Request{Payload: types.RequestPayload{Queries: []types.Query{{Pattern: query}}}}
+		request := func(qt types.QueryType, queries ...string) *types.Request {
+			req := &types.Request{}
+			for _, query := range queries {
+				req.Payload.Queries = append(req.Payload.Queries, types.Query{Pattern: query})
+			}
 			req.Header.QueryType = qt
 			req.Header.DatabaseID = config.DatabaseID
 			So(req.Sign(user), ShouldBeNil)
 			return req
 		}
-		write := func(chain *Chain, query string) *types.QueryAsTx {
-			req := request(types.WriteQuery, query)
+		write := func(chain *Chain, queries ...string) *types.QueryAsTx {
+			req := request(types.WriteQuery, queries...)
 			resp, err := chain.Query(req, true)
 			So(err, ShouldBeNil)
 			return &types.QueryAsTx{Request: req, Response: &resp.Header}
@@ -177,7 +181,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 		// produce makes a block, which should have these writes with the first responses to them
 		produce := func(chain *Chain, writes ...*types.QueryAsTx) (block *types.Block) {
 			turn++
-			So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(turn)*testPeriod)), ShouldBeNil)
+			So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(turn)*config.Period)), ShouldBeNil)
 			last := chain.rt.getHead().node
 			So(last.height, ShouldEqual, turn)
 			block, err := chain.fetchBlockByIndexKey(last.indexKey())
@@ -278,6 +282,30 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
 			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not run without a write that is lost and in no block", func() {
+			config.Period = time.Hour // no turn begins
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"))
+			w := write(chain, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
+			last := write(chain, "INSERT INTO t VALUES (4)")
+			So(chain.Stop(), ShouldBeNil)
+			check := func(ok bool) {
+				chain = start(ctx)
+				_, err := chain.writesForBlock()
+				So(err == nil, ShouldEqual, ok)
+				chain.Start(func() {})
+				So(chain.CaughtUp(), ShouldEqual, ok)
+				So(chain.Stop(), ShouldBeNil)
+			}
+			check(true)
+			for _, lost := range []*types.QueryAsTx{last, w} {
+				So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
+				check(false)
+			}
+			// All writes of a follower of Kayak are missing until the leader makes its next block
+			config.AcceptsWrites = false
+			check(true)
 		})
 	})
 }

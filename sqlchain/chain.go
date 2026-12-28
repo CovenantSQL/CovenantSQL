@@ -970,8 +970,8 @@ func (c *Chain) Seq() uint64 {
 	return c.st.Seq()
 }
 
-// WriteAt executes a write that has its offset from the leader. It fails at any other offset, and it
-// cannot be canceled.
+// WriteAt executes a write that has its offset from the leader, or keeps it until this node has the
+// writes before it. It cannot be canceled.
 func (c *Chain) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
 	c.expVars.Get(mwMinerChainRequestsCount).(mw.Metric).Add(1)
 	return c.st.WriteAt(req, offset, isLeader)

@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,8 @@ type State struct {
 	closed  bool
 	nodeID  proto.NodeID
 	current uint64 // current is the number of committed write queries
+	// early has the writes from the leader by offset that this miner cannot execute yet
+	early map[uint64]*types.Request
 }
 
 // NewState returns a new State bound to strg, which goes on with the sequence that strg has stored.
@@ -62,6 +65,7 @@ func NewState(
 		pool:   newPool(),
 
 		current: strg.Seq(),
+		early:   make(map[uint64]*types.Request),
 	}
 }
 
@@ -352,7 +356,8 @@ func (s *State) write(
 	return
 }
 
-// WriteAt executes a write request that got its offset before, which must be the next one.
+// WriteAt executes a write request that got its offset before. On the leader, this must be the next one.
+// Any other miner may lack the writes before it, and executes it once it has them, from a block for example.
 func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
 	if req.Header.QueryType != types.WriteQuery {
 		err = ErrInvalidRequest
@@ -360,11 +365,36 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	}
 	s.Lock()
 	defer s.Unlock()
-	if seq := s.Seq(); offset != seq {
-		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
-		return
+	seq := s.Seq()
+	if isLeader {
+		if offset != seq {
+			err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
+			return
+		}
+		return s.write(context.Background(), req, isLeader)
 	}
-	return s.write(context.Background(), req, isLeader)
+	if offset >= seq { // else a block has brought it already
+		s.early[offset] = req
+		err = s.writeEarly()
+	}
+	return
+}
+
+// writeEarly executes the early writes up to the first one that this miner lacks. One that fails stays,
+// because the leader has executed it. The caller holds the lock.
+func (s *State) writeEarly() (err error) {
+	for {
+		seq := s.Seq()
+		req, ok := s.early[seq]
+		if !ok {
+			return
+		}
+		if _, err = s.write(context.Background(), req, false); err != nil {
+			log.WithField("offset", seq).WithError(err).Warning("write of the leader failed, try again with the next")
+			return
+		}
+		delete(s.early, seq)
+	}
 }
 
 // ReplayBlock replays the writes of block and skips those that this miner has already executed.
@@ -372,6 +402,11 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 func (s *State) ReplayBlock(block *types.Block) (err error) {
 	s.Lock()
 	defer s.Unlock()
+	defer func() {
+		// After the connection is free again
+		maps.DeleteFunc(s.early, func(offset uint64, _ *types.Request) bool { return offset < s.Seq() })
+		_ = s.writeEarly()
+	}()
 	var (
 		ctx = context.Background()
 		seq = s.Seq()

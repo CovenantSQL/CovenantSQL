@@ -209,8 +209,7 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 
 	req.tm.Add("write_wal")
 
-	// do commit, not wrapping underlying handler commit error. It fails if a block has brought the
-	// request already, or if the block has yet to bring one before it.
+	// do commit, not wrapping underlying handler commit error
 	_, storageErr := r.doCommit(req.ctx, req.data, req.offset, false)
 
 	req.tm.Add("db_write")

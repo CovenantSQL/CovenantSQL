@@ -78,8 +78,8 @@ func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
 	if _, err = r.doCommit(ctx, req, offset, r.role == proto.Leader); err != nil {
 		err = fmt.Errorf("execute request %d again: %w", offset, err)
 		if r.role != proto.Leader {
-			// The next blocks bring what this node lacks. The leader has executed the request before, and
-			// must not give its offset to another one.
+			// A follower tries again with the next one. The leader has executed the request before, and must
+			// not give its offset to another one.
 			log.WithField("i", l.Index).WithError(err).Warning("request in wal failed")
 			err = nil
 		}

@@ -23,6 +23,6 @@ type Handler interface {
 	Check(request interface{}) error
 	// Seq returns the offset of the next request. A request that fails does not change it.
 	Seq() uint64
-	// Commit executes a request, but only at its offset.
+	// Commit executes a request at its offset. A follower that lacks one before it executes it later.
 	Commit(request interface{}, offset uint64, isLeader bool) (result interface{}, err error)
 }

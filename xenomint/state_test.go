@@ -1182,18 +1182,18 @@ func TestWriteRequest(t *testing.T) {
 			So(write(short, `INSERT INTO t VALUES (2)`, `INSERT INTO t VALUES (sleep(200000000))`), ShouldWrap, context.DeadlineExceeded)
 			unchanged()
 		})
-		Convey("A request whose transaction cannot be committed should change nothing", func() {
-			setHook := func(hook func() int) {
-				for _, st := range []*State{leader, follower} {
-					conn, err := st.strg.Writer().Conn(ctx)
-					So(err, ShouldBeNil)
-					So(conn.Raw(func(c interface{}) error {
-						c.(*sqlite3.SQLiteConn).RegisterCommitHook(hook)
-						return nil
-					}), ShouldBeNil)
-					So(conn.Close(), ShouldBeNil)
-				}
+		setHook := func(hook func() int) {
+			for _, st := range []*State{leader, follower} {
+				conn, err := st.strg.Writer().Conn(ctx)
+				So(err, ShouldBeNil)
+				So(conn.Raw(func(c interface{}) error {
+					c.(*sqlite3.SQLiteConn).RegisterCommitHook(hook)
+					return nil
+				}), ShouldBeNil)
+				So(conn.Close(), ShouldBeNil)
 			}
+		}
+		Convey("A request whose transaction cannot be committed should change nothing", func() {
 			setHook(func() int { return 1 })
 			So(write(ctx, `INSERT INTO t VALUES (2)`), ShouldNotBeNil)
 			setHook(nil)
@@ -1204,6 +1204,55 @@ func TestWriteRequest(t *testing.T) {
 		request := func(q string) *types.Request {
 			return buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
 		}
+		Convey("A follower should execute the writes of the leader in their order", func() {
+			var (
+				third  = request(`INSERT INTO t SELECT max(a) + 2 FROM t`)
+				fourth = request(`INSERT INTO t SELECT max(a) * 2 FROM t`)
+				fifth  = request(`INSERT INTO t SELECT max(a) + 1 FROM t`)
+				follow = func(req *types.Request, offset uint64) error {
+					_, err := follower.WriteAt(req, offset, false)
+					return err
+				}
+				done = func() {
+					So(follower.Seq(), ShouldEqual, 5)
+					So(follower.early, ShouldBeEmpty)
+					So(read(follower, `SELECT a FROM t`), ShouldResemble, []types.ResponseRow{
+						row3[0], row3[1], {Values: []interface{}{int64(6)}}, {Values: []interface{}{int64(7)}},
+					})
+				}
+			)
+			Convey("If a block brings the one that it lacks", func() {
+				So(follow(fifth, 4), ShouldBeNil)
+				So(follow(fourth, 3), ShouldBeNil)
+				So(read(follower, `SELECT a FROM t`), ShouldResemble, row1)
+				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
+				done()
+			})
+			Convey("If a block brings some that came too early as well", func() {
+				So(follow(fourth, 3), ShouldBeNil)
+				So(follow(fifth, 4), ShouldBeNil)
+				block := blockOf(third, 2)
+				block.QueryTxs = append(block.QueryTxs, blockOf(fourth, 3).QueryTxs...)
+				So(follower.ReplayBlock(block), ShouldBeNil)
+				done()
+				So(follow(fourth, 3), ShouldBeNil)
+				done()
+			})
+			Convey("If one fails there at first", func() {
+				setHook(func() int { return 1 })
+				So(follow(third, 2), ShouldNotBeNil)
+				So(follow(fourth, 3), ShouldNotBeNil)
+				setHook(nil)
+				So(read(follower, `SELECT a FROM t`), ShouldResemble, row1)
+				So(follow(fifth, 4), ShouldBeNil)
+				done()
+			})
+		})
+		Convey("The leader should execute a write only at the next offset", func() {
+			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 3, true)
+			So(err, ShouldWrap, ErrInvalidOffset)
+			unchanged()
+		})
 		Convey("Reads should finish while tables are created", func() {
 			var (
 				readErrs = make(chan error, 4)

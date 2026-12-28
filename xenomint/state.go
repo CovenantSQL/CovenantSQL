@@ -35,6 +35,7 @@ import (
 type State struct {
 	sync.RWMutex
 	strg    xi.Storage
+	keep    func(*types.Request, *types.Response) error
 	pool    *pool
 	closed  bool
 	nodeID  proto.NodeID
@@ -42,33 +43,27 @@ type State struct {
 }
 
 // NewState returns a new State bound to strg, which goes on with the sequence that strg has stored.
-func NewState(nodeID proto.NodeID, strg xi.Storage) (s *State) {
+//
+// A write that this miner accepts from a client goes to keep right before its commit. The function has
+// to complete the response, and to store both until a block has them: a kill or a stop in between must
+// not lose them. It gets another write with the same offset if the commit fails. A State that does not
+// accept writes needs no keep.
+func NewState(
+	nodeID proto.NodeID, strg xi.Storage, keep func(*types.Request, *types.Response) error) (s *State,
+) {
 	return &State{
 		nodeID: nodeID,
 		strg:   strg,
+		keep:   keep,
 		pool:   newPool(),
 
 		current: strg.Seq(),
 	}
 }
 
-// SetSeq sets the number of committed write queries.
-func (s *State) SetSeq(id uint64) (err error) {
-	s.Lock()
-	defer s.Unlock()
-	var tx *sql.Tx
-	if tx, err = s.strg.Writer().Begin(); err != nil {
-		return
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-	return s.commit(tx, id)
-}
-
 // commit commits tx together with the sequence after it, so that both survive a kill or neither.
 func (s *State) commit(tx *sql.Tx, seq uint64) (err error) {
-	if err = xs.StoreSeq(tx, s.getSeq(), seq); err != nil {
+	if err = xs.StoreSeq(tx, s.Seq(), seq); err != nil {
 		return
 	}
 	if err = tx.Commit(); err != nil {
@@ -78,7 +73,9 @@ func (s *State) commit(tx *sql.Tx, seq uint64) (err error) {
 	return
 }
 
-func (s *State) getSeq() uint64 {
+// Seq returns the sequence, the number of write queries that are committed. It is the offset of the next
+// one.
+func (s *State) Seq() uint64 {
 	return atomic.LoadUint64(&s.current)
 }
 
@@ -164,7 +161,7 @@ func (s *State) readTx(
 	ctx context.Context, req *types.Request) (ref *QueryTracker, resp *types.Response, err error,
 ) {
 	var (
-		id             = s.getSeq()
+		id             = s.Seq()
 		ierr           error
 		cnames, ctypes []string
 		data           [][]interface{}
@@ -251,12 +248,42 @@ func execute(ctx context.Context, tx *sql.Tx, req *types.Request) (affectedRows,
 	return
 }
 
-// executeRequest runs a write request as one transaction, so that a request which fails
-// changes neither the database nor the sequence, on any miner.
-func (s *State) executeRequest(
-	ctx context.Context, req *types.Request) (affectedRows, lastInsertID int64, err error,
+// write executes a write request as one transaction, so that a request which fails changes neither
+// the database nor the sequence, on any miner. The caller holds the lock.
+func (s *State) write(
+	ctx context.Context, req *types.Request, isLeader bool) (resp *types.Response, err error,
 ) {
-	var tx *sql.Tx
+	var (
+		tx                         *sql.Tx
+		lastSeq                    = s.Seq()
+		affectedRows, lastInsertID int64
+		start                      = time.Now()
+
+		executed, kept, committed time.Duration
+	)
+
+	defer func() {
+		var fields = log.Fields{}
+		fields["lastSeq"] = lastSeq
+		if executed > 0 {
+			fields["1#executed"] = float64(executed.Nanoseconds()) / 1000
+		}
+		if kept > 0 {
+			fields["2#kept"] = float64((kept - executed).Nanoseconds()) / 1000
+		}
+		if committed > 0 {
+			fields["3#committed"] = float64((committed - kept).Nanoseconds()) / 1000
+		}
+		log.WithFields(fields).Debug("Write duration stat (us)")
+		if ctx.Err() != nil {
+			log.WithError(err).WithField("req", req).Warning("write query canceled")
+		}
+		if err != nil {
+			resp = nil
+			s.pool.setFailed(req)
+		}
+	}()
+
 	if tx, err = s.strg.Writer().BeginTx(ctx, nil); err != nil {
 		return
 	}
@@ -266,68 +293,8 @@ func (s *State) executeRequest(
 	if affectedRows, lastInsertID, err = execute(ctx, tx, req); err != nil {
 		return
 	}
-	err = s.commit(tx, s.getSeq()+uint64(len(req.Payload.Queries)))
-	return
-}
-
-func (s *State) write(
-	ctx context.Context, req *types.Request, isLeader bool) (ref *QueryTracker, resp *types.Response, err error,
-) {
-	var (
-		lastSeq           uint64
-		query             = &QueryTracker{Req: req}
-		totalAffectedRows int64
-		lastInsertID      int64
-		start             = time.Now()
-
-		lockAcquired, writeDone, enqueued, lockReleased, respBuilt time.Duration
-	)
-
-	defer func() {
-		var fields = log.Fields{}
-		fields["lastSeq"] = lastSeq
-		fields["1#lockAcquired"] = float64(lockAcquired.Nanoseconds()) / 1000
-		if writeDone > 0 {
-			fields["2#writeDone"] = float64((writeDone - lockAcquired).Nanoseconds()) / 1000
-		}
-		if enqueued > 0 {
-			fields["3#enqueued"] = float64((enqueued - writeDone).Nanoseconds()) / 1000
-		}
-		if lockReleased > 0 {
-			fields["4#lockReleased"] = float64((lockReleased - enqueued).Nanoseconds()) / 1000
-		}
-		if respBuilt > 0 {
-			fields["5#respBuilt"] = float64((respBuilt - lockReleased).Nanoseconds()) / 1000
-		}
-		log.WithFields(fields).Debug("Write duration stat (us)")
-		if ctx.Err() != nil {
-			log.WithError(err).WithField("req", req).Warning("write query canceled")
-		}
-	}()
-
-	if err = func() (err error) {
-		s.Lock()
-		lockAcquired = time.Since(start)
-		defer func() {
-			s.Unlock()
-			lockReleased = time.Since(start)
-		}()
-		lastSeq = s.getSeq()
-		if totalAffectedRows, lastInsertID, err = s.executeRequest(ctx, req); err != nil {
-			s.pool.setFailed(req)
-			return
-		}
-		writeDone = time.Since(start)
-		if isLeader {
-			s.pool.enqueue(query)
-		}
-		enqueued = time.Since(start)
-		return
-	}(); err != nil {
-		return
-	}
+	executed = time.Since(start)
 	// Build query response
-	ref = query
 	resp = &types.Response{
 		Header: types.SignedResponseHeader{
 			ResponseHeader: types.ResponseHeader{
@@ -337,12 +304,32 @@ func (s *State) write(
 				Timestamp:    s.getLocalTime(),
 				RowCount:     0,
 				LogOffset:    lastSeq,
-				AffectedRows: totalAffectedRows,
+				AffectedRows: affectedRows,
 				LastInsertID: lastInsertID,
 			},
 		},
 	}
-	respBuilt = time.Since(start)
+	if isLeader && s.keep != nil {
+		if err = s.keep(req, resp); err != nil {
+			return
+		}
+	}
+	kept = time.Since(start)
+	if err = s.commit(tx, lastSeq+uint64(len(req.Payload.Queries))); err != nil {
+		return
+	}
+	committed = time.Since(start)
+	return
+}
+
+// WriteAt executes a write request that got its offset before, which must be the next one.
+func (s *State) WriteAt(req *types.Request, offset uint64) (err error) {
+	s.Lock()
+	defer s.Unlock()
+	if seq := s.Seq(); offset != seq {
+		return fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
+	}
+	_, err = s.write(context.Background(), req, false)
 	return
 }
 
@@ -353,7 +340,7 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 	defer s.Unlock()
 	var (
 		tx  *sql.Tx
-		seq = s.getSeq()
+		seq = s.Seq()
 	)
 	if tx, err = s.strg.Writer().Begin(); err != nil {
 		return
@@ -395,7 +382,7 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 	return
 }
 
-// CommitEx returns all the pooled queries and resets the pool.
+// CommitEx returns the failed requests and the reads in the pool, and resets it.
 func (s *State) CommitEx() (failed []*types.Request, queries []*QueryTracker) {
 	var (
 		start = time.Now()
@@ -423,7 +410,6 @@ func (s *State) CommitEx() (failed []*types.Request, queries []*QueryTracker) {
 	}()
 	// Return pooled items and reset
 	failed = s.pool.failedList()
-	queries = s.pool.queries
 	for _, v := range s.pool.reads {
 		queries = append(queries, v)
 	}
@@ -436,14 +422,13 @@ func (s *State) getLocalTime() time.Time {
 	return time.Now().UTC()
 }
 
-// Query does the query(ies) in req, pools the request and persists any change to
-// the underlying storage.
+// Query is QueryWithContext without a context.
 func (s *State) Query(req *types.Request, isLeader bool) (ref *QueryTracker, resp *types.Response, err error) {
 	return s.QueryWithContext(context.Background(), req, isLeader)
 }
 
-// QueryWithContext does the query(ies) in req, pools the request and persists any change to
-// the underlying storage.
+// QueryWithContext does the query(ies) in req. It pools a read, and the caller has to complete its
+// tracker. A write has no tracker, and its change is persisted.
 func (s *State) QueryWithContext(
 	ctx context.Context, req *types.Request, isLeader bool) (ref *QueryTracker, resp *types.Response, err error,
 ) {
@@ -451,7 +436,9 @@ func (s *State) QueryWithContext(
 	case types.ReadQuery:
 		return s.readTx(ctx, req)
 	case types.WriteQuery:
-		return s.write(ctx, req, isLeader)
+		s.Lock()
+		defer s.Unlock()
+		resp, err = s.write(ctx, req, isLeader)
 	default:
 		err = ErrInvalidRequest
 	}
@@ -467,11 +454,9 @@ func (s *State) Stat(id proto.DatabaseID) {
 			return s.pool
 		}()
 		fc = atomic.LoadInt32(&p.failedRequestCount)
-		tc = atomic.LoadInt32(&p.trackerCount)
 	)
 	log.WithFields(log.Fields{
 		"database_id":               id,
 		"pooled_fail_request_count": fc,
-		"pooled_query_tracker":      tc,
 	}).Info("xeno pool stats")
 }

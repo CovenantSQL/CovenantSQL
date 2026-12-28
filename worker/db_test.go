@@ -45,10 +45,11 @@ import (
 
 var rootHash = hash.Hash{}
 
-const (
-	PubKeyStorePath = "./public.keystore"
-	testDatabaseID  = proto.DatabaseID("00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9")
-)
+const PubKeyStorePath = "./public.keystore"
+
+// testDatabaseID is the database of the running test. Each run of a test gets another one, because all
+// chains share a LevelDB that may outlive the run.
+var testDatabaseID proto.DatabaseID
 
 // cancelCommitHandler cancels the caller only after kayak has dequeued the commit.
 type cancelCommitHandler struct {
@@ -521,8 +522,7 @@ func TestCommitFetchedLogs(t *testing.T) {
 		So(peers.Sign(privateKey), ShouldBeNil)
 
 		cfg := &DBConfig{
-			// the chains of a process share their storage, which keeps them apart by this ID
-			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			DatabaseID:       testDatabaseID,
 			RootDir:          rootDir,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
@@ -577,7 +577,7 @@ func TestCommitFetchedLogs(t *testing.T) {
 
 			unsigned := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
 			unsigned.Header.Signature = nil
-			otherDatabase := request(types.WriteQuery, testDatabaseID, 0, "INSERT INTO t VALUES (2)")
+			otherDatabase := request(types.WriteQuery, proto.DatabaseID(rootHash.String()), 0, "INSERT INTO t VALUES (2)")
 			expired := request(types.WriteQuery, cfg.DatabaseID, 2*cfg.MaxWriteTimeGap, "INSERT INTO t VALUES (3)")
 			// the follower waits LogWaitTimeout before it fetches a log, here for all three at once
 			var commits []*kt.Log
@@ -633,7 +633,7 @@ func TestCatchUpFirst(t *testing.T) {
 		So(genesis.PackAsGenesis(), ShouldBeNil)
 
 		cfg := &DBConfig{
-			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			DatabaseID:       testDatabaseID,
 			RootDir:          rootDir,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,

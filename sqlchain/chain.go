@@ -19,9 +19,11 @@ package sqlchain
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"expvar"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +58,7 @@ const (
 
 var (
 	metaBlockIndex = [4]byte{'B', 'L', 'C', 'K'}
+	metaWriteIndex = [4]byte{'W', 'R', 'T', 'E'}
 
 	leveldbConf = opt.Options{
 		Compression: opt.SnappyCompression,
@@ -96,8 +99,9 @@ type Chain struct {
 	pk *asymmetric.PrivateKey
 	// addr is the AccountAddress generate from public key.
 	addr *proto.AccountAddress
-	// key prefix
+	// key prefixes of the blocks, and of the writes of this node that are in none
 	metaBlockIndex []byte
+	metaWriteIndex []byte
 
 	// Atomic counters for stats
 	cachedBlockCount int32
@@ -154,19 +158,11 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		err = fmt.Errorf("open data file of database %s: %w", c.DatabaseID, err)
 		return
 	}
-	st := x.NewState(c.Server, strg)
-	defer func() {
-		if err != nil {
-			_ = st.Close()
-			chain = nil
-		}
-	}()
 
 	// Create chain state
 	chain = &Chain{
 		bi:           newBlockIndex(),
 		ai:           newAckIndex(),
-		st:           st,
 		cl:           rpc.NewCaller(),
 		rt:           newRunTime(ctx, c),
 		responses:    make(chan *types.ResponseHeader),
@@ -179,9 +175,18 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		pk:             pk,
 		addr:           &addr,
 		metaBlockIndex: utils.ConcatAll(metaKeyPrefix[:], metaBlockIndex[:]),
+		metaWriteIndex: utils.ConcatAll(metaKeyPrefix[:], metaWriteIndex[:]),
 
 		expVars: new(expvar.Map).Init(),
 	}
+	st := x.NewState(c.Server, strg, chain.keepWrite)
+	chain.st = st
+	defer func() {
+		if err != nil {
+			_ = st.Close()
+			chain = nil
+		}
+	}()
 
 	chain.expVars.Set(mwMinerChainBlockCount, new(expvar.Int))
 	chain.expVars.Set(mwMinerChainBlockHeight, new(expvar.Int))
@@ -255,11 +260,17 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		return
 	}
 
-	// The leader has lost the writes that are in no block. It numbers new ones from the last block, or
-	// the others would miss a parent of its next one. The others go on with the sequence of their state.
-	if c.Peers.Leader == c.Server {
-		if err = chain.st.SetSeq(id); err != nil {
-			return
+	// Execute the writes that a kill has kept from the state, or that it has lost in a power failure
+	writes, err := chain.keptWrites(math.MaxUint64)
+	if err != nil {
+		return
+	}
+	for _, w := range writes {
+		if offset := w.Response.LogOffset; offset >= st.Seq() {
+			if err = st.WriteAt(w.Request, offset); err != nil {
+				err = fmt.Errorf("execute kept write %d: %w", offset, err)
+				return
+			}
 		}
 	}
 
@@ -297,6 +308,39 @@ func (c *Chain) genesis(b *types.Block) (err error) {
 	return c.pushBlock(b)
 }
 
+func (c *Chain) writeKey(offset uint64) []byte {
+	return binary.BigEndian.AppendUint64(bytes.Clone(c.metaWriteIndex), offset)
+}
+
+// keepWrite stores a write that this node has accepted from a client. It stays there until pushBlock
+// stores a block of this node that has it.
+func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (err error) {
+	if err = c.completeResponse(resp); err != nil {
+		return
+	}
+	var enc *bytes.Buffer
+	if enc, err = utils.EncodeMsgPack(&types.QueryAsTx{Request: req, Response: &resp.Header}); err != nil {
+		return
+	}
+	return blkDB.Put(c.writeKey(resp.Header.LogOffset), enc.Bytes(), nil)
+}
+
+// keptWrites returns the kept writes below the offset end. Only those below the sequence of the state
+// are committed.
+func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
+	iter := blkDB.NewIterator(&util.Range{Start: c.metaWriteIndex, Limit: c.writeKey(end)}, nil)
+	defer iter.Release()
+	for iter.Next() {
+		w := &types.QueryAsTx{}
+		if err = utils.DecodeMsgPack(iter.Value(), w); err != nil {
+			return
+		}
+		writes = append(writes, w)
+	}
+	err = iter.Error()
+	return
+}
+
 // pushBlock pushes the signed block header to extend the current main chain.
 func (c *Chain) pushBlock(b *types.Block) (err error) {
 	// Prepare and encode
@@ -316,9 +360,17 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 		return
 	}
 
-	// Put block
-	err = blkDB.Put(blockKey, encBlock.Bytes(), nil)
-	if err != nil {
+	// Put block, which takes the place of the kept writes that it has
+	batch := &leveldb.Batch{}
+	batch.Put(blockKey, encBlock.Bytes())
+	if b.Producer() == c.rt.getServer() {
+		for _, q := range b.QueryTxs {
+			if q.Request.Header.QueryType == types.WriteQuery {
+				batch.Delete(c.writeKey(q.Response.LogOffset))
+			}
+		}
+	}
+	if err = blkDB.Write(batch, nil); err != nil {
 		err = fmt.Errorf("put %s: %w", string(node.indexKey()), err)
 		return
 	}
@@ -374,8 +426,12 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 
 // produceBlock prepares, signs and pushes the pending block, which the other peers fetch.
 func (c *Chain) produceBlock(now time.Time) (err error) {
-	frs, qts := c.st.CommitEx()
-	if len(frs) == 0 && len(qts) == 0 {
+	writes, err := c.keptWrites(c.st.Seq())
+	if err != nil {
+		return
+	}
+	frs, reads := c.st.CommitEx()
+	if len(frs) == 0 && len(writes) == 0 && len(reads) == 0 {
 		c.logEntryWithHeadState().Debug("no query found in current period, skip block producing")
 		return
 	}
@@ -391,10 +447,10 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 			},
 		},
 		FailedReqs: frs,
-		QueryTxs:   make([]*types.QueryAsTx, len(qts)),
+		QueryTxs:   append(make([]*types.QueryAsTx, 0, len(writes)+len(reads)), writes...),
 		Acks:       c.ai.acks(c.rt.getHeightFromTime(now)),
 	}
-	for i, v := range qts {
+	for _, v := range reads {
 		// TODO(leventeliu): maybe block waiting at a ready channel instead?
 		for !v.Ready() {
 			time.Sleep(c.rt.period / 10)
@@ -403,11 +459,11 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 				return
 			}
 		}
-		block.QueryTxs[i] = &types.QueryAsTx{
+		block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{
 			// TODO(leventeliu): add acks for billing.
 			Request:  v.Req,
 			Response: &v.Resp.Header,
-		}
+		})
 	}
 	// Sign block
 	if err = block.PackAndSignBlock(c.pk); err != nil {
@@ -838,13 +894,22 @@ func (c *Chain) Query(
 	if tracker, resp, err = c.st.QueryWithContext(req.GetContext(), req, isLeader); err != nil {
 		return
 	}
-	resp.Header.ResponseAccount = *c.addr
-	if err = resp.BuildHash(); err != nil {
-		err = fmt.Errorf("failed to build response hash: %w", err)
+	if tracker == nil { // a write, whose response keepWrite has completed
+		return
+	}
+	if err = c.completeResponse(resp); err != nil {
 		return
 	}
 	// Block producing must not depend on the caller receiving or indexing the response.
 	tracker.UpdateResp(resp)
+	return
+}
+
+func (c *Chain) completeResponse(resp *types.Response) (err error) {
+	resp.Header.ResponseAccount = *c.addr
+	if err = resp.BuildHash(); err != nil {
+		err = fmt.Errorf("failed to build response hash: %w", err)
+	}
 	return
 }
 

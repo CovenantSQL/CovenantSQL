@@ -18,6 +18,7 @@ package sqlchain
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -153,67 +154,129 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 		})
 		user, _, err := asymmetric.GenSecp256k1KeyPair()
 		So(err, ShouldBeNil)
-		start := func(leader proto.NodeID) *Chain {
-			config.Peers.Leader = leader
-			chain, err := NewChain(config)
+		start := func(ctx context.Context) *Chain {
+			chain, err := NewChainWithContext(ctx, config)
 			So(err, ShouldBeNil)
 			return chain
 		}
-		// write executes a write and returns its offset
-		write := func(chain *Chain, query string) uint64 {
+		ctx := context.Background()
+		request := func(qt types.QueryType, query string) *types.Request {
 			req := &types.Request{Payload: types.RequestPayload{Queries: []types.Query{{Pattern: query}}}}
-			req.Header.QueryType = types.WriteQuery
+			req.Header.QueryType = qt
 			req.Header.DatabaseID = config.DatabaseID
 			So(req.Sign(user), ShouldBeNil)
-			resp, err := chain.Query(req, config.Peers.Leader == config.Server)
-			So(err, ShouldBeNil)
-			return resp.Header.LogOffset
+			return req
 		}
-		const other = proto.NodeID("other")
-		Convey("A follower should go on after its last write, and a leader after the last block", func() {
-			for i, test := range []struct {
-				leader proto.NodeID
-				offset uint64
-			}{{other, 0}, {other, 1}, {config.Server, 0}, {config.Server, 0}} {
-				chain := start(test.leader)
-				So(write(chain, fmt.Sprintf("CREATE TABLE t%d (a INT)", i)), ShouldEqual, test.offset)
-				So(chain.Stop(), ShouldBeNil)
-			}
-		})
-		Convey("A follower that has lost its last block should skip the writes of it", func() {
-			chain := start(config.Server)
-			So(write(chain, "CREATE TABLE t (a INT)"), ShouldEqual, 0)
-			So(chain.produceBlock(genesis.Timestamp().Add(testPeriod)), ShouldBeNil)
+		write := func(chain *Chain, query string) *types.QueryAsTx {
+			req := request(types.WriteQuery, query)
+			resp, err := chain.Query(req, true)
+			So(err, ShouldBeNil)
+			return &types.QueryAsTx{Request: req, Response: &resp.Header}
+		}
+		turn := 0
+		// produce makes a block, which should have these writes with the first responses to them
+		produce := func(chain *Chain, writes ...*types.QueryAsTx) (block *types.Block) {
+			turn++
+			So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(turn)*testPeriod)), ShouldBeNil)
 			last := chain.rt.getHead().node
+			So(last.height, ShouldEqual, turn)
 			block, err := chain.fetchBlockByIndexKey(last.indexKey())
 			So(err, ShouldBeNil)
+			So(block.QueryTxs, ShouldHaveLength, len(writes))
+			for i, w := range writes {
+				So(block.QueryTxs[i].Request.Header.Hash(), ShouldEqual, w.Request.Header.Hash())
+				So(block.QueryTxs[i].Response.Hash(), ShouldEqual, w.Response.Hash())
+				So(block.QueryTxs[i].Response.LogOffset, ShouldEqual, w.Response.LogOffset)
+			}
+			kept, err := chain.keptWrites(chain.st.Seq())
+			So(err, ShouldBeNil)
+			So(kept, ShouldBeEmpty)
+			return
+		}
+		// save saves the data file, and the chain starts with the saved one after restore
+		save := func() (restore func()) {
+			data, err := os.ReadFile(prefix)
+			So(err, ShouldBeNil)
+			return func() { So(os.WriteFile(prefix, data, 0600), ShouldBeNil) }
+		}
+		Convey("Its next block should have the writes from before a restart", func() {
+			canceled, cancel := context.WithCancel(ctx)
+			chain := start(canceled)
+			writes := []*types.QueryAsTx{write(chain, "CREATE TABLE t (a INT)"), write(chain, "INSERT INTO t VALUES (1)")}
+			// The chain stops while it waits for the response of a read
+			_, _, err := chain.st.Query(request(types.ReadQuery, "SELECT a FROM t"), false)
+			So(err, ShouldBeNil)
+			cancel()
+			So(chain.produceBlock(genesis.Timestamp().Add(testPeriod)), ShouldEqual, context.Canceled)
 			So(chain.Stop(), ShouldBeNil)
-			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
 
-			chain = start(other)
+			chain = start(ctx)
+			writes = append(writes, write(chain, "INSERT INTO t VALUES (2)"))
+			So(writes[2].Response.LogOffset, ShouldEqual, 2)
+			produce(chain, writes...)
+			produce(chain, write(chain, "INSERT INTO t VALUES (3)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that was kept but not committed", func() {
+			// Its client got an error or no answer
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			req := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
+			resp := &types.Response{Header: types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
+				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: 1, AffectedRows: 1,
+			}}}
+			So(chain.keepWrite(req, resp), ShouldBeNil)
+			produce(chain, first)
+			Convey("should give way to the next one", func() {
+				produce(chain, write(chain, "INSERT INTO t VALUES (2)"))
+			})
+			Convey("should run after a restart", func() {
+				So(chain.Stop(), ShouldBeNil)
+				chain = start(ctx)
+				last := write(chain, "INSERT INTO t VALUES (2)")
+				So(last.Response.LogOffset, ShouldEqual, 2)
+				produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
+			})
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should execute the writes that its state has lost", func() {
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)"))
+			So(chain.Stop(), ShouldBeNil)
+			restore := save()
+			chain = start(ctx)
+			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
+			produce(chain, write(chain, "INSERT INTO t VALUES (2)"))
+			writes := []*types.QueryAsTx{write(chain, "INSERT INTO t VALUES (3)"), write(chain, "INSERT INTO t VALUES (4)")}
+			So(chain.Stop(), ShouldBeNil)
+
+			restore()
+			chain = start(ctx)
+			_, resp, err := chain.st.Query(request(types.ReadQuery, "SELECT a FROM t ORDER BY rowid"), false)
+			So(err, ShouldBeNil)
+			So(resp.Payload.Rows, ShouldResemble, []types.ResponseRow{
+				{Values: []interface{}{int64(1)}}, {Values: []interface{}{int64(2)}},
+				{Values: []interface{}{int64(3)}}, {Values: []interface{}{int64(4)}},
+			})
+			chain.st.CommitEx() // the read
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (5)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should take back a block of its own that it has lost", func() {
+			chain := start(ctx)
+			w := write(chain, "CREATE TABLE t (a INT)")
+			block := produce(chain, w)
+			last := chain.rt.getHead().node
+			So(chain.Stop(), ShouldBeNil)
+			// The block and the end of the kept write were one change
+			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
+			So(chain.keepWrite(w.Request, &types.Response{Header: *w.Response}), ShouldBeNil)
+
+			chain = start(ctx)
 			So(chain.rt.getHead().Height, ShouldEqual, 0)
 			chain.rt.SetNextTurn(last.height + 1)
 			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
-			So(write(chain, "INSERT INTO t VALUES (1)"), ShouldEqual, 1)
-			So(chain.Stop(), ShouldBeNil)
-		})
-		Convey("It should replay the stored blocks whose writes its state has lost", func() {
-			chain := start(config.Server)
-			for i := 0; i < 3; i++ {
-				So(write(chain, fmt.Sprintf("CREATE TABLE t%d (a INT)", i)), ShouldEqual, i)
-				So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(i+1)*testPeriod)), ShouldBeNil)
-				if i == 0 {
-					So(chain.Stop(), ShouldBeNil)
-					data, err := os.ReadFile(prefix)
-					So(err, ShouldBeNil)
-					So(os.WriteFile(prefix+"-old", data, 0600), ShouldBeNil)
-					chain = start(config.Server)
-				}
-			}
-			So(chain.Stop(), ShouldBeNil)
-			config.DataFile = prefix + "-old"
-			chain = start(other)
-			So(write(chain, "INSERT INTO t2 VALUES (1)"), ShouldEqual, 3)
+			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 	})
@@ -691,13 +754,11 @@ func TestMultiChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error occurred: %v", err)
 	}
-	for i, v := range chains {
-		cli, err := newRandomNode(v.chain, i == 0)
-		if err != nil {
-			t.Fatalf("error occurred: %v", err)
-		}
-		err = cli.sendQuery(req)
-		if err != nil {
+	if err = cli.sendQuery(req); err != nil {
+		t.Fatalf("error occurred: %v", err)
+	}
+	for _, v := range chains[1:] {
+		if _, _, err = v.chain.st.Query(req, false); err != nil {
 			t.Fatalf("error occurred: %v", err)
 		}
 	}

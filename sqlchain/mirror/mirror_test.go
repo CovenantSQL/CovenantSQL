@@ -263,7 +263,7 @@ func TestSaveBlock(t *testing.T) {
 		So(err, ShouldBeNil)
 		strg, err := xs.NewSqlite(FJ(t.TempDir(), "db"))
 		So(err, ShouldBeNil)
-		s := &Service{dbID: "db", st: x.NewState("", strg)}
+		s := &Service{dbID: "db", st: x.NewState("", strg, nil)}
 		Reset(func() { So(s.st.Close(), ShouldBeNil) })
 
 		request := func(qt types.QueryType, dbID proto.DatabaseID, pattern string) *types.Request {

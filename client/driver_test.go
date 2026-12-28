@@ -297,7 +297,7 @@ func TestWaitDBCreation(t *testing.T) {
 		defer stopTestService()
 		defer stopPeersUpdater()
 
-		err = WaitDBCreation(ctx, "covenantsql://db")
+		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
 
 		_, dsn, err = Create(ResourceMeta{})

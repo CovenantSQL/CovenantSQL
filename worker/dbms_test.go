@@ -86,7 +86,7 @@ func TestDBMS(t *testing.T) {
 
 		nodeID, err = kms.GetLocalNodeID()
 
-		dbAddr := proto.AccountAddress(hash.HashH([]byte{'d', 'b'}))
+		dbAddr := proto.AccountAddress(hash.HashH([]byte(rootDir))) // see testDatabaseID
 		dbID := dbAddr.DatabaseID()
 		dbAddr2 := proto.AccountAddress(hash.HashH([]byte{'a', 'b'}))
 		dbID2 := dbAddr2.DatabaseID()

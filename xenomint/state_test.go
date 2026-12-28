@@ -52,6 +52,26 @@ func blockOf(req *types.Request, offset uint64) *types.Block {
 	}}}
 }
 
+// keptWrites keeps the writes of a miner by their offset, as the chain does in LevelDB.
+type keptWrites map[uint64]*types.QueryAsTx
+
+func (k keptWrites) keep(req *types.Request, resp *types.Response) error {
+	k[resp.Header.LogOffset] = &types.QueryAsTx{Request: req, Response: &resp.Header}
+	return nil
+}
+
+// block returns a block with the writes below seq, which are no longer kept.
+func (k keptWrites) block(seq uint64) *types.Block {
+	b := &types.Block{}
+	for offset := uint64(0); offset < seq; offset++ {
+		if w, ok := k[offset]; ok {
+			b.QueryTxs = append(b.QueryTxs, w)
+			delete(k, offset)
+		}
+	}
+	return b
+}
+
 func TestState(t *testing.T) {
 	Convey("Given a chain state object", t, func() {
 		var (
@@ -59,13 +79,14 @@ func TestState(t *testing.T) {
 			fl1          = path.Join(testingDataDir, fmt.Sprint(t.Name(), "x1"))
 			fl2          = path.Join(testingDataDir, fmt.Sprint(t.Name(), "x2"))
 			st1, st2     *State
+			kept1        = keptWrites{}
 			strg1, strg2 xi.Storage
 			err          error
 		)
 		strg1, err = xs.NewSqlite(fmt.Sprint("file:", fl1))
 		So(err, ShouldBeNil)
 		So(strg1, ShouldNotBeNil)
-		st1 = NewState(nodeID, strg1)
+		st1 = NewState(nodeID, strg1, kept1.keep)
 		So(st1, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
@@ -81,7 +102,7 @@ func TestState(t *testing.T) {
 		strg2, err = xs.NewSqlite(fmt.Sprint("file:", fl2))
 		So(err, ShouldBeNil)
 		So(strg1, ShouldNotBeNil)
-		st2 = NewState(nodeID, strg2)
+		st2 = NewState(nodeID, strg2, nil)
 		So(st1, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
@@ -219,7 +240,7 @@ func TestState(t *testing.T) {
 					So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 				}
 				So(st2.ReplayBlock(blockOf(
-					buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)}), st2.getSeq(),
+					buildRequest(types.WriteQuery, []types.Query{buildQuery(q, 1)}), st2.Seq(),
 				)), ShouldWrap, sqlite3.ErrMultipleStatements)
 			}
 			for _, st := range []*State{st1, st2} {
@@ -313,7 +334,7 @@ func TestState(t *testing.T) {
 			_, resp, err = st1.Query(req, true)
 			So(err, ShouldBeNil)
 			So(resp, ShouldNotBeNil)
-			st1.CommitEx()
+			kept1.block(st1.Seq())
 			_, resp, err = st2.Query(req, false)
 			So(err, ShouldBeNil)
 			So(resp, ShouldNotBeNil)
@@ -337,7 +358,7 @@ func TestState(t *testing.T) {
 				_, resp, err = st1.Query(req, true)
 				So(err, ShouldEqual, ErrInvalidRequest)
 				So(resp, ShouldBeNil)
-				err = st1.ReplayBlock(blockOf(req, st1.getSeq()))
+				err = st1.ReplayBlock(blockOf(req, st1.Seq()))
 				So(err, ShouldWrap, ErrInvalidRequest)
 			})
 			Convey("The state should report error on malformed queries", func() {
@@ -349,7 +370,7 @@ func TestState(t *testing.T) {
 				st1.Stat(id1)
 				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`XXXXXX INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
-				}), st1.getSeq()))
+				}), st1.Seq()))
 				So(err, ShouldNotBeNil)
 				_, resp, err = st1.Query(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
@@ -359,7 +380,7 @@ func TestState(t *testing.T) {
 				st1.Stat(id1)
 				err = st1.ReplayBlock(blockOf(buildRequest(types.WriteQuery, []types.Query{
 					buildQuery(`INSERT INTO t2 (k, v) VALUES (?, ?)`, values[0]...),
-				}), st1.getSeq()))
+				}), st1.Seq()))
 				So(err, ShouldNotBeNil)
 				st1.Stat(id1)
 				_, resp, err = st1.Query(buildRequest(types.ReadQuery, []types.Query{
@@ -459,12 +480,11 @@ func TestState(t *testing.T) {
 			Convey("The state should skip read query while replaying", func() {
 				err = st1.ReplayBlock(blockOf(buildRequest(types.ReadQuery, []types.Query{
 					buildQuery(`SELECT * FROM t1`),
-				}), st1.getSeq()))
+				}), st1.Seq()))
 				So(err, ShouldBeNil)
 			})
 			Convey("The state should be reproducible in another instance", func() {
 				var (
-					qt   *QueryTracker
 					reqs = []*types.Request{
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
@@ -480,11 +500,9 @@ func TestState(t *testing.T) {
 					}
 				)
 				for i := range reqs {
-					qt, resp, err = st1.Query(reqs[i], true)
+					_, resp, err = st1.Query(reqs[i], true)
 					So(err, ShouldBeNil)
-					So(qt, ShouldNotBeNil)
 					So(resp, ShouldNotBeNil)
-					qt.UpdateResp(resp)
 					// Execute on st2 as a follower
 					_, _, err = st2.Query(reqs[i], false)
 					So(err, ShouldBeNil)
@@ -506,7 +524,6 @@ func TestState(t *testing.T) {
 			})
 			Convey("When queries are committed to blocks on state instance #1", func() {
 				var (
-					qt   *QueryTracker
 					reqs = []*types.Request{
 						buildRequest(types.WriteQuery, []types.Query{
 							buildQuery(`INSERT INTO t1 (k, v) VALUES (?, ?)`, values[0]...),
@@ -527,25 +544,12 @@ func TestState(t *testing.T) {
 				)
 				for i := range reqs {
 					var resp *types.Response
-					qt, resp, err = st1.Query(reqs[i], true)
+					_, resp, err = st1.Query(reqs[i], true)
 					So(err, ShouldBeNil)
-					So(qt, ShouldNotBeNil)
 					So(resp, ShouldNotBeNil)
-					qt.UpdateResp(resp)
 					// Commit block if matches the next commit point
 					if cmtpos < len(cmtps) && i == cmtps[cmtpos] {
-						var qts []*QueryTracker
-						_, qts = st1.CommitEx()
-						So(qts, ShouldNotBeNil)
-						blocks[cmtpos] = &types.Block{
-							QueryTxs: make([]*types.QueryAsTx, len(qts)),
-						}
-						for i, v := range qts {
-							blocks[cmtpos].QueryTxs[i] = &types.QueryAsTx{
-								Request:  v.Req,
-								Response: &v.Resp.Header,
-							}
-						}
+						blocks[cmtpos] = kept1.block(st1.Seq())
 						cmtpos++
 					}
 				}
@@ -894,7 +898,7 @@ func TestSerializableState(t *testing.T) {
 		storage, err = xs.NewSqlite(fmt.Sprint("file:", filePath))
 		So(err, ShouldBeNil)
 		So(storage, ShouldNotBeNil)
-		state = NewState(nodeID, storage)
+		state = NewState(nodeID, storage, nil)
 		So(state, ShouldNotBeNil)
 		Reset(func() {
 			// Clean database file after each pass
@@ -1056,11 +1060,12 @@ func TestSerializableState(t *testing.T) {
 func TestWriteRequest(t *testing.T) {
 	Convey("Given a leader, a follower and a miner that replays the blocks of the leader", t, func() {
 		var (
+			kept = keptWrites{}
 			open = func(name string) (st *State) {
 				fl := path.Join(t.TempDir(), name)
 				strg, err := xs.NewSqlite(fmt.Sprint("file:", fl))
 				So(err, ShouldBeNil)
-				st = NewState(nodeID, strg)
+				st = NewState(nodeID, strg, kept.keep)
 				Reset(func() { So(st.Close(), ShouldBeNil) })
 				return
 			}
@@ -1072,20 +1077,13 @@ func TestWriteRequest(t *testing.T) {
 					queries = append(queries, buildQuery(q))
 				}
 				req := buildRequest(types.WriteQuery, queries)
-				ref, resp, err := leader.QueryWithContext(ctx, req, true)
+				_, _, err := leader.QueryWithContext(ctx, req, true)
 				_, _, ferr := follower.QueryWithContext(ctx, req, false)
 				So(ferr == nil, ShouldEqual, err == nil)
-				if err == nil {
-					ref.UpdateResp(resp)
-				}
 				return err
 			}
 			replicate = func() {
-				_, queries := leader.CommitEx()
-				block := &types.Block{}
-				for _, q := range queries {
-					block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: q.Req, Response: &q.Resp.Header})
-				}
+				block := kept.block(leader.Seq())
 				So(replica.ReplayBlock(block), ShouldBeNil)
 				So(follower.ReplayBlock(block), ShouldBeNil)
 			}
@@ -1119,14 +1117,14 @@ func TestWriteRequest(t *testing.T) {
 		// unchanged checks that a request had no effect, and that a write after it has one.
 		unchanged := func() {
 			for _, st := range []*State{leader, follower} {
-				So(st.getSeq(), ShouldEqual, 2)
+				So(st.Seq(), ShouldEqual, 2)
 				So(read(st, `SELECT a FROM t`), ShouldResemble, row1)
 				So(read(st, `SELECT name FROM sqlite_master WHERE type = 'table'`), ShouldHaveLength, 1)
 			}
 			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
 			replicate()
 			for _, st := range []*State{leader, follower, replica} {
-				So(st.getSeq(), ShouldEqual, 3)
+				So(st.Seq(), ShouldEqual, 3)
 				So(read(st, `SELECT a FROM t`), ShouldResemble, row3)
 			}
 		}
@@ -1166,6 +1164,8 @@ func TestWriteRequest(t *testing.T) {
 			setHook(func() int { return 1 })
 			So(write(ctx, `INSERT INTO t VALUES (2)`), ShouldNotBeNil)
 			setHook(nil)
+			// It was kept, and the next write takes its place
+			So(kept, ShouldContainKey, uint64(2))
 			unchanged()
 		})
 		request := func(q string) *types.Request {
@@ -1210,7 +1210,7 @@ func TestWriteRequest(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("reads and writes timed out")
 			}
-			So(leader.getSeq(), ShouldEqual, 102)
+			So(leader.Seq(), ShouldEqual, 102)
 		})
 		Convey("A block of another miner should not drop the writes that no block has", func() {
 			Convey("If it has no writes", func() {
@@ -1220,8 +1220,7 @@ func TestWriteRequest(t *testing.T) {
 				unchanged()
 			})
 			Convey("If it has a write that this miner executed before", func() {
-				_, queries := leader.CommitEx()
-				block := blockOf(queries[0].Req, 0)
+				block := kept.block(leader.Seq())
 				So(replica.ReplayBlock(block), ShouldBeNil)
 				So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
 				So(leader.ReplayBlock(block), ShouldBeNil)
@@ -1230,8 +1229,7 @@ func TestWriteRequest(t *testing.T) {
 			})
 			Convey("If it has a newer write", func() {
 				So(leader.ReplayBlock(blockOf(request(`INSERT INTO t VALUES (3)`), 2)), ShouldBeNil)
-				_, queries := leader.CommitEx()
-				So(queries, ShouldHaveLength, 1)
+				So(kept.block(leader.Seq()).QueryTxs, ShouldHaveLength, 1)
 			})
 		})
 		for _, c := range []struct {
@@ -1246,8 +1244,6 @@ func TestWriteRequest(t *testing.T) {
 				block := blockOf(request(`INSERT INTO t VALUES (2)`), 2)
 				block.QueryTxs = append(block.QueryTxs, c.last.QueryTxs...)
 				So(follower.ReplayBlock(block), ShouldNotBeNil)
-				_, queries := follower.CommitEx()
-				So(queries, ShouldBeEmpty)
 				unchanged()
 			})
 		}
@@ -1258,10 +1254,10 @@ func TestWriteRequest(t *testing.T) {
 			refused := &types.Block{QueryTxs: append(block.QueryTxs[:2:2],
 				blockOf(request(`INSERT INTO t VALUES (1)`), 4).QueryTxs...)}
 			So(follower.ReplayBlock(refused), ShouldNotBeNil)
-			So(follower.getSeq(), ShouldEqual, 3)
+			So(follower.Seq(), ShouldEqual, 3)
 			So(read(follower, `SELECT a FROM t`), ShouldResemble, row3)
 			So(follower.ReplayBlock(block), ShouldBeNil)
-			So(follower.getSeq(), ShouldEqual, 4)
+			So(follower.Seq(), ShouldEqual, 4)
 			So(read(follower, `SELECT a FROM t`), ShouldHaveLength, 3)
 		})
 		for _, module := range []string{"fts3", "fts4"} {
@@ -1292,7 +1288,7 @@ func TestWriteRequest(t *testing.T) {
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)
 			replicate()
 			for _, st := range []*State{leader, follower, replica} {
-				So(st.getSeq(), ShouldEqual, 5)
+				So(st.Seq(), ShouldEqual, 5)
 				So(read(st, `SELECT sum(a) FROM t`), ShouldResemble,
 					[]types.ResponseRow{{Values: []interface{}{int64(7)}}})
 			}
@@ -1303,50 +1299,62 @@ func TestWriteRequest(t *testing.T) {
 func TestRestart(t *testing.T) {
 	for _, how := range []string{"stopped", "killed"} {
 		Convey("Given miners that were "+how+" after a write that no block has", t, func() {
+			type miner struct {
+				*State
+				file string
+				kept keptWrites
+			}
 			var (
-				files = make(map[*State]string)
-				open  = func(file string) (st *State) {
-					strg, err := xs.NewSqlite(fmt.Sprint("file:", file))
+				open = func(m *miner) *miner {
+					strg, err := xs.NewSqlite(fmt.Sprint("file:", m.file))
 					So(err, ShouldBeNil)
-					st = NewState(nodeID, strg)
-					files[st] = file
-					Reset(func() { So(st.Close(), ShouldBeNil) })
-					return
+					m.State = NewState(nodeID, strg, m.kept.keep)
+					Reset(func() { So(m.Close(), ShouldBeNil) })
+					return m
 				}
-				restart = func(st *State) *State {
-					file := files[st]
-					if how == "stopped" {
-						So(st.Close(), ShouldBeNil)
-						return open(file)
+				restart = func(ms ...**miner) {
+					for _, m := range ms {
+						next := &miner{file: (*m).file, kept: (*m).kept}
+						if how == "stopped" {
+							So((*m).Close(), ShouldBeNil)
+						} else { // a killed miner leaves its files as they are now
+							next.file += "-killed"
+							for _, suffix := range []string{"", "-wal"} {
+								data, err := os.ReadFile((*m).file + suffix)
+								So(err, ShouldBeNil)
+								So(os.WriteFile(next.file+suffix, data, 0600), ShouldBeNil)
+							}
+						}
+						*m = open(next)
 					}
-					// A killed miner leaves its files as they are now
-					for _, suffix := range []string{"", "-wal"} {
-						data, err := os.ReadFile(file + suffix)
-						So(err, ShouldBeNil)
-						So(os.WriteFile(file+"-killed"+suffix, data, 0600), ShouldBeNil)
-					}
-					return open(file + "-killed")
 				}
-				dir                      = t.TempDir()
-				leader, follower, mirror = open(path.Join(dir, "leader")), open(path.Join(dir, "follower")), open(path.Join(dir, "mirror"))
+				dir    = t.TempDir()
+				create = func(name string) *miner {
+					return open(&miner{file: path.Join(dir, name), kept: keptWrites{}})
+				}
+				leader, follower, other, mirror = create("leader"), create("follower"), create("other"), create("mirror")
 
-				write = func(q string) {
+				// write is a write that reaches first from a client, and the others at once from first
+				write = func(q string, first *miner, others ...*miner) {
 					req := buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
-					ref, resp, err := leader.Query(req, true)
+					_, _, err := first.Query(req, true)
 					So(err, ShouldBeNil)
-					ref.UpdateResp(resp)
-					_, _, err = follower.Query(req, false)
-					So(err, ShouldBeNil)
-				}
-				produce = func() (block *types.Block) {
-					block = &types.Block{}
-					_, queries := leader.CommitEx()
-					for _, q := range queries {
-						block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: q.Req, Response: &q.Resp.Header})
+					for _, m := range others {
+						_, _, err = m.Query(req, false)
+						So(err, ShouldBeNil)
 					}
-					return
 				}
-				rows = func(st *State) (rows []int64) {
+				// replicate sends a block of the producer to the others, twice: a miner that stops before it
+				// has stored the block gets it again
+				replicate = func(producer *miner, others ...**miner) {
+					block := producer.kept.block(producer.Seq())
+					for _, m := range others {
+						So((*m).ReplayBlock(block), ShouldBeNil)
+						restart(m)
+						So((*m).ReplayBlock(block), ShouldBeNil)
+					}
+				}
+				rows = func(st *miner) (rows []int64) {
 					_, resp, err := st.Query(buildRequest(types.ReadQuery, []types.Query{
 						buildQuery(`SELECT a FROM t ORDER BY rowid`),
 					}), false)
@@ -1357,39 +1365,29 @@ func TestRestart(t *testing.T) {
 					return
 				}
 			)
-			write(`CREATE TABLE t (a INT)`)
-			write(`INSERT INTO t VALUES (1)`)
-			block := produce()
-			So(follower.ReplayBlock(block), ShouldBeNil)
-			So(mirror.ReplayBlock(block), ShouldBeNil)
-			write(`INSERT INTO t VALUES (2)`)
-
-			Convey("The others should execute the writes of a block that they do not have, and only those", func() {
-				follower, mirror = restart(follower), restart(mirror)
-				write(`INSERT INTO t VALUES (3)`)
-				block := produce()
-				So(follower.ReplayBlock(block), ShouldBeNil)
-				So(mirror.ReplayBlock(block), ShouldBeNil)
-				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
-				So(rows(mirror), ShouldResemble, []int64{1, 2, 3})
-
-				// They stopped before they had stored the block, and get it again
-				follower, mirror = restart(follower), restart(mirror)
-				So(follower.ReplayBlock(block), ShouldBeNil)
-				So(mirror.ReplayBlock(block), ShouldBeNil)
-				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
-				So(rows(mirror), ShouldResemble, []int64{1, 2, 3})
+			Convey("Strong consistency: all should execute each write once", func() {
+				write(`CREATE TABLE t (a INT)`, leader, follower, other)
+				write(`INSERT INTO t VALUES (1)`, leader, follower, other)
+				replicate(leader, &follower, &other, &mirror)
+				write(`INSERT INTO t VALUES (2)`, leader, follower, other)
+				restart(&leader, &follower, &mirror)
+				write(`INSERT INTO t VALUES (3)`, leader, follower, other)
+				replicate(leader, &follower, &other, &mirror)
+				for _, m := range []*miner{leader, follower, other, mirror} {
+					So(rows(m), ShouldResemble, []int64{1, 2, 3})
+				}
 			})
-			Convey("The others should accept the next block of a leader that starts from its last block", func() {
-				leader, follower, mirror = restart(leader), restart(follower), restart(mirror)
-				So(leader.SetSeq(2), ShouldBeNil)
-				write(`INSERT INTO t VALUES (3)`)
-				block := produce()
-				So(follower.ReplayBlock(block), ShouldBeNil)
-				So(mirror.ReplayBlock(block), ShouldBeNil)
-				So(rows(leader), ShouldResemble, []int64{1, 2, 3})
-				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
-				So(restart(leader).getSeq(), ShouldEqual, 3)
+			Convey("Eventual consistency: all should execute the writes of a miner that is not the leader", func() {
+				write(`CREATE TABLE t (a INT)`, follower)
+				write(`INSERT INTO t VALUES (1)`, follower)
+				replicate(follower, &leader, &other, &mirror)
+				write(`INSERT INTO t VALUES (2)`, follower)
+				restart(&follower)
+				write(`INSERT INTO t VALUES (3)`, follower)
+				replicate(follower, &leader, &other, &mirror)
+				for _, m := range []*miner{leader, follower, other, mirror} {
+					So(rows(m), ShouldResemble, []int64{1, 2, 3})
+				}
 			})
 		})
 	}

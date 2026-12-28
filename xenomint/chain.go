@@ -52,7 +52,7 @@ func NewChain(filename string) (c *Chain, err error) {
 		return
 	}
 	c = &Chain{
-		state: NewState(nodeID, strg),
+		state: NewState(nodeID, strg, nil),
 		priv:  priv,
 	}
 	return
@@ -87,7 +87,9 @@ func (c *Chain) Query(req *types.Request) (resp *types.Response, err error) {
 		return
 	}
 	signed = time.Since(start)
-	ref.UpdateResp(resp)
+	if ref != nil {
+		ref.UpdateResp(resp)
+	}
 	updated = time.Since(start)
 	return
 }

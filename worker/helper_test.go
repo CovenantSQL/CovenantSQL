@@ -125,6 +125,7 @@ func initNode() (cleanupFunc func(), server *rpc.Server, err error) {
 	if d, err = os.MkdirTemp("", "db_test_"); err != nil {
 		return
 	}
+	testDatabaseID = proto.DatabaseID(hash.THashH([]byte(d)).String())
 
 	// init conf
 	_, testFile, _, _ := runtime.Caller(0)

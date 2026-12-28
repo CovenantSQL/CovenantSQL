@@ -89,7 +89,7 @@ func BenchmarkDBWrite(b *testing.B) {
 	if err == nil {
 		defer strg.Close()
 	}
-	state = x.NewState(n.ToRawNodeID().ToNodeID(), strg)
+	state = x.NewState(n.ToRawNodeID().ToNodeID(), strg, nil)
 	defer state.Close()
 
 	b.ResetTimer()

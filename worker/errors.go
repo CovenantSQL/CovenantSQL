@@ -28,8 +28,7 @@ var (
 	// ErrNotExists defines errors on manipulating a non-exists database instance.
 	ErrNotExists = errors.New("database instance not exists")
 	// ErrNotCaughtUp indicates that the database still has to fetch blocks that this node has missed, or
-	// that this node has lost a write or could not store one. The latter two last until somebody does what
-	// the log of the miner says.
+	// that it has lost a write. The latter lasts until somebody does what the log of the miner says.
 	ErrNotCaughtUp = errors.New("database instance has not caught up yet")
 	// ErrInvalidDBConfig defines errors on received invalid db config from block producer.
 	ErrInvalidDBConfig = errors.New("invalid database configuration")

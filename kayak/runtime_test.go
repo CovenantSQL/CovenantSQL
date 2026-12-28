@@ -131,7 +131,6 @@ func (s *sqliteStorage) Close() {
 
 // recorder records the requests that it executes.
 type recorder struct {
-	kt.Handler
 	checked  func()
 	decoded  func()
 	requests []string
@@ -758,28 +757,36 @@ func TestRuntime(t *testing.T) {
 		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
 		So(err, ShouldBeNil)
 		So(peers.Sign(privKey), ShouldBeNil)
-		// write stops the leader at the point that at gets the stop for.
-		write := func(at func(h *recorder, w *hookedWal, stop func())) {
+		// write stops the leader at the point that at chooses.
+		write := func(at func(h *recorder, w *hookedWal, rt *kayak.Runtime, mem *kl.MemWal)) {
 			handler, mem := &recorder{}, kl.NewMemWal()
 			wal := &hookedWal{Wal: mem}
 			rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
-				Handler: handler, Peers: peers, Wal: wal, NodeID: leader, PrepareTimeout: time.Second, CommitTimeout: time.Hour,
+				Handler: handler, Peers: peers, Wal: wal, NodeID: leader, PrepareTimeout: time.Second,
 			})
 			So(err, ShouldBeNil)
 			So(rt.Start(), ShouldBeNil)
-			at(handler, wal, func() {
-				_ = rt.Shutdown()
-				mem.Close()
-			})
+			defer func() { _ = rt.Shutdown() }()
+			at(handler, wal, rt, mem)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _, err = rt.Apply(ctx, "a")
 			So(err, ShouldWrap, kt.ErrStopped)
 			So(handler.requests, ShouldBeEmpty)
 		}
-		// Before the prepare log is written, and after it
-		write(func(h *recorder, _ *hookedWal, stop func()) { h.checked = stop })
-		write(func(_ *recorder, w *hookedWal, stop func()) { w.written = stop })
+		// Before the prepare log
+		write(func(h *recorder, _ *hookedWal, rt *kayak.Runtime, mem *kl.MemWal) {
+			h.checked = func() {
+				_ = rt.Shutdown()
+				mem.Close()
+			}
+		})
+		// Before the commit queue
+		write(func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
+			w.written = func() { _ = rt.Shutdown() }
+		})
+		// Before the commit log
+		write(func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
 	})
 }
 

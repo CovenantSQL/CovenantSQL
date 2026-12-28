@@ -137,6 +137,7 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 
 	if l, err = r.newLog(req.ctx, kt.LogCommit, logData); err != nil {
 		// serve error, leader could not write log
+		req.result.Set(&commitResult{err: err})
 		return
 	}
 

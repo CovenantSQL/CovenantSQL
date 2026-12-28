@@ -392,6 +392,12 @@ func (s *State) WriteAt(req *types.Request, offset uint64, keep bool) (resp *typ
 	s.Lock()
 	defer s.Unlock()
 	seq := s.Seq()
+	i, found := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
+		return cmp.Compare(w.offset, offset)
+	})
+	if found && s.early[i].req.Header.Hash() == req.Header.Hash() {
+		keep = s.early[i].keep // Kayak has a write that the leader has kept before
+	}
 	if keep && offset == seq {
 		if resp, err = s.write(context.Background(), req, keep); err == nil {
 			_ = s.writeEarly()
@@ -402,14 +408,10 @@ func (s *State) WriteAt(req *types.Request, offset uint64, keep bool) (resp *typ
 		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
 		return
 	}
-	w := earlyWrite{offset, req, keep}
-	i, found := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
-		return cmp.Compare(w.offset, offset)
-	})
-	if !found {
+	if w := (earlyWrite{offset, req, keep}); found {
+		s.early[i] = w // an older one with this offset does not run
+	} else {
 		s.early = slices.Insert(s.early, i, w)
-	} else if s.early[i].req.Header.Hash() != req.Header.Hash() {
-		s.early[i] = w // the leader has given the offset to another one
 	}
 	// The leader needs all of them, because it must not give their offsets to others
 	if s.keep == nil && len(s.early) > maxEarly {

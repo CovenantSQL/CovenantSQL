@@ -284,7 +284,8 @@ func (s *State) write(
 		}
 	}()
 
-	if tx, err = s.strg.Writer().BeginTx(ctx, nil); err != nil {
+	// ctx only cancels the execution: once a write is kept, it has to be committed
+	if tx, err = s.strg.Writer().Begin(); err != nil {
 		return
 	}
 	defer func() {

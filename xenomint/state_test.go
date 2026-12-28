@@ -1149,6 +1149,19 @@ func TestWriteRequest(t *testing.T) {
 			So(write(canceled, `INSERT INTO t VALUES (2)`), ShouldWrap, context.Canceled)
 			unchanged()
 		})
+		Convey("A request that is canceled after its execution should be committed", func() {
+			canceled, cancel := context.WithCancel(ctx)
+			defer cancel()
+			leader.keep = func(req *types.Request, resp *types.Response) error {
+				cancel()
+				return kept.keep(req, resp)
+			}
+			_, _, err := leader.QueryWithContext(canceled, buildRequest(types.WriteQuery, []types.Query{
+				buildQuery(`INSERT INTO t VALUES (3)`),
+			}), true)
+			So(err, ShouldBeNil)
+			So(read(leader, `SELECT a FROM t`), ShouldResemble, row3)
+		})
 		Convey("A request whose transaction cannot be committed should change nothing", func() {
 			setHook := func(hook func() int) {
 				for _, st := range []*State{leader, follower} {

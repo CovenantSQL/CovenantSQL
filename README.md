@@ -207,7 +207,7 @@ If you are a developper of password management tools just like [1Password](https
 
 #### IoT storage
 
-CQL miners are deployed globally, IoT node can write to nearest CQL miner directly.
+CQL miners are deployed globally, IoT nodes can write to a CQL miner directly.
 
 1. Cheaper: Without passing all the traffic through a gateway, you can save a large bandwidth fee. And, CQL is a shared economic database which makes storage cheaper.
 2. Faster: CQL consensus protocol is designed for Internet where network latency is unavoidable.

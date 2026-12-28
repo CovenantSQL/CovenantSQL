@@ -128,6 +128,25 @@ func (s *sqliteStorage) Close() {
 	}
 }
 
+// recorder records the requests that it executes.
+type recorder struct {
+	kt.Handler
+	requests []string
+}
+
+func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
+	return string(data), nil
+}
+
+func (r *recorder) Check(interface{}) error {
+	return nil
+}
+
+func (r *recorder) Commit(req interface{}, isLeader bool) (result interface{}, err error) {
+	r.requests = append(r.requests, req.(string))
+	return
+}
+
 type fakeMux struct {
 	mux map[proto.NodeID]*fakeService
 }
@@ -614,6 +633,52 @@ func TestRuntime(t *testing.T) {
 
 		So(load(1), ShouldBeNil)
 		So(load(0), ShouldWrap, kt.ErrInvalidLog)
+	})
+	Convey("test commit log that a follower gets several times", t, func() {
+		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
+		node := proto.NodeID("000005f4f22c06f76c43c4f48d5a7ec1309cc94030cbf9ebae814172884ac8b5")
+		peers := &proto.Peers{PeersHeader: proto.PeersHeader{Leader: leader, Servers: []proto.NodeID{leader, node}}}
+		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privKey), ShouldBeNil)
+		handler := &recorder{}
+		rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
+			Handler: handler, Peers: peers, Wal: kl.NewMemWal(), NodeID: node, LogWaitTimeout: time.Hour,
+		})
+		So(err, ShouldBeNil)
+		So(rt.Start(), ShouldBeNil)
+		defer func() { _ = rt.Shutdown() }()
+		apply := func(index uint64, logType kt.LogType, data []byte) error {
+			return rt.FollowerApply(leader, &kt.Log{
+				LogHeader: kt.LogHeader{Index: index, Type: logType, Producer: leader}, Data: data,
+			})
+		}
+		commitData := func(prepare, last uint64) []byte {
+			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, prepare), last)
+		}
+		So(apply(0, kt.LogPrepare, []byte("a")), ShouldBeNil)
+		So(apply(1, kt.LogPrepare, []byte("b")), ShouldBeNil)
+
+		// All of them wait for the commit log before, and then go on at once
+		errs := make(chan error, 10)
+		for i := 0; i < cap(errs); i++ {
+			go func() { errs <- apply(3, kt.LogCommit, commitData(1, 2)) }()
+		}
+		time.Sleep(100 * time.Millisecond)
+		So(apply(2, kt.LogCommit, commitData(0, 0)), ShouldBeNil)
+		succeeded := 0
+		for i := 0; i < cap(errs); i++ {
+			select {
+			case err := <-errs:
+				if err == nil {
+					succeeded++
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("a commit log is neither applied nor refused")
+			}
+		}
+		So(succeeded, ShouldEqual, 1)
+		So(handler.requests, ShouldResemble, []string{"a", "b"})
 	})
 }
 

@@ -68,19 +68,6 @@ func (r *Runtime) followerCommitResult(ctx context.Context, tm *timer.Timer, com
 		return
 	}
 
-	myLastCommit := atomic.LoadUint64(&r.lastCommit)
-
-	// check committed index
-	if lastCommit < myLastCommit {
-		// leader pushed a early index before commit
-		log.WithFields(log.Fields{
-			"head":     myLastCommit,
-			"supplied": lastCommit,
-		}).Warning("invalid last commit log")
-		res.Set(&commitResult{err: fmt.Errorf("invalid last commit log index: %w", kt.ErrInvalidLog)})
-		return
-	}
-
 	// decode prepare log
 	var logReq interface{}
 	var err error
@@ -186,6 +173,16 @@ func (r *Runtime) followerDoCommit(req *commitReq) {
 
 	// check for last commit availability
 	myLastCommit := atomic.LoadUint64(&r.lastCommit)
+	if req.lastCommit < myLastCommit {
+		// leader pushed a early index before commit, or this node has fetched a log that it also got from it
+		log.WithFields(log.Fields{
+			"head":     myLastCommit,
+			"supplied": req.lastCommit,
+		}).Warning("invalid last commit log")
+		req.result.Set(&commitResult{err: fmt.Errorf("invalid last commit log index: %w", kt.ErrInvalidLog)})
+		waitCommitTask.End()
+		return
+	}
 	if req.lastCommit != myLastCommit {
 		// TODO(): need counter for retries, infinite commit re-order would cause troubles
 		go func(req *commitReq) {

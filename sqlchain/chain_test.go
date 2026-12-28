@@ -366,6 +366,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(chain.Seq(), ShouldEqual, 0)
 			_, err = chain.writesForBlock()
 			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "waits for another miner")
 			chain.rt.SetNextTurn(last.height + 1)
 			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
 			So(chain.Seq(), ShouldEqual, 3)
@@ -469,6 +470,9 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 				chain = start(ctx)
 				_, err := chain.writesForBlock()
 				So(err == nil, ShouldEqual, ok)
+				if !ok {
+					So(err.Error(), ShouldContainSubstring, "move the storage.db3 files")
+				}
 				chain.Start(func() {})
 				So(chain.CaughtUp(), ShouldEqual, ok)
 				So(chain.Stop(), ShouldBeNil)

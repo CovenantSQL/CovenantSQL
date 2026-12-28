@@ -367,10 +367,10 @@ func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
 	return
 }
 
-// writesForBlock returns the writes that the next block of this node has. It fails if the node has
-// executed one that it no longer has, because LevelDB has lost it in a power failure, or if Kayak lacks one.
+// writesForBlock returns the writes that the next block of this node has. It fails if the node has executed
+// one that it no longer has, because LevelDB has lost it in a power failure, or if it lacks one before others.
 func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
-	next, end := c.nextOffset, c.st.End()
+	next, seq, end := c.nextOffset, c.st.Seq(), c.st.End() // in this order, because writes go on
 	if writes, err = c.keptWrites(end); err != nil || !c.isLeader {
 		return
 	}
@@ -379,11 +379,15 @@ func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 			next += uint64(len(w.Request.Payload.Queries))
 		}
 	}
-	if next < end {
+	switch {
+	case next < seq:
 		err = fmt.Errorf("the write at offset %d is lost and in no block, the next one gets %d. Stop the miner, "+
 			"move the storage.db3 files of the database away, but keep them, because they may have the only copy of "+
 			"the write, and start the miner again: it builds the database from the blocks and the Kayak logs",
 			next, end)
+	case next < end:
+		err = fmt.Errorf("this node has the write at offset %d neither in its database nor in a block or log, but a "+
+			"later one, so it waits for another miner that has it in a block", next)
 	}
 	return
 }

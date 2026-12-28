@@ -23,7 +23,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"os"
 	"path"
@@ -229,7 +228,8 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			resp := &types.Response{Header: types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
 				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: 1, AffectedRows: 1,
 			}}}
-			So(chain.keepWrite(req, resp), ShouldBeNil)
+			_, err := chain.keepWrite(req, resp)
+			So(err, ShouldBeNil)
 			produce(chain, first)
 			So(chain.Stop(), ShouldBeNil)
 			chain = start(ctx)
@@ -238,19 +238,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
 			So(chain.Stop(), ShouldBeNil)
 		})
-		Convey("A write that failed at the commit should give way to the next one", func() {
-			config.DataFile += "?_foreign_keys=1"
-			chain := start(ctx)
-			first := write(chain, "CREATE TABLE t (a INTEGER PRIMARY KEY, b INT REFERENCES t DEFERRABLE INITIALLY DEFERRED)")
-			_, err := chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1, 2)"), true)
-			So(err, ShouldNotBeNil)
-			next := write(chain, "INSERT INTO t VALUES (1, 1)")
-			So(chain.Stop(), ShouldBeNil)
-			chain = start(ctx)
-			produce(chain, first, next)
-			So(chain.Stop(), ShouldBeNil)
-		})
-		Convey("A write that failed at the commit because of the storage should run at the next start", func() {
+		Convey("A write that failed at the commit should not run at the next start", func() {
 			config.DataFile += "?_busy_timeout=1"
 			chain := start(ctx)
 			first := write(chain, "CREATE TABLE t (a INT)")
@@ -266,13 +254,10 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldNotBeNil)
 			So(lock.Close(), ShouldBeNil)
 			So(db.Close(), ShouldBeNil)
-			kept, err := chain.keptWrites(math.MaxUint64)
-			So(err, ShouldBeNil)
-			So(kept, ShouldHaveLength, 2)
 			So(chain.Stop(), ShouldBeNil)
 
 			chain = start(ctx)
-			produce(chain, first, kept[1], write(chain, "INSERT INTO t VALUES (2)"))
+			produce(chain, first, write(chain, "INSERT INTO t VALUES (1)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should execute the writes that its state has lost", func() {
@@ -306,7 +291,8 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(chain.Stop(), ShouldBeNil)
 			// The block and the end of the kept write were one change
 			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
-			So(chain.keepWrite(w.Request, &types.Response{Header: *w.Response}), ShouldBeNil)
+			_, err := chain.keepWrite(w.Request, &types.Response{Header: *w.Response})
+			So(err, ShouldBeNil)
 
 			chain = start(ctx)
 			So(chain.rt.getHead().Height, ShouldEqual, 0)

@@ -330,8 +330,8 @@ func (c *Chain) writeKey(offset uint64) []byte {
 }
 
 // keepWrite stores a write that this node has accepted from a client. It stays there until pushBlock
-// stores a block of this node that has it.
-func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (err error) {
+// stores a block of this node that has it, or until drop removes it.
+func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func() error, err error) {
 	if err = c.completeResponse(resp); err != nil {
 		return
 	}
@@ -339,7 +339,13 @@ func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (err error) 
 	if enc, err = utils.EncodeMsgPack(&types.QueryAsTx{Request: req, Response: &resp.Header}); err != nil {
 		return
 	}
-	return blkDB.Put(c.writeKey(resp.Header.LogOffset), enc.Bytes(), nil)
+	key := c.writeKey(resp.Header.LogOffset)
+	drop = func() error {
+		// Without Sync, a power failure could bring it back instead of the next write with this offset
+		return blkDB.Delete(key, &opt.WriteOptions{Sync: true})
+	}
+	err = blkDB.Put(key, enc.Bytes(), nil)
+	return
 }
 
 // keptWrites returns the kept writes below the offset end. Only those below the sequence of the state

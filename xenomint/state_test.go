@@ -56,9 +56,12 @@ func blockOf(req *types.Request, offset uint64) *types.Block {
 // keptWrites keeps the writes of a miner by their offset, as the chain does in LevelDB.
 type keptWrites map[uint64]*types.QueryAsTx
 
-func (k keptWrites) keep(req *types.Request, resp *types.Response) error {
+func (k keptWrites) keep(req *types.Request, resp *types.Response) (drop func() error, err error) {
 	k[resp.Header.LogOffset] = &types.QueryAsTx{Request: req, Response: &resp.Header}
-	return nil
+	return func() error {
+		delete(k, resp.Header.LogOffset)
+		return nil
+	}, nil
 }
 
 // block returns a block with the writes below seq, which are no longer kept.
@@ -1163,7 +1166,7 @@ func TestWriteRequest(t *testing.T) {
 		Convey("A request that is canceled after its execution should be committed", func() {
 			canceled, cancel := context.WithCancel(ctx)
 			defer cancel()
-			leader.keep = func(req *types.Request, resp *types.Response) error {
+			leader.keep = func(req *types.Request, resp *types.Response) (func() error, error) {
 				cancel()
 				return kept.keep(req, resp)
 			}
@@ -1194,8 +1197,7 @@ func TestWriteRequest(t *testing.T) {
 			setHook(func() int { return 1 })
 			So(write(ctx, `INSERT INTO t VALUES (2)`), ShouldNotBeNil)
 			setHook(nil)
-			// It was kept, and the next write takes its place
-			So(kept, ShouldContainKey, uint64(2))
+			So(kept, ShouldNotContainKey, uint64(2))
 			So(failed(leader), ShouldBeEmpty)
 			unchanged()
 		})

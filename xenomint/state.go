@@ -19,6 +19,7 @@ package xenomint
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,7 @@ import (
 type State struct {
 	sync.RWMutex
 	strg    xi.Storage
-	keep    func(*types.Request, *types.Response) error
+	keep    func(*types.Request, *types.Response) (drop func() error, err error)
 	pool    *pool
 	closed  bool
 	nodeID  proto.NodeID
@@ -48,10 +49,11 @@ type State struct {
 //
 // A write that this miner accepts from a client goes to keep right before its commit. The function has
 // to complete the response, and to store both until a block has them: a kill or a stop in between must
-// not lose them. It gets another write with the same offset if the commit fails. A State that does not
-// accept writes needs no keep.
+// not lose them. If the commit fails, the function that keep returns removes them for good, because the
+// next write gets the same offset. A State that does not accept writes needs no keep.
 func NewState(
-	nodeID proto.NodeID, strg xi.Storage, keep func(*types.Request, *types.Response) error) (s *State,
+	nodeID proto.NodeID, strg xi.Storage,
+	keep func(*types.Request, *types.Response) (drop func() error, err error)) (s *State,
 ) {
 	return &State{
 		nodeID: nodeID,
@@ -271,6 +273,8 @@ func (s *State) write(
 		start                      = time.Now()
 
 		executed, kept, committed time.Duration
+
+		drop = func() error { return nil }
 	)
 
 	defer func() {
@@ -311,8 +315,8 @@ func (s *State) write(
 		_ = tx.Rollback()
 	}()
 	if affectedRows, lastInsertID, err = execute(ctx, conn, tx, req); err != nil {
-		// Only here: a write that comes from the leader has not failed there, and one that fails after its
-		// execution can still get into a block
+		// Only here: a write that comes from the leader has not failed there, and a failure of the storage is
+		// not one of the request
 		if isLeader {
 			s.pool.setFailed(req)
 		}
@@ -335,12 +339,13 @@ func (s *State) write(
 		},
 	}
 	if isLeader && s.keep != nil {
-		if err = s.keep(req, resp); err != nil {
+		if drop, err = s.keep(req, resp); err != nil {
 			return
 		}
 	}
 	kept = time.Since(start)
 	if err = s.commit(tx, lastSeq+uint64(len(req.Payload.Queries))); err != nil {
+		err = errors.Join(err, drop())
 		return
 	}
 	committed = time.Since(start)

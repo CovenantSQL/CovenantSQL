@@ -94,7 +94,7 @@ type updateMergeItem struct {
 // CompileRules compiles the rules of a table, groups holds the user IDs of each group.
 func CompileRules(rules json.RawMessage, groups map[string][]int64) (r *Rules, err error) {
 	var enforces tableEnforces
-	// a misspelled query type would leave its queries open
+	// a misspelled query type could leave its queries open
 	d := json.NewDecoder(bytes.NewReader(rules))
 	d.DisallowUnknownFields()
 	if err = d.Decode(&enforces); err != nil {
@@ -106,27 +106,33 @@ func CompileRules(rules json.RawMessage, groups map[string][]int64) (r *Rules, e
 		rules:  make(map[RuleQueryType]*QueryRules),
 	}
 
-	r.rules[RuleQueryFind], err = compileQueryEnforces(groups, enforces.Find)
+	// A table without any rules is open to everyone. One with rules refuses what they do not cover.
+	open := len(enforces.Find)+len(enforces.Count)+len(enforces.Remove)+len(enforces.Insert)+
+		len(enforces.Update.Filter)+len(enforces.Update.Update) == 0
+
+	r.rules[RuleQueryFind], err = compileQueryEnforces(groups, enforces.Find, open)
 	if err != nil {
 		return
 	}
-	r.rules[RuleQueryCount], err = compileQueryEnforces(groups, enforces.Count)
+	r.rules[RuleQueryCount], err = compileQueryEnforces(groups, enforces.Count, open)
 	if err != nil {
 		return
 	}
-	r.rules[RuleQueryRemove], err = compileQueryEnforces(groups, enforces.Remove)
+	r.rules[RuleQueryRemove], err = compileQueryEnforces(groups, enforces.Remove, open)
 	if err != nil {
 		return
 	}
-	r.rules[RuleQueryInsert], err = compileQueryEnforces(groups, enforces.Insert)
+	r.rules[RuleQueryInsert], err = compileQueryEnforces(groups, enforces.Insert, open)
 	if err != nil {
 		return
 	}
-	r.rules[RuleQueryUpdate], err = compileQueryEnforces(groups, enforces.Update.Filter)
+	r.rules[RuleQueryUpdate], err = compileQueryEnforces(groups, enforces.Update.Filter, open)
 	if err != nil {
 		return
 	}
-	r.updateRules, err = compileQueryEnforces(groups, enforces.Update.Update)
+	// An update has to pass both. Without any rules for the values, the filter alone decides, and the
+	// caller can set any value.
+	r.updateRules, err = compileQueryEnforces(groups, enforces.Update.Update, len(enforces.Update.Update) == 0)
 	if err != nil {
 		return
 	}
@@ -136,12 +142,17 @@ func CompileRules(rules json.RawMessage, groups map[string][]int64) (r *Rules, e
 	return
 }
 
-func compileQueryEnforces(groups map[string][]int64, enforces queryEnforces) (queryRules *QueryRules, err error) {
+// compileQueryEnforces compiles the rules of a query type, open tells whether it allows a user that no
+// rule matches if there is no default.
+func compileQueryEnforces(groups map[string][]int64, enforces queryEnforces, open bool) (
+	queryRules *QueryRules, err error) {
 	queryRules = &QueryRules{
 		groupRules:     make(map[string]map[string]interface{}),
 		userRules:      make(map[string]map[string]interface{}),
 		userStateRules: make(map[string]map[string]interface{}),
-		defaultRules:   make(map[string]interface{}),
+	}
+	if open {
+		queryRules.defaultRules = make(map[string]interface{})
 	}
 
 	for enforceSubject, enforceObject := range enforces {

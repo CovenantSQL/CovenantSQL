@@ -297,7 +297,7 @@ func TestDataRules(t *testing.T) {
 
 	Convey("Users see and change their own rows only", t, func() {
 		createTable("private")
-		own := `{"s:logged_in": {"uid": "$user_id"}, "default": null}`
+		own := `{"s:logged_in": {"uid": "$user_id"}}`
 		So(configure("PUT", "/table/private/rules", fmt.Sprintf(`{"rules": {
 			"find": %[1]s, "count": %[1]s, "insert": %[1]s, "remove": %[1]s,
 			"update": {"filter": %[1]s, "update": %[1]s}}}`, own)), ShouldEqual, http.StatusOK)
@@ -378,7 +378,7 @@ func TestDataRules(t *testing.T) {
 	}
 
 	Convey("Two changes of a project at the same time both apply", t, func() {
-		const denyCount = `{"rules": {"count": {"default": null}}}`
+		const denyCount = `{"rules": {"count": {"default": null}, "find": {"default": {}}}}`
 		for n := 1; n <= 3; n++ {
 			table := fmt.Sprint("columns", n)
 			createTable(table)

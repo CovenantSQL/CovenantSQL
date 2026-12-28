@@ -32,12 +32,17 @@ import (
 
 	"github.com/CovenantSQL/CovenantSQL/client"
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/test"
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
+	x "github.com/CovenantSQL/CovenantSQL/xenomint"
+	xs "github.com/CovenantSQL/CovenantSQL/xenomint/sqlite"
 )
 
 var (
@@ -249,6 +254,69 @@ func TestStartMirrorWithoutMiners(t *testing.T) {
 		service, err := StartMirror("db", "127.0.0.1:0")
 		defer StopMirror(service)
 		So(err, ShouldBeError, "database has no miners")
+	})
+}
+
+func TestSaveBlock(t *testing.T) {
+	Convey("Given a mirror of a database", t, func() {
+		key, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		strg, err := xs.NewSqlite(FJ(t.TempDir(), "db"))
+		So(err, ShouldBeNil)
+		s := &Service{dbID: "db", st: x.NewState(sql.LevelDefault, "", strg)}
+		Reset(func() { So(s.st.Close(false), ShouldBeNil) })
+
+		request := func(qt types.QueryType, dbID proto.DatabaseID, pattern string) *types.Request {
+			req := &types.Request{Payload: types.RequestPayload{Queries: []types.Query{{Pattern: pattern}}}}
+			req.Header.QueryType = qt
+			req.Header.DatabaseID = dbID
+			req.Header.Timestamp = time.Now().UTC()
+			So(req.Sign(key), ShouldBeNil)
+			return req
+		}
+		newBlock := func(write *types.Request) *types.Block {
+			resp := &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
+				Request: write.Header.RequestHeader, RequestHash: write.Header.Hash(),
+			}}
+			So(resp.BuildHash(), ShouldBeNil)
+			b := &types.Block{QueryTxs: []*types.QueryAsTx{{Request: write, Response: resp}}}
+			So(b.PackAndSignBlock(key), ShouldBeNil)
+			return b
+		}
+		tables := func() []types.ResponseRow {
+			_, resp, err := s.st.Query(request(types.ReadQuery, "db", "SHOW TABLES"), false)
+			So(err, ShouldBeNil)
+			return resp.Payload.Rows
+		}
+
+		valid := newBlock(request(types.WriteQuery, "db", "CREATE TABLE a (v INT)"))
+		exchanged := newBlock(request(types.WriteQuery, "db", "CREATE TABLE b (v INT)"))
+		exchanged.QueryTxs = valid.QueryTxs
+		unsigned := request(types.WriteQuery, "db", "CREATE TABLE c (v INT)")
+		unsigned.Header.Signature = nil
+
+		for name, test := range map[string]struct {
+			block *types.Block
+			err   error
+		}{
+			"the valid members of another block": {exchanged, types.ErrMerkleRootVerification},
+			"an unsigned write":                  {newBlock(unsigned), verifier.ErrSignatureNotMatch},
+			"a write for another database": {
+				newBlock(request(types.WriteQuery, "other", "CREATE TABLE d (v INT)")), types.ErrDatabaseNotMatch,
+			},
+		} {
+			Convey("It should not replay a block with "+name, func() {
+				err := s.saveBlock(1, test.block)
+				So(tables(), ShouldBeEmpty)
+				So(err, ShouldWrap, test.err)
+			})
+		}
+
+		Convey("It should skip the genesis block and replay a valid block", func() {
+			So(s.saveBlock(0, &types.Block{}), ShouldBeNil)
+			So(s.saveBlock(1, valid), ShouldBeNil)
+			So(tables(), ShouldResemble, []types.ResponseRow{{Values: []interface{}{"a"}}})
+		})
 	})
 }
 

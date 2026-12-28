@@ -1536,6 +1536,23 @@ func TestWriteRequest(t *testing.T) {
 				So(read(replica, `SELECT * FROM `+table), ShouldResemble, rows)
 			}
 		})
+		Convey("A block should have the same effect as its requests on a copy of the schema", func() {
+			const long = `printf('%.*c', 5000, 'x')`
+			for _, qs := range [][]string{
+				{`CREATE VIRTUAL TABLE f USING fts4(x)`, `CREATE VIRTUAL TABLE g USING fts4(x)`},
+				{`INSERT INTO g VALUES (` + long + `)`, `INSERT INTO f VALUES (` + long + `)`},
+				{`DROP TABLE f`, `CREATE VIRTUAL TABLE h USING fts4(x)`,
+					`CREATE TABLE r (type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)`},
+				{`INSERT INTO r SELECT * FROM sqlite_master`},
+			} {
+				So(write(ctx, qs...), ShouldBeNil)
+			}
+			replicate()
+			rows := read(leader, `SELECT * FROM r`)
+			So(rows, ShouldNotBeEmpty)
+			So(read(follower, `SELECT * FROM r`), ShouldResemble, rows)
+			So(read(replica, `SELECT * FROM r`), ShouldResemble, rows)
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

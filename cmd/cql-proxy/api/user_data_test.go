@@ -17,6 +17,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -181,8 +182,11 @@ func TestDataRules(t *testing.T) {
 	admin := e.Group("/admin/:db", func(c *gin.Context) {
 		model.NewEmptySession(c).Set("developer_id", 1)
 	})
+	admin.PUT("/config/misc", updateProjectMiscConfig)
 	admin.PUT("/config/group", updateProjectGroupConfig)
+	admin.PUT("/oauth/:provider", updateProjectOAuthConfig)
 	admin.POST("/table", createProjectTable)
+	admin.PATCH("/table/:table", addFieldsToProjectTable)
 	admin.DELETE("/table/:table", dropProjectTable)
 	admin.PUT("/table/:table/rules", updateProjectTableRules)
 	data := e.Group("/data/:table", func(c *gin.Context) {
@@ -365,6 +369,119 @@ func TestDataRules(t *testing.T) {
 		So(groups, ShouldEqual, http.StatusOK)
 		So(rules, ShouldEqual, http.StatusOK)
 		So(query(anonymous, "changed/count", `{}`), ShouldEqual, denied)
+	})
+
+	const ok = http.StatusOK
+	request := func(method, path, body string) func() int {
+		return func() int { return configure(method, path, body) }
+	}
+
+	Convey("Two changes of a project at the same time both apply", t, func() {
+		const denyCount = `{"rules": {"count": {"default": null}}}`
+		for n := 1; n <= 3; n++ {
+			table := fmt.Sprint("columns", n)
+			createTable(table)
+			first, second := during(n, request("PATCH", "/table/"+table, `{"name": "c", "type": "TEXT"}`),
+				request("PATCH", "/table/"+table, `{"name": "d", "type": "TEXT"}`))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			So(query(anonymous, table+"/find", `{"filter": {"c": "x", "d": "x"}}`), ShouldEqual, answer("null"))
+
+			table = fmt.Sprint("extended", n)
+			createTable(table)
+			first, second = during(n, request("PATCH", "/table/"+table, `{"name": "c", "type": "TEXT"}`),
+				request("PUT", "/table/"+table+"/rules", denyCount))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			So(query(anonymous, table+"/find", `{"filter": {"c": "x"}}`), ShouldEqual, answer("null"))
+			So(query(anonymous, table+"/count", `{}`), ShouldEqual, denied)
+
+			table = fmt.Sprint("dropped", n)
+			createTable(table)
+			first, second = during(n, request("DELETE", "/table/"+table, `{}`),
+				request("PUT", "/table/"+table+"/rules", denyCount))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			So(query(anonymous, table+"/find", `{}`), ShouldEqual, failure(ErrPrepareExecutionContextFailed))
+		}
+		for n := 1; n <= 2; n++ {
+			table := fmt.Sprint("ruled", n)
+			createTable(table)
+			first, second := during(n, request("PUT", "/table/"+table+"/rules", denyCount),
+				request("DELETE", "/table/"+table, `{}`))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			// the table is gone, not just denied
+			So(query(anonymous, table+"/count", `{}`), ShouldEqual, failure(ErrPrepareExecutionContextFailed))
+
+			So(configure("PUT", "/config/misc", `{"sign_up_verify": false, "alias": "old"}`), ShouldEqual, ok)
+			first, second = during(n, request("PUT", "/config/misc", `{"sign_up_verify": true}`),
+				request("PUT", "/config/misc", `{"alias": "new"}`))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			_, misc, err := model.GetProjectMiscConfig(p.db)
+			So(err, ShouldBeNil)
+			So(misc.ShouldVerifyAfterSignUp(), ShouldBeTrue)
+			So(misc.Alias, ShouldEqual, "new")
+
+			provider := fmt.Sprint("provider", n)
+			So(configure("PUT", "/oauth/"+provider, `{"client_id": "old", "client_secret": "old"}`), ShouldEqual, ok)
+			first, second = during(n, request("PUT", "/oauth/"+provider, `{"client_id": "new"}`),
+				request("PUT", "/oauth/"+provider, `{"client_secret": "new"}`))
+			So([]int{first, second}, ShouldResemble, []int{ok, ok})
+			_, oauth, err := model.GetProjectOAuthConfig(p.db, provider)
+			So(err, ShouldBeNil)
+			So([]string{oauth.ClientID, oauth.ClientSecret}, ShouldResemble, []string{"new", "new"})
+		}
+	})
+
+	Convey("A group is not removed while a rule refers to it", t, func() {
+		for n := 1; n <= 2; n++ {
+			for _, removeFirst := range []bool{true, false} {
+				table := fmt.Sprintf("staff%d%t", n, removeFirst)
+				createTable(table)
+				So(configure("PUT", "/config/group", `{"groups": {"staff": [1]}}`), ShouldEqual, ok)
+				remove := request("PUT", "/config/group", `{"groups": {}}`)
+				refer := request("PUT", "/table/"+table+"/rules",
+					`{"rules": {"count": {"g:staff": {}, "default": null}}}`)
+				if removeFirst {
+					first, second := during(n, remove, refer)
+					So([]int{first, second}, ShouldResemble, []int{ok, http.StatusBadRequest})
+					So(query(anonymous, table+"/count", `{}`), ShouldEqual, answer(`{"count":0}`))
+				} else {
+					first, second := during(n, refer, remove)
+					So([]int{first, second}, ShouldResemble, []int{ok, http.StatusBadRequest})
+					So(query(alice, table+"/count", `{}`), ShouldEqual, answer(`{"count":0}`))
+					So(query(anonymous, table+"/count", `{}`), ShouldEqual, denied)
+				}
+				So(configure("DELETE", "/table/"+table, `{}`), ShouldEqual, ok)
+			}
+		}
+	})
+
+	Convey("Only changes of the same project wait, as long as their client does", t, func() {
+		other, err := model.AddProject(p.proxyDB, proto.DatabaseID(strings.Repeat("1", 64)), 1, p.Account)
+		So(err, ShouldBeNil)
+		createTable("waiting")
+		// send returns the status of a request whose client goes after patience
+		send := func(patience time.Duration, method string, project proto.DatabaseID, path, body string) int {
+			ctx, cancel := context.WithTimeout(context.Background(), patience)
+			defer cancel()
+			req := httptest.NewRequest(method, "/admin/"+string(project)+path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, req.WithContext(ctx))
+			return w.Code
+		}
+		var read string
+		var change, gone int
+		p.onAnswer(func(string) error {
+			p.node.answering = nil
+			read = query(anonymous, "waiting/count", `{}`)
+			change = send(time.Second, "PUT", other.DB, "/config/group", `{"groups": {}}`)
+			gone = send(50*time.Millisecond, "DELETE", p.DB, "/table/waiting", `{}`)
+			return nil
+		})
+		So(configure("PATCH", "/table/waiting", `{"name": "c", "type": "TEXT"}`), ShouldEqual, ok)
+		So(read, ShouldEqual, answer(`{"count":0}`))
+		So(change, ShouldEqual, ok)
+		So(gone, ShouldEqual, http.StatusForbidden)
+		So(query(anonymous, "waiting/find", `{"filter": {"c": "x"}}`), ShouldEqual, answer("null"))
 	})
 
 	Convey("Rules follow their groups", t, func() {

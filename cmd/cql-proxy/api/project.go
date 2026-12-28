@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -481,12 +482,13 @@ func updateProjectOAuthConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	cfg := &r.ProjectOAuthConfig
 
@@ -561,12 +563,13 @@ func updateProjectGroupConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	configs, err := model.GetAllProjectConfig(projectDB)
 	if err != nil {
@@ -627,12 +630,13 @@ func updateProjectMiscConfig(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	cfg := &r.ProjectMiscConfig
 
@@ -1002,12 +1006,13 @@ func addFieldsToProjectTable(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	pc, ptc, err := model.GetProjectTableConfig(projectDB, r.Table)
 	if err != nil {
@@ -1070,12 +1075,13 @@ func dropProjectTable(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	pc, ptc, err := model.GetProjectTableConfig(projectDB, r.Table)
 	if err != nil {
@@ -1184,12 +1190,13 @@ func updateProjectTableRules(c *gin.Context) {
 		return
 	}
 
-	_, projectDB, err := getProjectDB(c, r.DB)
+	projectDB, unlock, err := lockProjectDB(c, r.DB)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrLoadProjectDatabaseFailed)
 		return
 	}
+	defer unlock()
 
 	pc, ptc, gc, err := model.GetProjectTableRules(projectDB, r.Table)
 	if err != nil {
@@ -1287,6 +1294,35 @@ func getProjectDB(c *gin.Context, dbID proto.DatabaseID) (project *model.Project
 	db, err = initProjectDB(dbID, p.Key)
 	if err != nil {
 		err = fmt.Errorf("init project database failed: %w", err)
+	}
+
+	return
+}
+
+// projectLocks holds a lock of the type chan struct{} for every project that has been changed.
+var projectLocks sync.Map
+
+// lockProjectDB returns the database of a project for a request that changes a config of the project.
+// Such a request reads the config, checks and changes a part of it, possibly together with a table
+// or the alias, and writes it back, so there is only one at a time until unlock is called.
+//
+// A lock in memory is enough as long as only one proxy uses a proxy database, which the task manager
+// assumes as well: it fails the running tasks that it did not start itself. The lock is taken after
+// the request has been read, because its client can delay that.
+func lockProjectDB(c *gin.Context, dbID proto.DatabaseID) (db *gorp.DbMap, unlock func(), err error) {
+	project, db, err := getProjectDB(c, dbID)
+	if err != nil {
+		return
+	}
+
+	l, _ := projectLocks.LoadOrStore(project.DB, make(chan struct{}, 1))
+	lock := l.(chan struct{})
+
+	select {
+	case lock <- struct{}{}:
+		unlock = func() { <-lock }
+	case <-c.Request.Context().Done():
+		err = fmt.Errorf("wait for another change of the project failed: %w", c.Request.Context().Err())
 	}
 
 	return

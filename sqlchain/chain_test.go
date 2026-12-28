@@ -193,8 +193,9 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 			t.Fatalf("error occurred: %v", err)
 		}
 	}
-	_, peers, err := createTestPeers(2)
+	_, peers, err := createTestPeers(3)
 	must(err)
+	peers.Leader = peers.Servers[2]
 	pk, err := kms.GetLocalPrivateKey()
 	must(err)
 	genesis, err := createRandomBlock(genesisHash, true)
@@ -217,7 +218,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	})
 	must(err)
 	t.Cleanup(func() { _ = c.st.Close() })
-	c.rt.SetNextTurn(2) // the turn of peers.Servers[1] just ended
+	c.rt.SetNextTurn(3) // the turn of the leader just ended
 	user, err := newRandomNode(c, true)
 	must(err)
 
@@ -226,14 +227,15 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 		must(err)
 		return req
 	}
-	// newBlock returns a block that the producer built and signed, as a peer decodes it
-	newBlock := func(writes ...*types.Request) *types.Block {
+	// newBlock returns a block that the producer of the last turn built and signed, as a peer decodes it
+	newBlock := func(reqs ...*types.Request) *types.Block {
+		turn := c.rt.getNextTurn() - 1
 		block := &types.Block{SignedHeader: types.SignedHeader{Header: types.Header{
-			Producer:   peers.Servers[1],
-			ParentHash: *genesis.BlockHash(),
-			Timestamp:  genesis.Timestamp().Add(testPeriod * 3 / 2),
+			Producer:   peers.Servers[turn],
+			ParentHash: c.rt.getHead().Head,
+			Timestamp:  genesis.Timestamp().Add(testPeriod*time.Duration(turn) + testPeriod/2),
 		}}}
-		for i, req := range writes {
+		for i, req := range reqs {
 			resp := &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
 				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: uint64(i),
 			}}
@@ -268,7 +270,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	must(otherDatabase.Sign(user.PrivateKey))
 	// The producer made this block in its next turn
 	otherTurn := newBlock(create)
-	otherTurn.SignedHeader.Timestamp = otherTurn.Timestamp().Add(2 * testPeriod)
+	otherTurn.SignedHeader.Timestamp = otherTurn.Timestamp().Add(3 * testPeriod)
 	must(otherTurn.PackAndSignBlock(pk))
 
 	for _, test := range []struct {
@@ -293,7 +295,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	if err = c.CheckAndPushNewBlock(valid); err != nil {
 		t.Errorf("unexpected error for a valid block: %v", err)
 	}
-	c.rt.SetNextTurn(3)
+	c.rt.SetNextTurn(4)
 	if err = c.CheckAndPushNewBlock(valid); err != ErrInvalidBlock {
 		t.Errorf("unexpected error for the head as the block of a later turn: %v", err)
 	}
@@ -843,6 +845,7 @@ func TestStartAfterBlock(t *testing.T) {
 	const create = "CREATE TABLE IF NOT EXISTS t (v INT)"
 	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
 	starting, silent, producer := chains[0].chain, chains[1].chain, chains[2].chain
+	chains[0].config.Peers.Leader = chains[2].config.Server // the producer has a write
 	for i, v := range []*Chain{starting, silent, producer} {
 		stopClock(v, max(1, int32(i)))
 		t.Cleanup(func() { _ = v.Stop() })
@@ -1033,6 +1036,7 @@ func TestStopBeforeTurn(t *testing.T) {
 func TestLostBlock(t *testing.T) {
 	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
 	other, producer, next := chains[0].chain, chains[1].chain, chains[2].chain
+	chains[0].config.Peers.Leader = chains[1].config.Server // the producer has a write
 	config := *chains[1].config
 	config.DataFile += "-empty"
 	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage

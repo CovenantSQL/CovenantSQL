@@ -1302,6 +1302,25 @@ func TestWriteRequest(t *testing.T) {
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldContainSubstring, "database or disk is full")
 		})
+		Convey("A request should not see last_insert_rowid() and changes() of an earlier one", func() {
+			const seen = `INSERT INTO r SELECT last_insert_rowid(), changes()`
+			So(write(ctx, `CREATE TABLE r (id INT, n INT)`), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
+			So(write(ctx, seen), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (4)`, seen), ShouldBeNil)
+			ref, resp, err := leader.Query(request(`CREATE TABLE u (a INT)`), true)
+			So(err, ShouldBeNil)
+			ref.UpdateResp(resp)
+			So(resp.Header.LastInsertID, ShouldEqual, 0)
+			So(resp.Header.AffectedRows, ShouldEqual, 0)
+			replicate()
+			for _, st := range []*State{leader, follower, replica} {
+				So(read(st, `SELECT * FROM r`), ShouldResemble, []types.ResponseRow{
+					{Values: []interface{}{int64(0), int64(0)}},
+					{Values: []interface{}{int64(3), int64(1)}},
+				})
+			}
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

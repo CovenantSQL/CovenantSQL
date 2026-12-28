@@ -1343,6 +1343,17 @@ func TestWriteRequest(t *testing.T) {
 				})
 			}
 		})
+		Convey("A request that fails on the leader, and runs nowhere else, should not change the next one", func() {
+			_, _, err := leader.Query(buildRequest(types.WriteQuery, []types.Query{
+				buildQuery(`INSERT INTO t VALUES (500)`), buildQuery(`INSERT INTO t VALUES (500)`),
+			}), true)
+			So(err, ShouldNotBeNil)
+			So(write(ctx, `INSERT INTO t SELECT last_insert_rowid() + 3`), ShouldBeNil)
+			replicate()
+			for _, st := range []*State{leader, follower, replica} {
+				So(read(st, `SELECT a FROM t`), ShouldResemble, row3)
+			}
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

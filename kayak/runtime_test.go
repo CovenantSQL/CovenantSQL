@@ -757,7 +757,7 @@ func TestRuntime(t *testing.T) {
 		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
 		So(err, ShouldBeNil)
 		So(peers.Sign(privKey), ShouldBeNil)
-		// write stops the leader at the point that at chooses.
+		// write stops the leader, or only closes its log, at the point that at chooses.
 		write := func(at func(h *recorder, w *hookedWal, rt *kayak.Runtime, mem *kl.MemWal)) {
 			handler, mem := &recorder{}, kl.NewMemWal()
 			wal := &hookedWal{Wal: mem}
@@ -785,7 +785,7 @@ func TestRuntime(t *testing.T) {
 		write(func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
 			w.written = func() { _ = rt.Shutdown() }
 		})
-		// Before the commit log
+		// The log is closed before the commit log
 		write(func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
 	})
 }

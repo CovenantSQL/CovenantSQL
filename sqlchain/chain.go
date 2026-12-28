@@ -270,11 +270,14 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	for _, w := range writes {
 		if offset := w.Response.LogOffset; offset >= st.Seq() {
 			_, werr := st.WriteAt(w.Request, offset, false)
-			if errors.Is(werr, x.ErrStorage) || errors.Is(werr, x.ErrInvalidOffset) {
+			if errors.Is(werr, x.ErrInvalidOffset) {
 				err = fmt.Errorf("execute kept write %d: %w", offset, werr)
 				return
 			}
-			// Because of any other error, it was not committed before either
+			if werr != nil {
+				// Its commit had failed before as well. The next write gets the offset.
+				le.WithError(werr).WithField("offset", offset).Error("kept write failed")
+			}
 		}
 	}
 
@@ -660,7 +663,7 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 	for ctx.Err() == nil {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
-			if !c.caughtUp.Load() {
+			if !c.CaughtUp() {
 				if _, err := c.writesForBlock(); err != nil {
 					c.logEntry().WithError(err).Error("cannot serve this database: stop the miner, remove the " +
 						"storage.db3 files of the database, and start the miner again. It builds the database " +
@@ -722,8 +725,6 @@ func (c *Chain) bill(h int32) {
 // Start starts the main process of the sql-chain. It calls caughtUp once all turns that have begun are
 // settled and no write is lost, and waits a tick at most for that, because a peer may not answer.
 func (c *Chain) Start(caughtUp func()) {
-	// Kayak may have executed failed requests again, which can be in a block already
-	c.st.CommitEx()
 	c.rt.startService(c)
 	done := make(chan struct{})
 	c.rt.goFunc(func(ctx context.Context) {
@@ -740,9 +741,9 @@ func (c *Chain) Start(caughtUp func()) {
 }
 
 // CaughtUp tells whether the turns that had begun when the sql-chain started are settled, and no write
-// is lost or could not be stored since.
+// is lost.
 func (c *Chain) CaughtUp() bool {
-	return c.caughtUp.Load() && !c.st.Failed()
+	return c.caughtUp.Load()
 }
 
 // Stop stops the main process of the sql-chain.

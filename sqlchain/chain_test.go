@@ -48,7 +48,6 @@ import (
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils"
-	x "github.com/CovenantSQL/CovenantSQL/xenomint"
 )
 
 var (
@@ -247,7 +246,6 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldNotBeNil)
 			So(chain.Stop(), ShouldBeNil)
 			chain = start(ctx)
-			chain.st.CommitEx() // the request
 			produce(chain, first, write(chain, "INSERT INTO t VALUES (1, 1)"))
 			So(chain.Stop(), ShouldBeNil)
 		})
@@ -255,8 +253,6 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			config.DataFile += "?_busy_timeout=1"
 			chain := start(ctx)
 			first := write(chain, "CREATE TABLE t (a INT)")
-			stopClock(chain, 1)
-			chain.caughtUp.Store(true)
 			db, err := sql.Open("sqlite3", prefix)
 			So(err, ShouldBeNil)
 			defer func() { _ = db.Close() }()
@@ -266,15 +262,9 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			So(err, ShouldBeNil)
 			// This one needs the lock only for the sequence
 			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
-			So(err, ShouldWrap, x.ErrStorage)
+			So(err, ShouldNotBeNil)
 			So(lock.Close(), ShouldBeNil)
 			So(db.Close(), ShouldBeNil)
-
-			So(chain.CaughtUp(), ShouldBeFalse)
-			chain.runCurrentTurn()
-			So(chain.rt.getHead().Height, ShouldEqual, 0)
-			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1)"), true)
-			So(err, ShouldWrap, x.ErrStorage)
 			kept, err := chain.keptWrites(math.MaxUint64)
 			So(err, ShouldBeNil)
 			So(kept, ShouldHaveLength, 2)

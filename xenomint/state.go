@@ -19,13 +19,10 @@ package xenomint
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
@@ -43,15 +40,14 @@ type State struct {
 	closed  bool
 	nodeID  proto.NodeID
 	current uint64 // current is the number of committed write queries
-	failed  atomic.Bool
 }
 
 // NewState returns a new State bound to strg, which goes on with the sequence that strg has stored.
 //
 // A write that this miner accepts from a client goes to keep right before its commit. The function has
 // to complete the response, and to store both until a block has them: a kill or a stop in between must
-// not lose them. If the commit fails because of the queries, it gets another write with the same offset.
-// A State that does not accept writes needs no keep.
+// not lose them. It gets another write with the same offset if the commit fails. A State that does not
+// accept writes needs no keep.
 func NewState(
 	nodeID proto.NodeID, strg xi.Storage, keep func(*types.Request, *types.Response) error) (s *State,
 ) {
@@ -81,34 +77,6 @@ func (s *State) commit(tx *sql.Tx, seq uint64) (err error) {
 // one.
 func (s *State) Seq() uint64 {
 	return atomic.LoadUint64(&s.current)
-}
-
-// Failed tells whether this miner could not store a write that it had accepted from a client. Others may
-// have executed it at its offset, so the State takes no other write. After a restart, the miner executes
-// it from where it was kept or from the log of Kayak.
-func (s *State) Failed() bool {
-	return s.failed.Load()
-}
-
-// markStorageError marks err, from the execution or the commit of a request, as an ErrStorage if it comes
-// from this miner and not from the queries. SQLite reports a full disk like a table without a free rowid,
-// which a client can make, but the latter not at the commit.
-func markStorageError(err error, committing bool) error {
-	var e sqlite3.Error
-	if errors.As(err, &e) {
-		switch e.Code {
-		case sqlite3.ErrIoErr, sqlite3.ErrBusy, sqlite3.ErrNomem, sqlite3.ErrCantOpen:
-		case sqlite3.ErrFull:
-			if !committing {
-				return err
-			}
-		default:
-			return err
-		}
-	} else if !committing {
-		return err
-	}
-	return fmt.Errorf("%w: %w", ErrStorage, err)
 }
 
 // Close closes the underlying storage.
@@ -294,10 +262,6 @@ func (s *State) write(
 		executed, kept, committed time.Duration
 	)
 
-	if s.Failed() {
-		err = fmt.Errorf("%w at an earlier write", ErrStorage)
-		return
-	}
 	defer func() {
 		var fields = log.Fields{}
 		fields["lastSeq"] = lastSeq
@@ -316,28 +280,22 @@ func (s *State) write(
 		}
 		if err != nil {
 			resp = nil
-			if !errors.Is(err, ErrStorage) {
-				s.pool.setFailed(req)
-			} else if isLeader { // a follower gets the write from the next block
-				s.failed.Store(true)
-				log.WithError(err).WithFields(log.Fields{
-					"db":     req.Header.DatabaseID,
-					"offset": lastSeq,
-				}).Error("could not store a write: the database refuses all queries until this miner restarts")
-			}
 		}
 	}()
 
 	// ctx only cancels the execution: once a write is kept, it has to be committed
 	if tx, err = s.strg.Writer().Begin(); err != nil {
-		err = markStorageError(err, true)
 		return
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
 	if affectedRows, lastInsertID, err = execute(ctx, tx, req); err != nil {
-		err = markStorageError(err, false)
+		// Only here: a write that comes from the leader has not failed there, and one that fails after its
+		// execution can still get into a block
+		if isLeader {
+			s.pool.setFailed(req)
+		}
 		return
 	}
 	executed = time.Since(start)
@@ -358,13 +316,11 @@ func (s *State) write(
 	}
 	if isLeader && s.keep != nil {
 		if err = s.keep(req, resp); err != nil {
-			err = markStorageError(err, true)
 			return
 		}
 	}
 	kept = time.Since(start)
 	if err = s.commit(tx, lastSeq+uint64(len(req.Payload.Queries))); err != nil {
-		err = markStorageError(err, true)
 		return
 	}
 	committed = time.Since(start)

@@ -490,13 +490,18 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 	return true, err
 }
 
-// runCurrentTurn does the check and runs block producing if its my turn.
+// runCurrentTurn does the check and runs block producing if its my turn. It does nothing if the turn
+// has not begun, because the time that it reads becomes the time of the block.
 func (c *Chain) runCurrentTurn() {
 	h := c.rt.getNextTurn()
 	isMyTurn := c.rt.isMyTurn()
 	// Before looking at the clock: a peer that sees this node idle when the turn is over passes it
 	c.producing.Store(isMyTurn)
 	now, d := c.rt.nextTick()
+	if d > 0 { // the clock was set back since catchUp has looked at it
+		c.producing.Store(false)
+		return
+	}
 	elapsed := -d
 	le := c.logEntryWithHeadState().WithFields(log.Fields{
 		"using_timestamp": now.Format(time.RFC3339Nano),

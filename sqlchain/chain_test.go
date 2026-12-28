@@ -918,6 +918,32 @@ func TestBillOnce(t *testing.T) {
 	_ = c.Stop()
 }
 
+// TestClockSetBack checks that a turn that has begun when the last one is being settled, but not anymore
+// afterwards, does not run before it begins again.
+func TestClockSetBack(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	c := chains[0].chain
+	t.Cleanup(func() { _ = c.Stop() })
+	peer := newHeldPeer(t, chains[1].config.Server, route.SQLChainRPCName)
+	stopClock(c, 2)
+	c.rt.SetNextTurn(2)
+	query(t, c, types.ReadQuery, "SELECT 1")
+	go func() {
+		<-peer.called
+		c.rt.updateTime(c.rt.now().Add(-time.Hour))
+		close(peer.release)
+	}()
+	c.catchUp()
+	if head, next := c.rt.getHead().Height, c.rt.getNextTurn(); head != 0 || next != 2 {
+		t.Errorf("unexpected turn: head = %d, next turn = %d", head, next)
+	}
+	c.rt.updateTime(c.rt.now().Add(time.Hour))
+	c.catchUp()
+	if head := c.rt.getHead().Height; head != 2 {
+		t.Errorf("unexpected height of the block: %d", head)
+	}
+}
+
 // TestSilentPeer checks that neither Start nor Stop waits for a peer that does not answer a call.
 func TestSilentPeer(t *testing.T) {
 	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)

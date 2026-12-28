@@ -56,7 +56,8 @@ type UserSuccessCallback func(user *UserInfo)
 type UserFailCallback func(err error)
 
 // HandleUserAuth handles the user oauth authorize process.
-func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecret string, callback string) {
+func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecret string, callback string,
+	fail UserFailCallback) {
 	switch provider {
 	case "google":
 		google.StateHandler(
@@ -66,7 +67,7 @@ func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecr
 					clientID,
 					clientSecret,
 					callback,
-				), nil),
+				), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	case "facebook":
 		facebook.StateHandler(
@@ -76,14 +77,14 @@ func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecr
 					clientID,
 					clientSecret,
 					callback,
-				), nil),
+				), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	case "twitter":
 		twitter.LoginHandler(getTwitterConfig(
 			clientID,
 			clientSecret,
 			callback,
-		), nil).ServeHTTP(c.Writer, c.Request)
+		), wrapFailCallback(fail)).ServeHTTP(c.Writer, c.Request)
 	case "github":
 		github.StateHandler(
 			gologin.DebugOnlyCookieConfig,
@@ -92,7 +93,7 @@ func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecr
 					clientID,
 					clientSecret,
 					callback,
-				), nil),
+				), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	case "weibo":
 		oauth2Login.StateHandler(
@@ -102,10 +103,10 @@ func HandleUserAuth(c *gin.Context, provider string, clientID string, clientSecr
 					clientID,
 					clientSecret,
 					callback,
-				), nil),
+				), wrapFailCallback(fail)),
 		).ServeHTTP(c.Writer, c.Request)
 	default:
-		_ = c.AbortWithError(http.StatusBadRequest, ErrUnsupportedUserAuthProvider)
+		fail(ErrUnsupportedUserAuthProvider)
 	}
 }
 

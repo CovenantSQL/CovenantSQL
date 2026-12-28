@@ -53,10 +53,7 @@ func userDataFind(c *gin.Context) {
 	db, uid, userState, vars, rules, fieldMap, adminMode, err := buildExecuteContext(c, r.Table)
 	if err != nil {
 		_ = c.Error(err)
-		if err != ErrProjectIsDisabled {
-			err = ErrPrepareExecutionContextFailed
-		}
-		abortWithError(c, http.StatusInternalServerError, err)
+		abortWithError(c, http.StatusInternalServerError, ErrPrepareExecutionContextFailed)
 		return
 	}
 
@@ -115,10 +112,8 @@ func userDataInsert(c *gin.Context) {
 
 	db, uid, userState, vars, rules, fieldMap, adminMode, err := buildExecuteContext(c, r.Table)
 	if err != nil {
-		if err != ErrProjectIsDisabled {
-			err = ErrPrepareExecutionContextFailed
-		}
-		abortWithError(c, http.StatusInternalServerError, err)
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrPrepareExecutionContextFailed)
 		return
 	}
 
@@ -174,10 +169,8 @@ func userDataUpdate(c *gin.Context) {
 
 	db, uid, userState, vars, rules, fieldMap, adminMode, err := buildExecuteContext(c, r.Table)
 	if err != nil {
-		if err != ErrProjectIsDisabled {
-			err = ErrPrepareExecutionContextFailed
-		}
-		abortWithError(c, http.StatusInternalServerError, err)
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrPrepareExecutionContextFailed)
 		return
 	}
 
@@ -241,10 +234,8 @@ func userDataRemove(c *gin.Context) {
 
 	db, uid, userState, vars, rules, fieldMap, adminMode, err := buildExecuteContext(c, r.Table)
 	if err != nil {
-		if err != ErrProjectIsDisabled {
-			err = ErrPrepareExecutionContextFailed
-		}
-		abortWithError(c, http.StatusInternalServerError, err)
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrPrepareExecutionContextFailed)
 		return
 	}
 
@@ -296,10 +287,8 @@ func userDataCount(c *gin.Context) {
 
 	db, uid, userState, vars, rules, fieldMap, adminMode, err := buildExecuteContext(c, r.Table)
 	if err != nil {
-		if err != ErrProjectIsDisabled {
-			err = ErrPrepareExecutionContextFailed
-		}
-		abortWithError(c, http.StatusInternalServerError, err)
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrPrepareExecutionContextFailed)
 		return
 	}
 
@@ -336,17 +325,11 @@ func userDataCount(c *gin.Context) {
 
 func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMap, uid string, userState string,
 	vars map[string]interface{}, r *resolver.Rules, fields resolver.FieldMap, adminMode bool, err error) {
-	project := getCurrentProject(c)
-	projectDB, err = getCurrentProjectDB(c)
-	if err != nil {
-		err = fmt.Errorf("load project database failed: %w", err)
-		return
-	}
+	projectDB = getCurrentProjectDB(c)
 
 	var (
-		userID      = getUserID(c)
-		developerID = getDeveloperID(c)
-		userInfo    *model.ProjectUser
+		userID   = getUserID(c)
+		userInfo *model.ProjectUser
 	)
 
 	if userID != 0 {
@@ -359,20 +342,8 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 		uid = fmt.Sprint(userID)
 	}
 
-	if developerID != 0 && project.Developer == developerID {
-		// table accessing from admin mode, check admin project belonging
-		adminMode = true
-	}
-
-	// check if project is disabled, admin mode does not check whether project is enabled or not
-	if !adminMode {
-		var pmc *model.ProjectMiscConfig
-		_, pmc, err = model.GetProjectMiscConfig(projectDB)
-		if err != nil || !pmc.IsEnabled() {
-			err = ErrProjectIsDisabled
-			return
-		}
-	}
+	// table accessing from admin mode, check admin project belonging
+	adminMode = getDeveloperID(c) == getCurrentProject(c).Developer
 
 	vars = map[string]interface{}{}
 
@@ -411,8 +382,14 @@ func buildExecuteContext(c *gin.Context, tableName string) (projectDB *gorp.DbMa
 	}
 
 	// load table fields and rules
-	_, ptc, gc, err := model.GetProjectTableRules(projectDB, tableName)
+	_, ptc, gc, miscConfig, err := model.GetProjectTableRules(projectDB, tableName)
 	if err != nil {
+		return
+	}
+
+	// the rules can be newer than the check of the middleware
+	if !miscConfig.IsEnabled() && !adminMode {
+		err = ErrProjectIsDisabled
 		return
 	}
 

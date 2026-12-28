@@ -109,6 +109,14 @@ func getCurrentProject(c *gin.Context) *model.Project {
 	return c.MustGet("project").(*model.Project)
 }
 
+func getCurrentProjectDB(c *gin.Context) *gorp.DbMap {
+	return c.MustGet("project_db").(*gorp.DbMap)
+}
+
+func getCurrentProjectConfig(c *gin.Context) *model.ProjectMiscConfig {
+	return c.MustGet("project_config").(*model.ProjectMiscConfig)
+}
+
 func getDatabaseProfile(dbID proto.DatabaseID) (profile *types.SQLChainProfile, err error) {
 	req := &types.QuerySQLChainProfileReq{
 		DBID: dbID,

@@ -17,9 +17,11 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -28,12 +30,6 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/auth"
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
 )
-
-type userOAuthCallbackPayload struct {
-	res    gin.H
-	status int
-	err    error
-}
 
 func userOAuthAuthorize(c *gin.Context) {
 	r := struct {
@@ -44,237 +40,116 @@ func userOAuthAuthorize(c *gin.Context) {
 	_ = c.ShouldBindUri(&r)
 
 	if err := c.ShouldBind(&r); err != nil {
-		_ = c.AbortWithError(http.StatusBadRequest, err)
+		abortWithError(c, http.StatusBadRequest, err)
 		return
 	}
 
-	projectDB, err := getCurrentProjectDB(c)
-	if err != nil {
-		_ = c.AbortWithError(http.StatusForbidden, err)
-		return
+	if oauthConfig := getUserOAuthConfig(c, r.Provider); oauthConfig != nil {
+		auth.HandleUserAuth(
+			c,
+			r.Provider,
+			oauthConfig.ClientID,
+			oauthConfig.ClientSecret,
+			r.Callback,
+			func(err error) { abortWithError(c, http.StatusBadRequest, err) },
+		)
 	}
-
-	_, miscConfig, err := model.GetProjectMiscConfig(projectDB)
-	if err != nil || !miscConfig.IsEnabled() {
-		_ = c.AbortWithError(http.StatusForbidden, err)
-		return
-	}
-
-	_, oauthConfig, err := model.GetProjectOAuthConfig(projectDB, r.Provider)
-	if err != nil {
-		_ = c.AbortWithError(http.StatusForbidden, err)
-		return
-	}
-
-	if !oauthConfig.IsEnabled() {
-		_ = c.AbortWithError(http.StatusForbidden, errors.New("oauth provider disabled"))
-		return
-	}
-
-	auth.HandleUserAuth(
-		c,
-		r.Provider,
-		oauthConfig.ClientID,
-		oauthConfig.ClientSecret,
-		r.Callback,
-	)
 }
 
 func userOAuthCallback(c *gin.Context) {
-	// cross tab communication to authorize
-	res, status, err := handleUserOAuthCallback(c)
-	if err != nil {
-		if status == 0 {
-			status = http.StatusInternalServerError
-		}
-
-		// response using status code and default error page
-		_ = c.AbortWithError(status, err)
-	} else {
-		if status == 0 {
-			status = http.StatusOK
-		}
-
-		// TODO(): callback to popup parent page, require cql-dbaas js driver integration
-		responseWithData(c, status, res)
-	}
-}
-
-func userOAuthAPICallback(c *gin.Context) {
-	res, status, err := handleUserOAuthCallback(c)
-	if err != nil {
-		if status == 0 {
-			status = http.StatusInternalServerError
-		}
-
-		// response using json
-		abortWithError(c, status, err)
-	} else {
-		if status == 0 {
-			status = http.StatusOK
-		}
-
-		responseWithData(c, status, res)
-	}
-}
-
-func handleUserOAuthCallback(c *gin.Context) (res gin.H, status int, err error) {
 	r := struct {
 		Provider string `json:"provider" form:"provider" uri:"provider" binding:"required"`
 	}{}
 
 	_ = c.ShouldBindUri(&r)
 
-	err = c.ShouldBind(&r)
-	if err != nil {
-		status = http.StatusBadRequest
+	if err := c.ShouldBind(&r); err != nil {
+		abortWithError(c, http.StatusBadRequest, err)
 		return
 	}
 
-	var projectDB *gorp.DbMap
-	projectDB, err = getCurrentProjectDB(c)
-	if err != nil {
-		err = fmt.Errorf("get project database failed: %w", err)
-		status = http.StatusBadRequest
-		return
+	// TODO(): callback to popup parent page, require cql-dbaas js driver integration
+	if oauthConfig := getUserOAuthConfig(c, r.Provider); oauthConfig != nil {
+		auth.HandleUserCallback(
+			c,
+			r.Provider,
+			oauthConfig.ClientID,
+			oauthConfig.ClientSecret,
+			func(user *auth.UserInfo) { loginUser(c, r.Provider, user) },
+			func(err error) { abortWithError(c, http.StatusBadRequest, err) },
+		)
 	}
-
-	var miscConfig *model.ProjectMiscConfig
-	_, miscConfig, err = model.GetProjectMiscConfig(projectDB)
-	if err != nil || !miscConfig.IsEnabled() {
-		if err != nil {
-			err = fmt.Errorf("project is disabled for service: %w", err)
-		}
-		status = http.StatusForbidden
-		return
-	}
-
-	var oauthConfig *model.ProjectOAuthConfig
-	_, oauthConfig, err = model.GetProjectOAuthConfig(projectDB, r.Provider)
-	if err != nil {
-		_ = c.Error(err)
-		err = ErrGetProjectConfigFailed
-		status = http.StatusForbidden
-		return
-	}
-
-	if !oauthConfig.IsEnabled() {
-		status = http.StatusForbidden
-		err = errors.New("oauth provider disabled")
-		return
-	}
-
-	ch := make(chan *userOAuthCallbackPayload, 1)
-
-	auth.HandleUserCallback(
-		c,
-		r.Provider,
-		oauthConfig.ClientID,
-		oauthConfig.ClientSecret,
-		handleUserOAuthCallbackSuccess(c, miscConfig, projectDB, r.Provider, ch),
-		func(err error) {
-			resp := &userOAuthCallbackPayload{
-				err:    err,
-				status: http.StatusBadRequest,
-			}
-			select {
-			case ch <- resp:
-			default:
-			}
-		},
-	)
-
-	select {
-	case h := <-ch:
-		res = h.res
-		err = h.err
-		status = h.status
-	case <-c.Request.Context().Done():
-		err = errors.New("oauth callback process timeout")
-	}
-
-	return
 }
 
-func handleUserOAuthCallbackSuccess(
-	c *gin.Context, miscConfig *model.ProjectMiscConfig, projectDB *gorp.DbMap,
-	provider string, ch chan<- *userOAuthCallbackPayload) auth.UserSuccessCallback {
-	return func(user *auth.UserInfo) {
-		// create session and save userinfo
-		var (
-			err    error
-			res    gin.H
-			status int
-		)
-
-		defer func() {
-			if ch != nil {
-				resp := &userOAuthCallbackPayload{
-					res:    res,
-					err:    err,
-					status: status,
-				}
-
-				select {
-				case ch <- resp:
-				default:
-				}
-			}
-		}()
-
-		newUserState := model.ProjectUserStateEnabled
-		if miscConfig.ShouldVerifyAfterSignUp() {
-			newUserState = model.ProjectUserStateWaitSignedConfirm
-		}
-
-		if user.Email == "" {
-			// use dummy email, it is unique for the users of a provider
-			user.Email = user.UID + "@fake.email." + provider + ".com"
-		}
-
-		var u *model.ProjectUser
-		u, err = model.EnsureProjectUser(
-			projectDB,
-			provider,
-			user.UID,
-			user.Name,
-			user.Email,
-			user.Extra,
-			miscConfig.SupportSignUp(),
-			newUserState,
-		)
-
-		if err != nil {
-			err = fmt.Errorf("user register/login failed: %w", err)
-			status = http.StatusInternalServerError
-			return
-		}
-
-		// use settings from admin oauth
-		sessionExpireSeconds := int64(getConfig(c).AdminAuth.OAuthExpires.Seconds())
-
-		if miscConfig.SessionAge > 0 {
-			// no session age being set
-			sessionExpireSeconds = int64(miscConfig.SessionAge.Seconds())
-		}
-
-		token, err := model.NewSession(projectDB, sessionExpireSeconds, gin.H{
-			"user":    true,
-			"user_id": u.ID,
-		})
-		if err != nil {
-			err = fmt.Errorf("new user session failed: %w", err)
-			status = http.StatusInternalServerError
-			return
-		}
-
-		res = gin.H{
-			"token": token,
-			"name":  u.Name,
-			"email": u.Email,
-			"extra": u.Extra,
-		}
+// getUserOAuthConfig returns the config of a provider that the proxy allows and the project enables.
+// Without one it answers the request and returns nil.
+func getUserOAuthConfig(c *gin.Context, provider string) *model.ProjectOAuthConfig {
+	_, oauthConfig, err := model.GetProjectOAuthConfig(getCurrentProjectDB(c), provider)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrGetProjectConfigFailed)
+		return nil
 	}
+
+	if !oauthConfig.IsEnabled() || !slices.Contains(getConfig(c).UserAuth.Providers, provider) {
+		abortWithError(c, http.StatusForbidden, errors.New("oauth provider disabled"))
+		return nil
+	}
+
+	return oauthConfig
+}
+
+// loginUser saves the user info and answers with a new session.
+func loginUser(c *gin.Context, provider string, user *auth.UserInfo) {
+	projectDB, miscConfig := getCurrentProjectDB(c), getCurrentProjectConfig(c)
+
+	newUserState := model.ProjectUserStateEnabled
+	if miscConfig.ShouldVerifyAfterSignUp() {
+		newUserState = model.ProjectUserStateWaitSignedConfirm
+	}
+
+	if user.Email == "" {
+		// use dummy email, it is unique for the users of a provider
+		user.Email = user.UID + "@fake.email." + provider + ".com"
+	}
+
+	u, err := model.EnsureProjectUser(
+		projectDB,
+		provider,
+		user.UID,
+		user.Name,
+		user.Email,
+		user.Extra,
+		miscConfig.SupportSignUp(),
+		newUserState,
+	)
+	if err != nil {
+		abortWithError(c, http.StatusInternalServerError, fmt.Errorf("user register/login failed: %w", err))
+		return
+	}
+
+	// use settings from admin oauth
+	sessionExpireSeconds := int64(getConfig(c).AdminAuth.OAuthExpires.Seconds())
+
+	if miscConfig.SessionAge > 0 {
+		sessionExpireSeconds = int64(miscConfig.SessionAge.Seconds())
+	}
+
+	token, err := model.NewSession(projectDB, sessionExpireSeconds, gin.H{
+		"user":    true,
+		"user_id": u.ID,
+	})
+	if err != nil {
+		abortWithError(c, http.StatusInternalServerError, fmt.Errorf("new user session failed: %w", err))
+		return
+	}
+
+	responseWithData(c, http.StatusOK, gin.H{
+		"token": token,
+		"name":  u.Name,
+		"email": u.Email,
+		"extra": u.Extra,
+	})
 }
 
 func userCheckRequireLogin(c *gin.Context) {
@@ -342,15 +217,7 @@ func projectIDInject(c *gin.Context) {
 }
 
 func getUserInfo(c *gin.Context) {
-	projectDB, err := getCurrentProjectDB(c)
-	if err != nil {
-		_ = c.Error(err)
-		abortWithError(c, http.StatusBadRequest, ErrLoadProjectDatabaseFailed)
-		return
-	}
-
-	userID := getUserID(c)
-	u, err := model.GetProjectUser(projectDB, userID)
+	u, err := model.GetProjectUser(getCurrentProjectDB(c), getUserID(c))
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusForbidden, ErrGetProjectUserFailed)
@@ -367,10 +234,7 @@ func getUserInfo(c *gin.Context) {
 }
 
 func userAuthLogout(c *gin.Context) {
-	projectDB, err := getCurrentProjectDB(c)
-	if err == nil {
-		err = model.DeleteSession(projectDB, getSession(c))
-	}
+	err := model.DeleteSession(getCurrentProjectDB(c), getSession(c))
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrLogoutFailed)
@@ -380,7 +244,7 @@ func userAuthLogout(c *gin.Context) {
 	responseWithData(c, http.StatusOK, nil)
 }
 
-func getCurrentProjectDB(c *gin.Context) (db *gorp.DbMap, err error) {
+func openCurrentProjectDB(c *gin.Context) (db *gorp.DbMap, err error) {
 	project := getCurrentProject(c)
 
 	p, err := model.GetAccountByID(model.GetDB(c), project.Developer, project.Account)
@@ -402,9 +266,10 @@ func getCurrentProjectDB(c *gin.Context) (db *gorp.DbMap, err error) {
 	return
 }
 
+// userSessionInject loads the database, the config and the user of the current project. It refuses
+// everyone but the developer while the project is not enabled.
 func userSessionInject(c *gin.Context) {
-	projectDB, err := getCurrentProjectDB(c)
-
+	projectDB, err := openCurrentProjectDB(c)
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrLoadProjectDatabaseFailed)
@@ -412,12 +277,28 @@ func userSessionInject(c *gin.Context) {
 	}
 
 	_, miscConfig, err := model.GetProjectMiscConfig(projectDB)
-	if err != nil || !miscConfig.IsEnabled() {
+	if errors.Is(err, sql.ErrNoRows) {
+		// a new project is not enabled
+		miscConfig, err = &model.ProjectMiscConfig{}, nil
+	}
+	if err != nil {
 		_ = c.Error(err)
-		abortWithError(c, http.StatusInternalServerError, ErrProjectIsDisabled)
+		abortWithError(c, http.StatusInternalServerError, ErrGetProjectConfigFailed)
 		return
 	}
 
+	c.Set("project_db", projectDB)
+	c.Set("project_config", miscConfig)
+
 	// the developer of the project comes with a session of the admin api
 	injectSession(c, projectDB, model.GetDB(c))
+
+	if c.IsAborted() {
+		return
+	}
+
+	// the developer can use the project before it is enabled
+	if !miscConfig.IsEnabled() && getDeveloperID(c) != getCurrentProject(c).Developer {
+		abortWithError(c, http.StatusForbidden, ErrProjectIsDisabled)
+	}
 }

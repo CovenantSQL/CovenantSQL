@@ -204,7 +204,8 @@ func (s *State) readTx(
 // last_insert_rowid() and changes() at 0, because the requests that conn has run before are not the
 // same on every miner. It ends with a savepoint, where full-text tables write their buffered terms.
 // Without it they would do that at the commit, which comes after each request on some miners and after
-// a whole block on others, and their shadow tables would differ.
+// a whole block on others. Their shadow tables would differ, and writes after the reset of the next
+// request could set both values again.
 func execute(
 	ctx context.Context, conn *sql.Conn, tx *sql.Tx, req *types.Request) (affectedRows, lastInsertID int64, err error,
 ) {

@@ -31,9 +31,13 @@ import (
 func TestServerLog(t *testing.T) {
 	Convey("The log has the path of a request without its query", t, func() {
 		var out bytes.Buffer
-		w := gin.DefaultWriter
-		gin.DefaultWriter = &out
-		defer func() { gin.DefaultWriter = w }()
+		mode, w, errW := gin.Mode(), gin.DefaultWriter, gin.DefaultErrorWriter
+		gin.SetMode(gin.DebugMode) // the default outside of tests
+		gin.DefaultWriter, gin.DefaultErrorWriter = &out, &out
+		defer func() {
+			gin.SetMode(mode)
+			gin.DefaultWriter, gin.DefaultErrorWriter = w, errW
+		}()
 
 		server, stop, err := initServer(&config.Config{Storage: &config.StorageConfig{
 			UseLocalDatabase: true,
@@ -42,9 +46,24 @@ func TestServerLog(t *testing.T) {
 		So(err, ShouldBeNil)
 		defer stop()
 
-		server.Handler.ServeHTTP(httptest.NewRecorder(),
-			httptest.NewRequest("GET", "/v3/admin/userinfo?token=secret", nil))
-		So(out.String(), ShouldContainSubstring, `"/v3/admin/userinfo"`)
-		So(out.String(), ShouldNotContainSubstring, "secret")
+		server.Handler.(*gin.Engine).GET("/panic", func(*gin.Context) { panic("test") })
+		get := func(path string) string {
+			out.Reset()
+			req := httptest.NewRequest("GET", path+"?token=secret", nil)
+			req.Header.Set("X-CQL-Token", "secret")
+			server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+			return out.String()
+		}
+
+		log := get("/v3/admin/userinfo")
+		So(log, ShouldContainSubstring, `"/v3/admin/userinfo"`)
+		So(log, ShouldNotContainSubstring, "secret")
+
+		// a redirect to the path without the slash
+		So(get("/v3/admin/userinfo/"), ShouldNotContainSubstring, "secret")
+
+		log = get("/panic")
+		So(log, ShouldContainSubstring, "panic recovered")
+		So(log, ShouldNotContainSubstring, "secret")
 	})
 }

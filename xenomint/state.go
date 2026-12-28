@@ -48,8 +48,8 @@ type State struct {
 	early map[uint64]earlyWrite
 }
 
-// maxEarly limits the memory that a follower uses if its storage refuses a write for a long time. It is more
-// than the writes of a minute, so usually the next block brings the one that the follower lacks before.
+// maxEarly limits the memory that a follower uses if its storage refuses a write for a long time. With 1000
+// writes per second it is enough for a minute, in which a block should bring the one that the follower lacks.
 const maxEarly = 1 << 16
 
 type earlyWrite struct {

@@ -130,15 +130,16 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 
 	// create leader log
 	var (
-		l      *kt.Log
-		offset = r.sh.Seq()
-		cr     = &commitResult{}
-		err    error
+		l       *kt.Log
+		logData []byte
+		offset  = r.sh.Seq()
+		cr      = &commitResult{}
+		err     error
 	)
 
 	// Execute the request before there is a commit log. If it fails here, for whatever reason, the followers
-	// must not get it from the log, because the next request gets its offset. After a kill in between, the
-	// next start writes the log.
+	// must not get it from the log, because the next request gets its offset. If there is none before a
+	// restart, this node may still execute it then, and bring it to them with a block.
 	// Not wrapping underlying handler commit error.
 	cr.result, cr.err = r.doCommit(req.ctx, req.data, offset, true)
 
@@ -150,12 +151,19 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 		return
 	}
 
-	if l, err = r.leaderLogCommit(req.ctx, req.index, offset); err != nil {
+	logData = append(logData, r.uint64ToBytes(req.index)...)
+	logData = append(logData, r.uint64ToBytes(atomic.LoadUint64(&r.lastCommit))...)
+	logData = append(logData, r.uint64ToBytes(offset)...)
+
+	if l, err = r.newLog(req.ctx, kt.LogCommit, logData); err != nil {
 		// serve error, leader could not write log
 		return
 	}
 
 	req.tm.Add("write_wal")
+
+	// mark last commit
+	atomic.StoreUint64(&r.lastCommit, l.Index)
 
 	// send commit
 	cr.rpc = r.applyRPC(l, r.minCommitFollowers)
@@ -169,20 +177,6 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 
 	req.tm.Add("send_follower_commit")
 
-	return
-}
-
-// leaderLogCommit writes the commit log of a request that this leader has executed at offset.
-func (r *Runtime) leaderLogCommit(ctx context.Context, prepareIndex, offset uint64) (l *kt.Log, err error) {
-	var data []byte
-	for _, n := range []uint64{prepareIndex, atomic.LoadUint64(&r.lastCommit), offset} {
-		data = append(data, r.uint64ToBytes(n)...)
-	}
-	if l, err = r.newLog(ctx, kt.LogCommit, data); err != nil {
-		return
-	}
-	// mark last commit
-	atomic.StoreUint64(&r.lastCommit, l.Index)
 	return
 }
 

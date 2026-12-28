@@ -137,10 +137,6 @@ func (s *sqliteStorage) Commit(data interface{}, offset uint64, isLeader bool) (
 	return
 }
 
-func (s *sqliteStorage) OffsetOf(data interface{}) (offset uint64, ok bool, err error) {
-	return // it has no commit log missing
-}
-
 func (s *sqliteStorage) Query(ctx context.Context, queries []storage.Query) (columns []string, types []string,
 	data [][]interface{}, err error) {
 	return s.st.Query(ctx, queries)

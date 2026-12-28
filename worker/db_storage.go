@@ -121,16 +121,6 @@ func (db *Database) Commit(rawReq interface{}, offset uint64, isLeader bool) (re
 	return
 }
 
-// OffsetOf implements kayak.types.Handler.OffsetOf.
-func (db *Database) OffsetOf(rawReq interface{}) (offset uint64, ok bool, err error) {
-	req, _ := rawReq.(*types.Request)
-	if req == nil {
-		err = fmt.Errorf("invalid request payload: %w", ErrInvalidRequest)
-		return
-	}
-	return db.chain.OffsetOf(req)
-}
-
 func (db *Database) recordSequence(connID uint64, seqNo uint64) {
 	db.connSeqs.Store(connID, seqNo)
 }

@@ -364,18 +364,6 @@ func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
 	return
 }
 
-// OffsetOf returns the offset of a write that this node has executed and still keeps for its next block.
-func (c *Chain) OffsetOf(req *types.Request) (offset uint64, ok bool, err error) {
-	writes, err := c.keptWrites(c.st.Seq())
-	for _, w := range writes {
-		// No break: a client can send the same request again after a restart, and the last one counts
-		if w.Request.Header.Hash() == req.Header.Hash() {
-			offset, ok = w.Response.LogOffset, true
-		}
-	}
-	return
-}
-
 // writesForBlock returns the writes that the next block of this node has. It fails if the node has
 // executed one that it no longer has, because LevelDB has lost it in a power failure.
 func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {

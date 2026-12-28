@@ -20,9 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"runtime/trace"
-	"slices"
 
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
 	"github.com/CovenantSQL/CovenantSQL/proto"
@@ -89,42 +87,6 @@ func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
 	return
 }
 
-// finishPrepares writes the commit logs that a kill has kept from the requests which this leader had just
-// executed. Without them, the followers would refuse all later requests, because each needs the one before.
-func (r *Runtime) finishPrepares() (err error) {
-	var (
-		ctx      = context.Background()
-		executed = make(map[uint64]uint64) // the index of the prepare log by the offset
-	)
-	for index := range r.pendingPrepares {
-		var (
-			l      *kt.Log
-			req    interface{}
-			offset uint64
-			ok     bool
-		)
-		if l, err = r.wal.Get(index); err != nil {
-			return
-		}
-		if req, err = r.doDecodePayload(ctx, l.Data); err != nil {
-			return
-		}
-		if offset, ok, err = r.sh.OffsetOf(req); err != nil {
-			return
-		}
-		if ok {
-			executed[offset] = index
-		}
-	}
-	for _, offset := range slices.Sorted(maps.Keys(executed)) {
-		if _, err = r.leaderLogCommit(ctx, executed[offset], offset); err != nil {
-			return
-		}
-		delete(r.pendingPrepares, executed[offset])
-	}
-	return
-}
-
 func (r *Runtime) readLogs() (err error) {
 	// load logs, only called during init
 	var l *kt.Log
@@ -186,8 +148,5 @@ func (r *Runtime) readLogs() (err error) {
 		r.updateNextIndex(context.Background(), l)
 	}
 
-	if r.role == proto.Leader {
-		err = r.finishPrepares()
-	}
 	return
 }

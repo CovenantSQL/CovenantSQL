@@ -19,7 +19,6 @@ package worker
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -38,14 +37,11 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/kayak"
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
-	kl "github.com/CovenantSQL/CovenantSQL/kayak/wal"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
 	"github.com/CovenantSQL/CovenantSQL/sqlchain"
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
-	x "github.com/CovenantSQL/CovenantSQL/xenomint"
-	xs "github.com/CovenantSQL/CovenantSQL/xenomint/sqlite"
 )
 
 var rootHash = hash.Hash{}
@@ -653,161 +649,28 @@ func TestCommitFetchedLogs(t *testing.T) {
 	})
 }
 
-// newDBConfig returns the config of a new database and its genesis block.
-func newDBConfig(t *testing.T, server *rpc.Server) (cfg *DBConfig, genesis *types.Block) {
-	rootDir := t.TempDir()
-	kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
-	So(err, ShouldBeNil)
-	chainMuxService, err := sqlchain.NewMuxService("sqlchain", server)
-	So(err, ShouldBeNil)
-	cfg = &DBConfig{
-		DatabaseID:       testDatabaseID,
-		RootDir:          rootDir,
-		DataDir:          rootDir,
-		KayakMux:         kayakMuxService,
-		ChainMux:         chainMuxService,
-		MaxWriteTimeGap:  5 * time.Second,
-		UpdateBlockCount: 2,
-	}
-	genesis, err = types.CreateRandomBlock(rootHash, true)
-	So(err, ShouldBeNil)
-	return
-}
-
-// peerCaller calls the Kayak runtime of another node in the name of node self.
-type peerCaller struct {
-	self proto.NodeID
-	peer *kayak.Runtime
-}
-
-func (c peerCaller) Call(_ string, req interface{}, resp interface{}) (err error) {
-	switch r := req.(type) {
-	case *kt.ApplyRequest:
-		err = c.peer.FollowerApply(c.self, r.Log)
-	case *kt.FetchRequest:
-		resp.(*kt.FetchResponse).Log, err = c.peer.Fetch(context.Background(), c.self, r.Index)
-	}
-	return
-}
-
-// kayakFollower is a follower without a chain, so it gets writes only from Kayak.
-type kayakFollower struct {
-	Database // for the payloads
-	st       *x.State
-}
-
-func (f *kayakFollower) Check(interface{}) error {
-	return nil
-}
-
-func (f *kayakFollower) Seq() uint64 {
-	return f.st.Seq()
-}
-
-func (f *kayakFollower) Commit(req interface{}, offset uint64, isLeader bool) (interface{}, error) {
-	return f.st.WriteAt(req.(*types.Request), offset, isLeader)
-}
-
-func TestMissingCommitLogs(t *testing.T) {
-	Convey("Given a leader and a follower", t, func() {
-		cleanup, server, err := initNode()
-		So(err, ShouldBeNil)
-		defer cleanup()
-		conf.GConf.SQLChainPeriod = time.Hour // no block
-		cfg, genesis := newDBConfig(t, server)
-		peers, err := getPeers(1)
-		So(err, ShouldBeNil)
-		leaderID, followerID := peers.Leader, proto.NodeID("0000000000000000000000000000000000000000000000000000000000000001")
-		peers.Servers = append(peers.Servers, followerID)
-		privateKey, _, err := getKeys()
-		So(err, ShouldBeNil)
-		So(peers.Sign(privateKey), ShouldBeNil)
-
-		var db *Database
-		strg, err := xs.NewSqlite(filepath.Join(t.TempDir(), StorageFileName))
-		So(err, ShouldBeNil)
-		st := x.NewState(followerID, strg, nil)
-		defer func() { _ = st.Close() }()
-		follower, err := kayak.NewRuntime(&kt.RuntimeConfig{
-			Handler:        &kayakFollower{st: st},
-			LogWaitTimeout: 10 * time.Millisecond,
-			Peers:          peers,
-			Wal:            kl.NewMemWal(),
-			NodeID:         followerID,
-		})
-		So(err, ShouldBeNil)
-		follower.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller {
-			return peerCaller{followerID, db.kayakRuntime}
-		}
-		So(follower.Start(), ShouldBeNil)
-		defer func() { _ = follower.Shutdown() }()
-		start := func() {
-			db, err = NewDatabase(cfg, peers, genesis)
-			So(err, ShouldBeNil)
-			db.kayakRuntime.TrackerNewCallerFunc = func(proto.NodeID) kayak.Caller {
-				return peerCaller{leaderID, follower}
-			}
-		}
-		start()
-		defer func() { _ = db.Shutdown() }()
-
-		var seqNo uint64
-		request := func(qt types.QueryType, query string) *types.Request {
-			seqNo++
-			req, err := buildQuery(qt, 1, seqNo, []string{query})
-			So(err, ShouldBeNil)
-			return req
-		}
-		write := func(query string) {
-			_, _, err := db.kayakRuntime.Apply(context.Background(), request(types.WriteQuery, query))
-			So(err, ShouldBeNil)
-		}
-		write("CREATE TABLE t (v INT)")
-
-		Convey("The follower should get the writes that the leader executed before a kill, and later ones", func() {
-			var pending []*types.Request
-			for i := 0; i < 3; i++ {
-				pending = append(pending, request(types.WriteQuery, fmt.Sprintf("INSERT INTO t VALUES (%d)", i)))
-				data, err := db.EncodePayload(pending[i])
-				So(err, ShouldBeNil)
-				prepare := &kt.Log{
-					LogHeader: kt.LogHeader{Index: uint64(i) + 2, Type: kt.LogPrepare, Producer: leaderID}, Data: data,
-				}
-				So(db.kayakWal.Write(prepare), ShouldBeNil)
-				So(follower.FollowerApply(leaderID, prepare), ShouldBeNil)
-			}
-			// Two of them have no commit logs, and the other one has not run
-			for i, req := range []*types.Request{pending[2], pending[1]} {
-				_, err := db.chain.WriteAt(req, uint64(i)+1, true)
-				So(err, ShouldBeNil)
-			}
-			for i := 0; i < 2; i++ {
-				So(db.Shutdown(), ShouldBeNil)
-				start()
-			}
-			write("INSERT INTO t VALUES (3)")
-			write("INSERT INTO t VALUES (4)")
-
-			for i := 0; i < 1000 && st.Seq() < db.Seq(); i++ {
-				time.Sleep(10 * time.Millisecond)
-			}
-			_, resp, err := st.Query(request(types.ReadQuery, "SELECT v FROM t ORDER BY rowid"), false)
-			So(err, ShouldBeNil)
-			So(resp.Payload.Rows, ShouldResemble, []types.ResponseRow{
-				{Values: []interface{}{int64(2)}}, {Values: []interface{}{int64(1)}},
-				{Values: []interface{}{int64(3)}}, {Values: []interface{}{int64(4)}},
-			})
-		})
-	})
-}
-
 func TestRestartLeader(t *testing.T) {
 	Convey("Given a leader", t, func() {
 		cleanup, server, err := initNode()
 		So(err, ShouldBeNil)
 		defer cleanup()
-		cfg, genesis := newDBConfig(t, server)
+		rootDir := t.TempDir()
+		kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
+		So(err, ShouldBeNil)
+		chainMuxService, err := sqlchain.NewMuxService("sqlchain", server)
+		So(err, ShouldBeNil)
 		peers, err := getPeers(1)
+		So(err, ShouldBeNil)
+		cfg := &DBConfig{
+			DatabaseID:       testDatabaseID,
+			RootDir:          rootDir,
+			DataDir:          rootDir,
+			KayakMux:         kayakMuxService,
+			ChainMux:         chainMuxService,
+			MaxWriteTimeGap:  5 * time.Second,
+			UpdateBlockCount: 2,
+		}
+		genesis, err := types.CreateRandomBlock(rootHash, true)
 		So(err, ShouldBeNil)
 		db, err := NewDatabase(cfg, peers, genesis)
 		So(err, ShouldBeNil)
@@ -827,7 +690,7 @@ func TestRestartLeader(t *testing.T) {
 			So(err, ShouldBeNil)
 			writes = append(writes, req.Header.Hash())
 		}
-		storageFile := filepath.Join(cfg.DataDir, StorageFileName)
+		storageFile := filepath.Join(rootDir, StorageFileName)
 
 		write("CREATE TABLE t (v INT)")
 		write("INSERT INTO t VALUES (1)")

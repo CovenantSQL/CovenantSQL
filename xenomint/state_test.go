@@ -1247,6 +1247,17 @@ func TestWriteRequest(t *testing.T) {
 				So(follow(fifth, 4), ShouldBeNil)
 				done()
 			})
+			Convey("But not after a block that is refused", func() {
+				setHook(func() int { return 1 })
+				So(follow(third, 2), ShouldNotBeNil)
+				setHook(nil)
+				So(follower.ReplayBlock(blockOf(fifth, 4)), ShouldEqual, ErrMissingParent)
+				So(follower.Seq(), ShouldEqual, 2)
+				So(read(follower, `SELECT a FROM t`), ShouldResemble, row1)
+				So(follow(fourth, 3), ShouldBeNil)
+				So(follow(fifth, 4), ShouldBeNil)
+				done()
+			})
 		})
 		Convey("The leader should not execute a second write at an offset", func() {
 			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 1, true)

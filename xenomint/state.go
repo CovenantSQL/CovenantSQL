@@ -54,9 +54,9 @@ type State struct {
 const maxEarly = 1 << 16
 
 type earlyWrite struct {
-	offset   uint64
-	req      *types.Request
-	isLeader bool
+	offset uint64
+	req    *types.Request
+	keep   bool // the leader keeps it when it runs, because it has not done so before
 }
 
 // NewState returns a new State bound to strg, which goes on with the sequence that strg has stored.
@@ -64,7 +64,7 @@ type earlyWrite struct {
 // A write that this miner accepts from a client goes to keep right before its commit. The function has
 // to complete the response, and to store both until a block has them: a kill or a stop in between must
 // not lose them. If the commit fails, the function that keep returns removes them for good, because the
-// next write gets the same offset. A State that makes no blocks needs no keep.
+// next write gets the same offset. Only the State of a leader has a keep.
 func NewState(
 	nodeID proto.NodeID, strg xi.Storage,
 	keep func(*types.Request, *types.Response) (drop func() error, err error)) (s *State,
@@ -383,7 +383,8 @@ func (s *State) End() uint64 {
 
 // WriteAt executes a write request that got its offset before. If this miner lacks a write before it, it
 // executes it once it has that one, from a block for example. On the leader, this happens only at the start.
-func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
+// The leader passes keep, unless it has kept the write before: then its first response has to stay.
+func (s *State) WriteAt(req *types.Request, offset uint64, keep bool) (resp *types.Response, err error) {
 	if req.Header.QueryType != types.WriteQuery {
 		err = ErrInvalidRequest
 		return
@@ -391,13 +392,13 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	s.Lock()
 	defer s.Unlock()
 	seq := s.Seq()
-	if isLeader && offset == seq {
-		if resp, err = s.write(context.Background(), req, isLeader); err == nil {
+	if keep && offset == seq {
+		if resp, err = s.write(context.Background(), req, keep); err == nil {
 			_ = s.writeEarly()
 		}
 		return
 	}
-	if isLeader && offset < seq {
+	if keep && offset < seq {
 		err = fmt.Errorf("offset %d instead of %d: %w", offset, seq, ErrInvalidOffset)
 		return
 	}
@@ -405,9 +406,9 @@ func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp 
 	i, _ := slices.BinarySearchFunc(s.early, offset, func(w earlyWrite, offset uint64) int {
 		return cmp.Compare(w.offset, offset)
 	})
-	s.early = slices.Insert(s.early, i, earlyWrite{offset, req, isLeader})
+	s.early = slices.Insert(s.early, i, earlyWrite{offset, req, keep})
 	// The leader needs all of them, because it must not give their offsets to others
-	if !isLeader && len(s.early) > maxEarly {
+	if s.keep == nil && len(s.early) > maxEarly {
 		s.dropEarly()
 	}
 	err = s.writeEarly()
@@ -430,7 +431,7 @@ func (s *State) writeEarly() (err error) {
 			return
 		}
 		if w.offset == seq { // else a block has brought it
-			if _, err = s.write(context.Background(), w.req, w.isLeader); err != nil {
+			if _, err = s.write(context.Background(), w.req, w.keep); err != nil {
 				s.pool.removeFailed(w.req) // it has succeeded for its client, and runs again
 				log.WithField("offset", seq).WithError(err).Warning("write of the leader failed, try again with the next")
 				return

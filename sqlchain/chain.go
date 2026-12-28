@@ -188,7 +188,11 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 
 		expVars: new(expvar.Map).Init(),
 	}
-	st := x.NewState(c.Server, strg, chain.keepWrite)
+	var keep func(*types.Request, *types.Response) (func() error, error)
+	if chain.isLeader {
+		keep = chain.keepWrite
+	}
+	st := x.NewState(c.Server, strg, keep)
 	chain.st = st
 	defer func() {
 		if err != nil {
@@ -272,12 +276,11 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		return
 	}
 	for _, w := range writes {
-		offset, seq := w.Response.LogOffset, st.Seq()
-		if offset < seq {
+		offset := w.Response.LogOffset
+		if offset < st.Seq() {
 			continue
 		}
-		// The next one is kept with its response already. Those after a gap are kept again when they run.
-		if _, err = st.WriteAt(w.Request, offset, offset > seq); err != nil {
+		if _, err = st.WriteAt(w.Request, offset, false); err != nil {
 			err = fmt.Errorf("execute kept write %d: %w", offset, err)
 			return
 		}

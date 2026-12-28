@@ -402,10 +402,9 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			kept, err := chain.writesForBlock()
 			So(err, ShouldBeNil)
 			So(kept, ShouldHaveLength, len(writes))
-			for i, w := range kept {
-				So(w.Request.Header.Hash(), ShouldEqual, writes[i].Request.Header.Hash())
-			}
-			produce(chain, append(kept, write(chain, "INSERT INTO t VALUES (4)"))...)
+			So(kept[0].Request.Header.Hash(), ShouldEqual, lost.Request.Header.Hash())
+			writes[0] = kept[0] // it has a new response, but the others have their first one
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (4)"))...)
 			So(chain.Stop(), ShouldBeNil)
 		})
 		Convey("It should not run before all writes from Kayak are in its state", func() {
@@ -756,6 +755,11 @@ func TestBillingFailedRequest(t *testing.T) {
 // It does not start them.
 func newTestChains(t *testing.T, databaseID proto.DatabaseID, num int) []*chainParams {
 	t.Helper()
+	return newTestChainsWithLeader(t, databaseID, num, 0)
+}
+
+func newTestChainsWithLeader(t *testing.T, databaseID proto.DatabaseID, num, leader int) []*chainParams {
+	t.Helper()
 	// Create genesis block
 	genesis, err := createRandomBlock(genesisHash, true)
 
@@ -799,6 +803,7 @@ func newTestChains(t *testing.T, databaseID proto.DatabaseID, num int) []*chainP
 
 	// Rip BP from peer list
 	peers.Servers = peers.Servers[:num]
+	peers.Leader = peers.Servers[leader]
 
 	// Create sql-chain instances
 	chains := make([]*chainParams, num)
@@ -1208,9 +1213,8 @@ func TestLateBlockAtTurnEnd(t *testing.T) {
 // have begun, also if the last one begins while the peer waits for an answer.
 func TestStartAfterBlock(t *testing.T) {
 	const create = "CREATE TABLE IF NOT EXISTS t (v INT)"
-	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3, 2) // the producer has a write
 	starting, silent, producer := chains[0].chain, chains[1].chain, chains[2].chain
-	chains[0].config.Peers.Leader = chains[2].config.Server // the producer has a write
 	for i, v := range []*Chain{starting, silent, producer} {
 		stopClock(v, max(1, int32(i)))
 		t.Cleanup(func() { _ = v.Stop() })
@@ -1400,9 +1404,8 @@ func TestStopBeforeTurn(t *testing.T) {
 // TestLostBlock checks that a peer that has lost its data runs the writes in its own blocks again, and
 // that the next producer does not go on without such a block meanwhile.
 func TestLostBlock(t *testing.T) {
-	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3, 1) // the producer has a write
 	other, producer, next := chains[0].chain, chains[1].chain, chains[2].chain
-	chains[0].config.Peers.Leader = chains[1].config.Server // the producer has a write
 	config := *chains[1].config
 	config.DataFile += "-empty"
 	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage
@@ -1446,9 +1449,8 @@ func TestLostBlock(t *testing.T) {
 // TestStartInOwnTurn checks that a peer that has lost its last block, but not the writes in it, makes no
 // other block in the same turn.
 func TestStartInOwnTurn(t *testing.T) {
-	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2, 1) // the producer has a write
 	other, producer := chains[0].chain, chains[1].chain
-	chains[0].config.Peers.Leader = chains[1].config.Server // the producer has a write
 	config := *chains[1].config
 	config.DataFile += "-restarted"
 	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage

@@ -1069,7 +1069,7 @@ func TestWriteRequest(t *testing.T) {
 				fl := path.Join(t.TempDir(), name)
 				strg, err := xs.NewSqlite(fmt.Sprint("file:", fl))
 				So(err, ShouldBeNil)
-				st = NewState(nodeID, strg, kept.keep)
+				st = NewState(nodeID, strg, nil)
 				Reset(func() { So(st.Close(), ShouldBeNil) })
 				return
 			}
@@ -1116,6 +1116,7 @@ func TestWriteRequest(t *testing.T) {
 			row1 = []types.ResponseRow{{Values: []interface{}{int64(1)}}}
 			row3 = append(row1[:1:1], types.ResponseRow{Values: []interface{}{int64(3)}})
 		)
+		leader.keep = kept.keep
 		So(write(ctx, `CREATE TABLE t (a INT UNIQUE)`, `INSERT INTO t VALUES (1)`), ShouldBeNil)
 
 		// unchanged checks that a request had no effect, and that a write after it has one.
@@ -1308,6 +1309,23 @@ func TestWriteRequest(t *testing.T) {
 			So(leader.RunEarly(), ShouldBeNil)
 			So(leader.Seq(), ShouldEqual, 4)
 			So(failed(leader), ShouldBeEmpty)
+		})
+		Convey("A write that the leader has kept before should stay as it is, also if its commit fails", func() {
+			fourth := blockOf(request(`INSERT INTO t VALUES (4)`), 3).QueryTxs[0]
+			kept[3] = fourth
+			_, err := leader.WriteAt(fourth.Request, 3, false)
+			So(err, ShouldBeNil)
+			commits := 0
+			setHook(func() int { commits++; return commits - 1 }) // only the first one succeeds
+			_, err = leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 2, true)
+			So(err, ShouldBeNil)
+			So(commits, ShouldEqual, 2)
+			So(leader.Seq(), ShouldEqual, 3)
+			So(kept[3], ShouldPointTo, fourth)
+			setHook(nil)
+			So(leader.RunEarly(), ShouldBeNil)
+			So(leader.Seq(), ShouldEqual, 4)
+			So(kept[3], ShouldPointTo, fourth)
 		})
 		Convey("The leader should not execute a second write at an offset", func() {
 			_, err := leader.WriteAt(request(`INSERT INTO t VALUES (3)`), 1, true)

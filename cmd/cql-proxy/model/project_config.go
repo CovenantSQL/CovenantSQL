@@ -18,6 +18,7 @@ package model
 
 import "C"
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -224,18 +225,37 @@ func GetProjectMiscConfig(db *gorp.DbMap) (p *ProjectConfig, pc *ProjectMiscConf
 	return
 }
 
-// GetProjectGroupConfig returns group config object of project.
-func GetProjectGroupConfig(db *gorp.DbMap) (p *ProjectConfig, gc *ProjectGroupConfig, err error) {
-	err = db.SelectOne(&p, `SELECT * FROM "____config" WHERE "type" = ? LIMIT 1`,
-		ProjectConfigGroup)
+// GetProjectTableRules returns specified table config of project, with the user groups its rules can
+// refer to.
+func GetProjectTableRules(db *gorp.DbMap, tableName string) (
+	p *ProjectConfig, pc *ProjectTableConfig, gc *ProjectGroupConfig, err error) {
+	var configs []*ProjectConfig
+
+	_, err = db.Select(&configs, `SELECT * FROM "____config" WHERE "type" = ? AND "key" = ? OR "type" = ?`,
+		ProjectConfigTable, tableName, ProjectConfigGroup)
 	if err != nil {
-		err = fmt.Errorf("get project group config failed: %w", err)
+		err = fmt.Errorf("get project table rules failed: %w", err)
 		return
 	}
 
-	err = json.Unmarshal(p.RawValue, &gc)
-	if err != nil {
-		p.Value = gc
+	gc = &ProjectGroupConfig{}
+
+	for _, c := range configs {
+		if c.Type == ProjectConfigGroup {
+			err = json.Unmarshal(c.RawValue, gc)
+		} else {
+			err = json.Unmarshal(c.RawValue, &pc)
+			p = c
+			p.Value = pc
+		}
+		if err != nil {
+			err = fmt.Errorf("resolve project table rules failed: %w", err)
+			return
+		}
+	}
+
+	if p == nil {
+		err = fmt.Errorf("get project table rules failed: %w", sql.ErrNoRows)
 	}
 
 	return
@@ -255,24 +275,6 @@ func AddProjectConfig(db *gorp.DbMap, configType ProjectConfigType, configKey st
 		err = fmt.Errorf("encode project config data failed: %w", err)
 		return
 	}
-
-	err = db.Insert(p)
-	if err != nil {
-		err = fmt.Errorf("add project config record failed: %w", err)
-	}
-
-	return
-}
-
-// AddRawProjectConfig add constructed project config object to database.
-func AddRawProjectConfig(db *gorp.DbMap, p *ProjectConfig) (err error) {
-	p.RawValue, err = json.Marshal(p.Value)
-	if err != nil {
-		err = fmt.Errorf("encode project config data failed: %w", err)
-		return
-	}
-
-	p.Created = time.Now().Unix()
 
 	err = db.Insert(p)
 	if err != nil {

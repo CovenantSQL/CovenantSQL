@@ -17,7 +17,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -47,16 +46,6 @@ const (
 	metaTableSession       = "____session"
 	deletedTablePrefix     = "____deleted"
 )
-
-type projectRulesContext struct {
-	dbID   proto.DatabaseID
-	db     *gorp.DbMap
-	group  *model.ProjectConfig
-	tables map[string]*model.ProjectConfig
-
-	toUpdate *model.ProjectConfig
-	toInsert *model.ProjectConfig
-}
 
 func getProjects(c *gin.Context) {
 	developer := getDeveloperID(c)
@@ -579,34 +568,48 @@ func updateProjectGroupConfig(c *gin.Context) {
 		return
 	}
 
-	rulesCtx, err := getRulesContext(r.DB, projectDB)
+	configs, err := model.GetAllProjectConfig(projectDB)
 	if err != nil {
-		// get rules context failed
 		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrGetProjectRulesFailed)
 		return
 	}
 
-	if rulesCtx.group == nil {
-		rulesCtx.group = &model.ProjectConfig{
-			Type:  model.ProjectConfigGroup,
-			Key:   "",
-			Value: &r.ProjectGroupConfig,
+	var p *model.ProjectConfig
+
+	for _, cfg := range configs {
+		switch cfg.Type {
+		case model.ProjectConfigGroup:
+			p = cfg
+		case model.ProjectConfigTable:
+			ptc := cfg.Value.(*model.ProjectTableConfig)
+			if ptc.IsDeleted {
+				continue
+			}
+
+			// the rules of a table can refer to a group that is removed
+			if _, err = resolver.CompileRules(ptc.Rules, r.Groups); err != nil {
+				_ = c.Error(err)
+				abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+				return
+			}
 		}
-		rulesCtx.toInsert = rulesCtx.group
-	} else {
-		rulesCtx.group.Value = &r.ProjectGroupConfig
-		rulesCtx.toUpdate = rulesCtx.group
 	}
 
-	if _, err = populateRulesContext(c, rulesCtx); err != nil {
+	if p == nil {
+		_, err = model.AddProjectConfig(projectDB, model.ProjectConfigGroup, "", &r.ProjectGroupConfig)
+	} else {
+		p.Value = &r.ProjectGroupConfig
+		err = model.UpdateProjectConfig(projectDB, p)
+	}
+	if err != nil {
 		_ = c.Error(err)
-		abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+		abortWithError(c, http.StatusInternalServerError, ErrUpdateProjectConfigFailed)
 		return
 	}
 
 	responseWithData(c, http.StatusOK, gin.H{
-		"group": rulesCtx.group.Value,
+		"group": &r.ProjectGroupConfig,
 	})
 }
 
@@ -1188,31 +1191,29 @@ func updateProjectTableRules(c *gin.Context) {
 		return
 	}
 
-	rulesCtx, err := getRulesContext(r.DB, projectDB)
+	pc, ptc, gc, err := model.GetProjectTableRules(projectDB, r.Table)
 	if err != nil {
 		_ = c.Error(err)
-		abortWithError(c, http.StatusInternalServerError, ErrGetProjectRulesFailed)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrTableNotExists
+		} else {
+			err = ErrGetProjectRulesFailed
+		}
+		abortWithError(c, http.StatusInternalServerError, err)
 		return
 	}
 
-	var (
-		pc  *model.ProjectConfig
-		ptc *model.ProjectTableConfig
-		ok  bool
-	)
-
-	if pc, ok = rulesCtx.tables[r.Table]; ok {
-		ptc = pc.Value.(*model.ProjectTableConfig)
-		ptc.Rules = r.Rules
-		rulesCtx.toUpdate = pc
-	} else {
-		abortWithError(c, http.StatusInternalServerError, ErrTableNotExists)
-		return
-	}
-
-	if _, err = populateRulesContext(c, rulesCtx); err != nil {
+	if _, err = resolver.CompileRules(r.Rules, gc.Groups); err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusBadRequest, ErrPopulateProjectRulesFailed)
+		return
+	}
+
+	ptc.Rules = r.Rules
+
+	if err = model.UpdateProjectConfig(projectDB, pc); err != nil {
+		_ = c.Error(err)
+		abortWithError(c, http.StatusInternalServerError, ErrUpdateProjectConfigFailed)
 		return
 	}
 
@@ -1289,121 +1290,4 @@ func getProjectDB(c *gin.Context, dbID proto.DatabaseID) (project *model.Project
 	}
 
 	return
-}
-
-func getRulesContext(dbID proto.DatabaseID, db *gorp.DbMap) (ctx *projectRulesContext, err error) {
-	ctx = &projectRulesContext{
-		dbID:   dbID,
-		db:     db,
-		tables: map[string]*model.ProjectConfig{},
-	}
-
-	var configs []*model.ProjectConfig
-	configs, err = model.GetAllProjectConfig(db)
-	if err != nil {
-		err = fmt.Errorf("get project config failed: %w", err)
-		return
-	}
-
-	for _, cfg := range configs {
-		switch cfg.Type {
-		case model.ProjectConfigTable:
-			ctx.tables[cfg.Key] = cfg
-		case model.ProjectConfigGroup:
-			ctx.group = cfg
-		}
-	}
-
-	return
-}
-
-func populateRulesContext(c *gin.Context, ctx *projectRulesContext) (r *resolver.Rules, err error) {
-	var (
-		rm         = getRulesManager(c)
-		groupRules = map[string][]string{}
-		tableRules = map[string]json.RawMessage{}
-	)
-
-	if ctx.group != nil {
-		gc := ctx.group.Value.(*model.ProjectGroupConfig)
-		for groupName, userIDs := range gc.Groups {
-			for _, userID := range userIDs {
-				groupRules[groupName] = append(groupRules[groupName], fmt.Sprint(userID))
-			}
-		}
-	}
-
-	for tableName, ptc := range ctx.tables {
-		tableRule := ptc.Value.(*model.ProjectTableConfig).Rules
-
-		// treat all empty values as nil
-		if len(tableRule) > 0 &&
-			!bytes.Equal(tableRule, []byte("null")) &&
-			!bytes.HasPrefix(tableRule, []byte{'{'}) {
-			switch string(tableRule) {
-			case "0", "false", `""`:
-				tableRules[tableName] = nil
-				continue
-			}
-		}
-
-		tableRules[tableName] = tableRule
-	}
-
-	r, err = resolver.CompileRules(map[string]interface{}{
-		"groups": groupRules,
-		"rules":  tableRules,
-	})
-	if err != nil {
-		err = fmt.Errorf("compile rules failed: %w", err)
-		return
-	}
-
-	if ctx.toUpdate != nil {
-		err = model.UpdateProjectConfig(ctx.db, ctx.toUpdate)
-		if err != nil {
-			err = fmt.Errorf("execute rules config update failed: %w", err)
-			return
-		}
-	}
-
-	if ctx.toInsert != nil {
-		err = model.AddRawProjectConfig(ctx.db, ctx.toInsert)
-		if err != nil {
-			err = fmt.Errorf("execute new rules creation failed: %w", err)
-			return
-		}
-	}
-
-	rm.Set(ctx.dbID, r)
-
-	return
-}
-
-func loadRules(c *gin.Context, dbID proto.DatabaseID, db *gorp.DbMap) (r *resolver.Rules, err error) {
-	rm := getRulesManager(c)
-
-	r = rm.Get(dbID)
-	if r == nil {
-		var ctx *projectRulesContext
-		ctx, err = getRulesContext(dbID, db)
-		if err != nil {
-			err = fmt.Errorf("get rules failed: %w", err)
-			return
-		}
-
-		r, err = populateRulesContext(c, ctx)
-		if err != nil {
-			err = fmt.Errorf("populate rules failed: %w", err)
-			return
-		}
-
-		rm.Set(dbID, r)
-	}
-
-	return
-}
-
-func getRulesManager(c *gin.Context) (r *resolver.RulesManager) {
-	return c.MustGet("rules").(*resolver.RulesManager)
 }

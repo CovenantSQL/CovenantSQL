@@ -245,6 +245,8 @@ func EnsureProjectUser(db *gorp.DbMap, provider string,
 			Provider:    provider,
 			ProviderUID: uid,
 			Extra:       extra,
+			Created:     now,
+			LastLogin:   now,
 		}
 
 		exists = false

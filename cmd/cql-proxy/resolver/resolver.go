@@ -49,7 +49,7 @@ var opMap = map[string]string{
 	// top-level logic op
 	"$and": "AND",
 	"$or":  "OR",
-	"$nor": "AND",
+	"$nor": "OR", // negated by ResolveFilter
 
 	// update op
 	"$inc": `"{field}" = "{field}" + ?`,
@@ -111,16 +111,13 @@ func logicRelation(childQueries []map[string]interface{}, availFields FieldMap, 
 		}
 
 		if childStatement == "" {
-			continue
+			// an empty filter matches every row
+			childStatement = "1=1"
 		}
 
 		fields.Merge(childField)
 		subStatements = append(subStatements, childStatement)
 		args = append(args, childArgs...)
-	}
-
-	if len(subStatements) == 0 {
-		return
 	}
 
 	statement = "(" + strings.Join(subStatements, ") "+op+" (") + ")"
@@ -238,15 +235,7 @@ func ResolveFilter(q map[string]interface{}, availFields FieldMap) (
 				return
 			}
 			if k == "$nor" {
-				// $nor empty result should be false
-				if childStatement == "" {
-					childStatement = "TRUE"
-				}
 				childStatement = "NOT (" + childStatement + ")"
-			} else {
-				if childStatement == "" {
-					continue
-				}
 			}
 			fields.Merge(childFields)
 			subStatements = append(subStatements, childStatement)
@@ -328,6 +317,10 @@ func ResolveUpdate(q map[string]interface{}, availFields FieldMap) (
 					err = fmt.Errorf("unknown field: %s", field)
 					return
 				}
+				if fields[field] {
+					err = fmt.Errorf("more than one operator for field %s", field)
+					return
+				}
 
 				fields[field] = true
 
@@ -399,7 +392,7 @@ func ResolveUpdate(q map[string]interface{}, availFields FieldMap) (
 		}
 	}
 
-	statement = "SET " + strings.Join(subStatements, ", SET ")
+	statement = "SET " + strings.Join(subStatements, ", ")
 
 	return
 }

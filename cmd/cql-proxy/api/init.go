@@ -108,7 +108,7 @@ func AddRoutes(e *gin.Engine) {
 	v3UserLogin.Use(userCheckRequireLogin)
 	{
 		v3UserLogin.GET("/userinfo", getUserInfo)
-		v3User.POST("/auth/logout", userAuthLogout)
+		v3UserLogin.POST("/auth/logout", userAuthLogout)
 	}
 	v3UserPermissive := v3User.Group("/")
 	{

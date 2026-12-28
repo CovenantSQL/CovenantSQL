@@ -43,6 +43,8 @@ var (
 	ErrUpdateDeveloperAccount = errors.New("ERR_UPDATE_DEVELOPER_ACCOUNT_FAILED")
 	// ErrCreateSessionFailed defines error on user/admin login session creation.
 	ErrCreateSessionFailed = errors.New("ERR_CREATE_SESSION_FAILED")
+	// ErrGetSessionFailed defines error on loading the session of a user/admin.
+	ErrGetSessionFailed = errors.New("ERR_GET_SESSION_FAILED")
 	// ErrNotAuthorizedAdmin defines error on unauthorized admin-only api access.
 	ErrNotAuthorizedAdmin = errors.New("ERR_NOT_AUTHORIZED_ADMIN")
 	// ErrInvalidTxHash defines malformed hash string.

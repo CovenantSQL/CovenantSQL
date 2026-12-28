@@ -17,11 +17,14 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-gorp/gorp/v3"
 
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/auth"
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/config"
@@ -53,6 +56,33 @@ func responseWithData(c *gin.Context, code int, data interface{}) {
 
 func getSession(c *gin.Context) *model.Session {
 	return c.MustGet("session").(*model.Session)
+}
+
+// injectSession loads the session of the token in the request from the first database that has it.
+func injectSession(c *gin.Context, dbs ...*gorp.DbMap) {
+	cookie, _ := c.Cookie("token")
+
+	for _, token := range []string{c.GetHeader("X-CQL-Token"), cookie, c.Query("token")} {
+		if token == "" {
+			continue
+		}
+
+		for _, db := range dbs {
+			s, err := model.GetSession(db, token)
+			if err == nil {
+				c.Set("session", s)
+				return
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				// not the same as a request without a login
+				_ = c.Error(err)
+				abortWithError(c, http.StatusInternalServerError, ErrGetSessionFailed)
+				return
+			}
+		}
+	}
+
+	c.Set("session", &model.Session{})
 }
 
 func getDeveloperID(c *gin.Context) int64 {

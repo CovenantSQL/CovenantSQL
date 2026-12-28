@@ -21,14 +21,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-gorp/gorp/v3"
 
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/auth"
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
-	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
 type userOAuthCallbackPayload struct {
@@ -255,24 +253,18 @@ func handleUserOAuthCallbackSuccess(
 			sessionExpireSeconds = int64(miscConfig.SessionAge.Seconds())
 		}
 
-		s, err := model.NewSession(projectDB, sessionExpireSeconds)
+		token, err := model.NewSession(projectDB, sessionExpireSeconds, gin.H{
+			"user":    true,
+			"user_id": u.ID,
+		})
 		if err != nil {
 			err = fmt.Errorf("new user session failed: %w", err)
 			status = http.StatusInternalServerError
 			return
 		}
 
-		c.Set("session", s)
-
-		s.Set("user", true)
-		s.Set("user_id", u.ID)
-		s.Set("provider", provider)
-		s.Set("provider_id", u.ProviderUID)
-		s.Set("name", u.Name)
-		s.Set("email", u.Email)
-
 		res = gin.H{
-			"token": s.ID,
+			"token": token,
 			"name":  u.Name,
 			"email": u.Email,
 			"extra": u.Extra,
@@ -370,7 +362,10 @@ func getUserInfo(c *gin.Context) {
 }
 
 func userAuthLogout(c *gin.Context) {
-	err := model.DeleteSession(model.GetDB(c), getSession(c))
+	projectDB, err := getCurrentProjectDB(c)
+	if err == nil {
+		err = model.DeleteSession(projectDB, getSession(c))
+	}
 	if err != nil {
 		_ = c.Error(err)
 		abortWithError(c, http.StatusInternalServerError, ErrLogoutFailed)
@@ -418,68 +413,6 @@ func userSessionInject(c *gin.Context) {
 		return
 	}
 
-	// load session
-	var token string
-
-	for i := 0; i != 4; i++ {
-		switch i {
-		case 0:
-			// header
-			token = c.GetHeader("X-CQL-Token")
-		case 1:
-			// cookie
-			token, _ = c.Cookie("token")
-		case 2:
-			// get query
-			token = c.Query("token")
-		case 3:
-			// embed in form
-			r := struct {
-				Token string `json:"token" form:"token"`
-			}{}
-			_ = c.ShouldBindQuery(&r)
-			token = r.Token
-		}
-
-		if token != "" {
-			if s, err := model.GetSession(projectDB, token); err == nil {
-				c.Set("session", s)
-				break
-			} else {
-				token = ""
-			}
-		}
-	}
-
-	if token == "" {
-		_ = model.NewEmptySession(c)
-	}
-
-	c.Next()
-
-	if !c.IsAborted() {
-		cfg := getConfig(c)
-
-		sessionExpireSeconds := int64(cfg.AdminAuth.OAuthExpires / time.Second)
-
-		if miscConfig.SessionAge > 0 {
-			// no session age being set
-			sessionExpireSeconds = int64(miscConfig.SessionAge.Seconds())
-		}
-
-		s := c.MustGet("session").(*model.Session)
-
-		if s.ID != "" {
-			_, _ = model.SaveSession(projectDB, s, sessionExpireSeconds)
-		}
-	}
-
-	go func() {
-		// expire sessions
-		expireCount, err := model.ExpireSessions(projectDB)
-		log.WithFields(log.Fields{
-			"expire": expireCount,
-			"err":    err,
-		}).Info("expired sessions")
-	}()
+	// the developer of the project comes with a session of the admin api
+	injectSession(c, projectDB, model.GetDB(c))
 }

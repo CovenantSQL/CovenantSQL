@@ -1117,6 +1117,7 @@ func TestClockSetBack(t *testing.T) {
 	peer := newHeldPeer(t, chains[1].config.Server, route.SQLChainRPCName)
 	stopClock(c, 2)
 	c.rt.SetNextTurn(2)
+	c.caughtUp.Store(true)
 	query(t, c, types.ReadQuery, "SELECT 1")
 	go func() {
 		<-peer.called
@@ -1225,6 +1226,46 @@ func TestLostBlock(t *testing.T) {
 	if rows != "[{[1]}]" {
 		t.Errorf("unexpected rows: %s", rows)
 	}
+}
+
+// TestStartInOwnTurn checks that a peer that has lost its last block, but not the writes in it, makes no
+// other block in the same turn.
+func TestStartInOwnTurn(t *testing.T) {
+	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2)
+	other, producer := chains[0].chain, chains[1].chain
+	config := *chains[1].config
+	config.DataFile += "-restarted"
+	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []*Chain{other, producer, restarted} {
+		stopClock(v, 1)
+	}
+	producer.rt.startService(producer)
+	query(t, producer, types.WriteQuery, "CREATE TABLE t (v INT)")
+	if err = producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	other.Start(func() {})
+	t.Cleanup(func() { _ = other.Stop() })
+	waitFor(t, "the block", func() bool { return other.rt.getHead().Height == 1 })
+	_ = producer.Stop()
+
+	query(t, restarted, types.WriteQuery, "CREATE TABLE t (v INT)")
+	started := make(chan struct{})
+	restarted.Start(func() { close(started) })
+	t.Cleanup(func() { _ = restarted.Stop() })
+	<-started
+	if head := other.rt.getHead().Head; restarted.rt.getHead().Head != head {
+		t.Fatal("the chain has forked")
+	}
+	// It makes one in its next turn
+	query(t, restarted, types.WriteQuery, "INSERT INTO t VALUES (1)")
+	for _, v := range []*Chain{other, restarted} {
+		v.rt.updateTime(v.rt.now().Add(2 * time.Hour))
+	}
+	waitFor(t, "the next block", func() bool { return other.rt.getHead().Height == 3 })
 }
 
 // TestExpiredAfterStart checks that a chain that starts with the block of the present turn, so that it

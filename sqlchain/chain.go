@@ -586,7 +586,9 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 // has not begun, because the time that it reads becomes the time of the block.
 func (c *Chain) runCurrentTurn() {
 	h := c.rt.getNextTurn()
-	isMyTurn := c.rt.isMyTurn()
+	// In the turn in which it starts, this node may have made a block before and lost it with its data.
+	// Another one would fork the chain, and the peers give back the first.
+	isMyTurn := c.rt.isMyTurn() && c.CaughtUp()
 	// Before looking at the clock: a peer that sees this node idle when the turn is over passes it
 	c.producing.Store(isMyTurn)
 	now, d := c.rt.nextTick()

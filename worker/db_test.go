@@ -641,6 +641,7 @@ func TestCommitFetchedLogs(t *testing.T) {
 			So(rows(), ShouldBeEmpty)
 			_, err := db.chain.WriteAt(first, 1, false) // from the next block
 			So(err, ShouldBeNil)
+			restart()
 			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2)})
 			push("INSERT INTO t VALUES (3)")
 			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2), int64(3)})

@@ -1226,8 +1226,8 @@ func TestWriteRequest(t *testing.T) {
 				}
 			)
 			Convey("If a block brings the one that it lacks", func() {
-				So(follow(fifth, 4), ShouldBeNil)
 				So(follow(fourth, 3), ShouldBeNil)
+				So(follow(fifth, 4), ShouldBeNil)
 				So(read(follower, `SELECT a FROM t`), ShouldResemble, row1)
 				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
 				done()
@@ -1252,15 +1252,23 @@ func TestWriteRequest(t *testing.T) {
 				done()
 			})
 			Convey("And keep only some of those that come too early", func() {
-				for offset := uint64(100); offset <= 100+maxEarly; offset++ {
+				So(follow(fourth, 3), ShouldBeNil)
+				for offset := uint64(4); offset <= 3+maxEarly; offset++ {
 					if err := follow(fifth, offset); err != nil {
 						t.Fatal(err)
 					}
 				}
 				So(follower.early, ShouldHaveLength, maxEarly)
-				So(follow(third, 2), ShouldBeNil)
-				So(follower.early, ShouldHaveLength, maxEarly)
-				So(read(follower, `SELECT a FROM t`), ShouldResemble, row3)
+				So(follower.early[0].offset, ShouldEqual, 4) // a block brings those before
+			})
+			Convey("And not those that the leader has lost", func() {
+				So(follow(fifth, 3), ShouldBeNil)
+				So(follow(third, 4), ShouldBeNil)
+				So(follow(fourth, 3), ShouldBeNil)
+				So(follower.ReplayBlock(blockOf(third, 2)), ShouldBeNil)
+				So(follower.Seq(), ShouldEqual, 4)
+				So(follow(fifth, 4), ShouldBeNil)
+				done()
 			})
 			Convey("But not after a block that is refused", func() {
 				setHook(func() int { return 1 })

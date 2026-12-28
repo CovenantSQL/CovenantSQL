@@ -38,7 +38,6 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
-	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
 const (
@@ -1266,10 +1265,6 @@ func initProjectDB(dbID proto.DatabaseID, key *asymmetric.PrivateKey) (db *gorp.
 		SetKeys(true, "ID").
 		SetUniqueTogether("type", "key")
 	db.AddTableWithName(model.Session{}, metaTableSession).SetKeys(false, "ID")
-
-	if log.GetLevel() == log.DebugLevel {
-		db.TraceOn(string(dbID), log.StandardLogger())
-	}
 
 	return
 }

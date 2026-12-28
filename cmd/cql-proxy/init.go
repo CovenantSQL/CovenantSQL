@@ -32,8 +32,11 @@ import (
 )
 
 func initServer(cfg *config.Config) (server *http.Server, afterShutdown func(), err error) {
-	e := gin.Default()
-	e.Use(gin.Recovery())
+	// The query can have the token of a session or the code of a login. In debug mode gin logs it for
+	// a redirect, and with the headers of the request for a panic.
+	gin.SetMode(gin.ReleaseMode)
+	e := gin.New()
+	e.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 
 	initCors(e)
 

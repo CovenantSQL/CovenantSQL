@@ -66,10 +66,6 @@ func main() {
 
 	configFile = utils.HomeDirExpand(configFile)
 
-	flag.Visit(func(f *flag.Flag) {
-		log.Infof("args %#v : %s", f.Name, f.Value)
-	})
-
 	// init client
 	if err := client.Init(configFile, []byte(password)); err != nil {
 		log.WithError(err).Fatal("init covenantsql client failed")

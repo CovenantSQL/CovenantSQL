@@ -131,9 +131,13 @@ func (s *sqliteStorage) Close() {
 
 // recorder records the requests that it executes.
 type recorder struct {
-	kt.Handler
+	checked  func()
 	decoded  func()
 	requests []string
+}
+
+func (r *recorder) EncodePayload(req interface{}) ([]byte, error) {
+	return []byte(req.(string)), nil
 }
 
 func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
@@ -144,6 +148,9 @@ func (r *recorder) DecodePayload(data []byte) (interface{}, error) {
 }
 
 func (r *recorder) Check(interface{}) error {
+	if r.checked != nil {
+		r.checked()
+	}
 	return nil
 }
 
@@ -152,17 +159,22 @@ func (r *recorder) Commit(req interface{}, isLeader bool) (result interface{}, e
 	return
 }
 
-// failingWal does not write logs while err is set.
-type failingWal struct {
+// hookedWal does not write logs while err is set, and calls written after each log.
+type hookedWal struct {
 	kt.Wal
-	err error
+	err     error
+	written func()
 }
 
-func (w *failingWal) Write(l *kt.Log) error {
+func (w *hookedWal) Write(l *kt.Log) error {
 	if w.err != nil {
 		return w.err
 	}
-	return w.Wal.Write(l)
+	err := w.Wal.Write(l)
+	if w.written != nil {
+		w.written()
+	}
+	return err
 }
 
 // failingCaller counts the calls that it fails.
@@ -669,7 +681,7 @@ func TestRuntime(t *testing.T) {
 		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
 		So(err, ShouldBeNil)
 		So(peers.Sign(privKey), ShouldBeNil)
-		handler, wal := &recorder{}, &failingWal{Wal: kl.NewMemWal()}
+		handler, wal := &recorder{}, &hookedWal{Wal: kl.NewMemWal()}
 		rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
 			Handler: handler, Peers: peers, Wal: wal, NodeID: node, LogWaitTimeout: 10 * time.Millisecond,
 		})
@@ -738,6 +750,43 @@ func TestRuntime(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		So(fetches.calls.Load(), ShouldEqual, calls)
 		So(handler.requests, ShouldResemble, []string{"a", "b"})
+	})
+	Convey("test write while the leader is stopped", t, func() {
+		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
+		peers := &proto.Peers{PeersHeader: proto.PeersHeader{Leader: leader, Servers: []proto.NodeID{leader}}}
+		privKey, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		So(peers.Sign(privKey), ShouldBeNil)
+		// write stops the leader, or only closes its log, at the point that at chooses.
+		write := func(at func(h *recorder, w *hookedWal, rt *kayak.Runtime, mem *kl.MemWal)) {
+			handler, mem := &recorder{}, kl.NewMemWal()
+			wal := &hookedWal{Wal: mem}
+			rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
+				Handler: handler, Peers: peers, Wal: wal, NodeID: leader, PrepareTimeout: time.Second,
+			})
+			So(err, ShouldBeNil)
+			So(rt.Start(), ShouldBeNil)
+			defer func() { _ = rt.Shutdown() }()
+			at(handler, wal, rt, mem)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _, err = rt.Apply(ctx, "a")
+			So(err, ShouldWrap, kt.ErrStopped)
+			So(handler.requests, ShouldBeEmpty)
+		}
+		// Before the prepare log
+		write(func(h *recorder, _ *hookedWal, rt *kayak.Runtime, mem *kl.MemWal) {
+			h.checked = func() {
+				_ = rt.Shutdown()
+				mem.Close()
+			}
+		})
+		// Before the commit queue
+		write(func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
+			w.written = func() { _ = rt.Shutdown() }
+		})
+		// The log is closed before the commit log
+		write(func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
 	})
 }
 

@@ -140,6 +140,30 @@ func TestLevelDBWal_Write(t *testing.T) {
 		// close multiple times
 		So(p.Close, ShouldNotPanic)
 	})
+	Convey("Close should wait for the writes that run", t, func() {
+		p, err := NewLevelDBWal(t.TempDir())
+		So(err, ShouldBeNil)
+		errs, running := make(chan error), make(chan struct{})
+		for i := uint64(0); i < 16; i++ {
+			go func() {
+				var err error
+				for index := i; err == nil; index += 16 {
+					err = p.Write(&kt.Log{LogHeader: kt.LogHeader{Index: index}, Data: make([]byte, 20000)})
+					if index == i {
+						running <- struct{}{}
+					}
+				}
+				errs <- err
+			}()
+		}
+		for i := 0; i < 16; i++ {
+			<-running
+		}
+		p.Close()
+		for i := 0; i < 16; i++ {
+			So(<-errs, ShouldEqual, ErrWalClosed)
+		}
+	})
 	Convey("open failed test", t, func() {
 		_, err := NewLevelDBWal("")
 		So(err, ShouldNotBeNil)

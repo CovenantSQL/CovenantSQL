@@ -42,11 +42,13 @@ var (
 
 // LevelDBWal defines a toy wal using leveldb as storage.
 type LevelDBWal struct {
-	db       *leveldb.DB
-	it       iterator.Iterator
-	closed   uint32
-	readLock sync.Mutex
-	read     uint32
+	db *leveldb.DB
+	it iterator.Iterator
+	// closeLock is held for reading by every other call, so that Close waits for them
+	closeLock sync.RWMutex
+	closed    bool
+	readLock  sync.Mutex
+	read      uint32
 }
 
 // NewLevelDBWal returns new leveldb wal instance.
@@ -62,7 +64,9 @@ func NewLevelDBWal(filename string) (p *LevelDBWal, err error) {
 
 // Write implements Wal.Write.
 func (p *LevelDBWal) Write(l *kt.Log) (err error) {
-	if atomic.LoadUint32(&p.closed) == 1 {
+	p.closeLock.RLock()
+	defer p.closeLock.RUnlock()
+	if p.closed {
 		err = ErrWalClosed
 		return
 	}
@@ -119,7 +123,9 @@ func (p *LevelDBWal) Write(l *kt.Log) (err error) {
 
 // Read implements Wal.Read.
 func (p *LevelDBWal) Read() (l *kt.Log, err error) {
-	if atomic.LoadUint32(&p.closed) == 1 {
+	p.closeLock.RLock()
+	defer p.closeLock.RUnlock()
+	if p.closed {
 		err = ErrWalClosed
 		return
 	}
@@ -158,7 +164,9 @@ func (p *LevelDBWal) Read() (l *kt.Log, err error) {
 
 // Get implements Wal.Get.
 func (p *LevelDBWal) Get(i uint64) (l *kt.Log, err error) {
-	if atomic.LoadUint32(&p.closed) == 1 {
+	p.closeLock.RLock()
+	defer p.closeLock.RUnlock()
+	if p.closed {
 		err = ErrWalClosed
 		return
 	}
@@ -179,9 +187,12 @@ func (p *LevelDBWal) Get(i uint64) (l *kt.Log, err error) {
 
 // Close implements Wal.Close.
 func (p *LevelDBWal) Close() {
-	if !atomic.CompareAndSwapUint32(&p.closed, 0, 1) {
+	p.closeLock.Lock()
+	defer p.closeLock.Unlock()
+	if p.closed {
 		return
 	}
+	p.closed = true
 
 	if p.it != nil {
 		p.it.Release()

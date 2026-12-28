@@ -51,6 +51,8 @@ func (r *Runtime) leaderCommitResult(ctx context.Context, tm *timer.Timer, reqPa
 	select {
 	case <-ctx.Done():
 		res = nil
+	case <-r.stopCh:
+		res.Set(&commitResult{err: kt.ErrStopped})
 	case r.commitCh <- req:
 	}
 
@@ -135,6 +137,7 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 
 	if l, err = r.newLog(req.ctx, kt.LogCommit, logData); err != nil {
 		// serve error, leader could not write log
+		req.result.Set(&commitResult{err: err})
 		return
 	}
 

@@ -18,8 +18,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,6 +209,36 @@ func TestOpen(t *testing.T) {
 
 		// reset driver not initialized
 		atomic.StoreUint32(&driverInitialized, 0)
+	})
+}
+
+func TestOpenConcurrently(t *testing.T) {
+	Convey("connections with a random follower open at the same time", t, func() {
+		cleanup, _, _, err := initNode()
+		So(err, ShouldBeNil)
+		defer cleanup()
+		dbID := proto.DatabaseID("db")
+		peerList.Store(dbID, &proto.Peers{PeersHeader: proto.PeersHeader{
+			Leader:  "leader",
+			Servers: []proto.NodeID{"leader", "follower1", "follower2"},
+		}})
+		defer peerList.Delete(dbID)
+
+		var wg sync.WaitGroup
+		errs := make([]error, 100)
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				conn, err := new(covenantSQLDriver).Open("covenantsql://db?use_follower=true")
+				if err == nil {
+					err = conn.Close()
+				}
+				errs[i] = err
+			}()
+		}
+		wg.Wait()
+		So(errors.Join(errs...), ShouldBeNil)
 	})
 }
 

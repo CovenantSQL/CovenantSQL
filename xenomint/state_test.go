@@ -1309,7 +1309,7 @@ func TestWriteRequest(t *testing.T) {
 			So(write(ctx, `INSERT INTO t VALUES (3)`), ShouldBeNil)
 			So(write(ctx, seen), ShouldBeNil)
 			So(write(ctx, `INSERT INTO t VALUES (4)`, seen), ShouldBeNil)
-			So(write(ctx, `INSERT INTO t VALUES (4)`), ShouldNotBeNil) // replica does not get it
+			So(write(ctx, `INSERT INTO t VALUES (5)`, `INSERT INTO t VALUES (4)`), ShouldNotBeNil) // replica does not run it
 			So(write(ctx, seen), ShouldBeNil)
 			ref, resp, err := leader.Query(request(`CREATE TABLE u (a INT)`), true)
 			So(err, ShouldBeNil)

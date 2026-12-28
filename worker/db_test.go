@@ -587,10 +587,11 @@ func TestCommitFetchedLogs(t *testing.T) {
 			unsigned := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
 			unsigned.Header.Signature = nil
 			otherDatabase := request(types.WriteQuery, proto.DatabaseID(rootHash.String()), 0, "INSERT INTO t VALUES (2)")
+			notAWrite := request(types.ReadQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (2)")
 			expired := request(types.WriteQuery, cfg.DatabaseID, 2*cfg.MaxWriteTimeGap, "INSERT INTO t VALUES (3)")
-			// the follower waits LogWaitTimeout before it fetches a log, here for all three at once
+			// the follower waits LogWaitTimeout before it fetches a log, here for all of them at once
 			var commits []*kt.Log
-			for _, req := range []*types.Request{unsigned, otherDatabase, expired} {
+			for _, req := range []*types.Request{unsigned, otherDatabase, notAWrite, expired} {
 				prepare, commit := logs(req)
 				missed[prepare.Index] = prepare
 				commits = append(commits, commit)

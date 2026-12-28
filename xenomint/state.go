@@ -329,6 +329,10 @@ func (s *State) write(
 
 // WriteAt executes a write request that got its offset before, which must be the next one.
 func (s *State) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
+	if req.Header.QueryType != types.WriteQuery {
+		err = ErrInvalidRequest
+		return
+	}
 	s.Lock()
 	defer s.Unlock()
 	if seq := s.Seq(); offset != seq {

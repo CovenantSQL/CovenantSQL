@@ -27,6 +27,7 @@ CovenantSQL is a decentralized SQL database in Go. Block producers (`cqld`) run 
 - `develop` is the default branch; `master` holds only the initial commit. Never push to `develop`: it takes a PR with an approving review and a green `test` check. Never force push.
 - Always start work in a new git worktree (`git worktree add`) on a feature branch named by concern (`fix/…`, `deps/…`, `chore/…`, `ci/…`, `crypto/…`). Never edit the primary checkout directly; it may hold in-flight work.
 - One concern per PR. Every commit builds and passes the tests on its own.
+- Commit each change as soon as it is complete, and each fix of a review finding as its own commit.
 - Agents never merge PRs; merging is the maintainer's action.
 - When two approaches compete, open each as its own PR, start both descriptions with "An alternative to #N, which …. Only one of the two should be merged.", and leave the choice to the maintainer (#410/#411, #412/#414).
 - `git pull --rebase` before pushing; never reset or revert commits you did not author.

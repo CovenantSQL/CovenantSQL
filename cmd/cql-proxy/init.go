@@ -32,8 +32,9 @@ import (
 )
 
 func initServer(cfg *config.Config) (server *http.Server, afterShutdown func(), err error) {
-	e := gin.Default()
-	e.Use(gin.Recovery())
+	e := gin.New()
+	// the query can have the token of a session or the code of a login
+	e.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 
 	initCors(e)
 

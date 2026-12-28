@@ -92,9 +92,9 @@ func TestStorage(t *testing.T) {
 				_, err = w.Exec(`SELECT sqlite_compileoption_used('ENABLE_ICU')`)
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "not authorized")
-				// There is no such function without the miner's sqlite_fts5 tag.
 				_, err = w.Exec(`SELECT fts5_source_id()`)
 				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
 			Convey("In a query that handles memory addresses", func() {
 				_, err = w.Exec(`SELECT fts3_tokenizer('simple')`)

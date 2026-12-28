@@ -117,10 +117,8 @@ else
 	version := $(branch)-$(GIT_COMMIT)-$(builddate)
 endif
 
-tags := $(platform) sqlite_omit_load_extension sqlite_omit_localtime
-miner_tags := $(tags) sqlite_vtable sqlite_fts5
+tags := $(platform) sqlite_omit_load_extension sqlite_omit_localtime sqlite_fts5
 test_tags := $(tags) testbinary
-miner_test_tags := $(test_tags) sqlite_vtable sqlite_fts5
 
 static_flags := -linkmode external -extldflags '-static'
 test_flags := -coverpkg github.com/CovenantSQL/CovenantSQL/... -cover -race -c
@@ -131,9 +129,7 @@ ldflags_role_client := -X main.version=$(version) -X github.com/CovenantSQL/Cove
 ldflags_role_client_simple_log := $(ldflags_role_client) -X github.com/CovenantSQL/CovenantSQL/utils/log.SimpleLog=Y
 
 GOTEST := CGO_ENABLED=1 go test $(test_flags) -tags "$(test_tags)"
-GOTEST_MINER := CGO_ENABLED=1 go test $(test_flags) -tags "$(miner_test_tags)"
 GOBUILD := CGO_ENABLED=1 go build -tags "$(tags)"
-GOBUILD_MINER := CGO_ENABLED=1 go build -tags "$(miner_tags)"
 
 bin/cqld.test:
 	$(GOTEST) \
@@ -154,19 +150,19 @@ bin/cqld.static:
 		github.com/CovenantSQL/CovenantSQL/cmd/cqld
 
 bin/cql-minerd.test:
-	$(GOTEST_MINER) \
+	$(GOTEST) \
 		-ldflags "$(ldflags_role_miner)" \
 		-o bin/cql-minerd.test \
 		github.com/CovenantSQL/CovenantSQL/cmd/cql-minerd
 
 bin/cql-minerd:
-	$(GOBUILD_MINER) \
+	$(GOBUILD) \
 		-ldflags "$(ldflags_role_miner)" \
 		-o bin/cql-minerd \
 		github.com/CovenantSQL/CovenantSQL/cmd/cql-minerd
 
 bin/cql-minerd.static:
-	$(GOBUILD_MINER) \
+	$(GOBUILD) \
 		-ldflags "$(ldflags_role_miner) $(static_flags)" \
 		-o bin/cql-minerd \
 		github.com/CovenantSQL/CovenantSQL/cmd/cql-minerd

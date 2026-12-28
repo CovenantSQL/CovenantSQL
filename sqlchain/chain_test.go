@@ -618,7 +618,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	if height := c.rt.getHead().Height; height != 0 {
 		t.Errorf("unexpected height after a block that was refused: %d", height)
 	}
-	// The leader sends a write that failed there to the followers too
+	// The failed requests are not replayed
 	failed := newBlock(read)
 	failed.FailedReqs = []*types.Request{insert}
 	must(failed.PackAndSignBlock(pk))

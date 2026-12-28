@@ -263,7 +263,9 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	chain.rt.setHead(head)
 	chain.rt.SetNextTurn(head.Height + 1)
 	chain.ai.advance(chain.rt.getMinValidHeight())
-	chain.st.SetSeq(id)
+	if err = chain.st.SetSeq(id); err != nil {
+		return
+	}
 
 	// update metric
 	chain.updateMetrics()

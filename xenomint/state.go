@@ -28,6 +28,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/types"
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 	xi "github.com/CovenantSQL/CovenantSQL/xenomint/interfaces"
+	xs "github.com/CovenantSQL/CovenantSQL/xenomint/sqlite"
 )
 
 // State defines a xenomint state which is bound to a underlying storage.
@@ -40,18 +41,41 @@ type State struct {
 	current uint64 // current is the number of committed write queries
 }
 
-// NewState returns a new State bound to strg.
+// NewState returns a new State bound to strg, which goes on with the sequence that strg has stored.
 func NewState(nodeID proto.NodeID, strg xi.Storage) (s *State) {
 	return &State{
 		nodeID: nodeID,
 		strg:   strg,
 		pool:   newPool(),
+
+		current: strg.Seq(),
 	}
 }
 
 // SetSeq sets the number of committed write queries.
-func (s *State) SetSeq(id uint64) {
-	atomic.StoreUint64(&s.current, id)
+func (s *State) SetSeq(id uint64) (err error) {
+	s.Lock()
+	defer s.Unlock()
+	var tx *sql.Tx
+	if tx, err = s.strg.Writer().Begin(); err != nil {
+		return
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	return s.commit(tx, id)
+}
+
+// commit commits tx together with the sequence after it, so that both survive a kill or neither.
+func (s *State) commit(tx *sql.Tx, seq uint64) (err error) {
+	if err = xs.StoreSeq(tx, s.getSeq(), seq); err != nil {
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		return
+	}
+	atomic.StoreUint64(&s.current, seq)
+	return
 }
 
 func (s *State) getSeq() uint64 {
@@ -242,10 +266,7 @@ func (s *State) executeRequest(
 	if affectedRows, lastInsertID, err = execute(ctx, tx, req); err != nil {
 		return
 	}
-	if err = tx.Commit(); err != nil {
-		return
-	}
-	s.SetSeq(s.getSeq() + uint64(len(req.Payload.Queries)))
+	err = s.commit(tx, s.getSeq()+uint64(len(req.Payload.Queries)))
 	return
 }
 
@@ -364,14 +385,13 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 		}
 		seq += uint64(len(q.Request.Payload.Queries))
 	}
-	if err = tx.Commit(); err != nil {
+	if err = s.commit(tx, seq); err != nil {
 		return
 	}
 	// Remove duplicate failed queries from local pool
 	for _, r := range block.FailedReqs {
 		s.pool.removeFailed(r)
 	}
-	s.SetSeq(seq)
 	return
 }
 

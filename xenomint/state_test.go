@@ -1299,3 +1299,98 @@ func TestWriteRequest(t *testing.T) {
 		})
 	})
 }
+
+func TestRestart(t *testing.T) {
+	for _, how := range []string{"stopped", "killed"} {
+		Convey("Given miners that were "+how+" after a write that no block has", t, func() {
+			var (
+				files = make(map[*State]string)
+				open  = func(file string) (st *State) {
+					strg, err := xs.NewSqlite(fmt.Sprint("file:", file))
+					So(err, ShouldBeNil)
+					st = NewState(nodeID, strg)
+					files[st] = file
+					Reset(func() { So(st.Close(), ShouldBeNil) })
+					return
+				}
+				restart = func(st *State) *State {
+					file := files[st]
+					if how == "stopped" {
+						So(st.Close(), ShouldBeNil)
+						return open(file)
+					}
+					// A killed miner leaves its files as they are now
+					for _, suffix := range []string{"", "-wal"} {
+						data, err := os.ReadFile(file + suffix)
+						So(err, ShouldBeNil)
+						So(os.WriteFile(file+"-killed"+suffix, data, 0600), ShouldBeNil)
+					}
+					return open(file + "-killed")
+				}
+				dir                      = t.TempDir()
+				leader, follower, mirror = open(path.Join(dir, "leader")), open(path.Join(dir, "follower")), open(path.Join(dir, "mirror"))
+
+				write = func(q string) {
+					req := buildRequest(types.WriteQuery, []types.Query{buildQuery(q)})
+					ref, resp, err := leader.Query(req, true)
+					So(err, ShouldBeNil)
+					ref.UpdateResp(resp)
+					_, _, err = follower.Query(req, false)
+					So(err, ShouldBeNil)
+				}
+				produce = func() (block *types.Block) {
+					block = &types.Block{}
+					_, queries := leader.CommitEx()
+					for _, q := range queries {
+						block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{Request: q.Req, Response: &q.Resp.Header})
+					}
+					return
+				}
+				rows = func(st *State) (rows []int64) {
+					_, resp, err := st.Query(buildRequest(types.ReadQuery, []types.Query{
+						buildQuery(`SELECT a FROM t ORDER BY rowid`),
+					}), false)
+					So(err, ShouldBeNil)
+					for _, r := range resp.Payload.Rows {
+						rows = append(rows, r.Values[0].(int64))
+					}
+					return
+				}
+			)
+			write(`CREATE TABLE t (a INT)`)
+			write(`INSERT INTO t VALUES (1)`)
+			block := produce()
+			So(follower.ReplayBlock(block), ShouldBeNil)
+			So(mirror.ReplayBlock(block), ShouldBeNil)
+			write(`INSERT INTO t VALUES (2)`)
+
+			Convey("The others should execute the writes of a block that they do not have, and only those", func() {
+				follower, mirror = restart(follower), restart(mirror)
+				write(`INSERT INTO t VALUES (3)`)
+				block := produce()
+				So(follower.ReplayBlock(block), ShouldBeNil)
+				So(mirror.ReplayBlock(block), ShouldBeNil)
+				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
+				So(rows(mirror), ShouldResemble, []int64{1, 2, 3})
+
+				// They stopped before they had stored the block, and get it again
+				follower, mirror = restart(follower), restart(mirror)
+				So(follower.ReplayBlock(block), ShouldBeNil)
+				So(mirror.ReplayBlock(block), ShouldBeNil)
+				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
+				So(rows(mirror), ShouldResemble, []int64{1, 2, 3})
+			})
+			Convey("The others should accept the next block of a leader that starts from its last block", func() {
+				leader, follower, mirror = restart(leader), restart(follower), restart(mirror)
+				So(leader.SetSeq(2), ShouldBeNil)
+				write(`INSERT INTO t VALUES (3)`)
+				block := produce()
+				So(follower.ReplayBlock(block), ShouldBeNil)
+				So(mirror.ReplayBlock(block), ShouldBeNil)
+				So(rows(leader), ShouldResemble, []int64{1, 2, 3})
+				So(rows(follower), ShouldResemble, []int64{1, 2, 3})
+				So(restart(leader).getSeq(), ShouldEqual, 3)
+			})
+		})
+	}
+}

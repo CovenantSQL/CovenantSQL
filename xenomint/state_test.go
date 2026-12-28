@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1275,8 +1276,16 @@ func TestWriteRequest(t *testing.T) {
 					{`DELETE FROM f WHERE docid = 2`}, {seen},
 					{`INSERT INTO f VALUES ('six')`}, {`INSERT INTO t VALUES (3)`}, {seen},
 					{`INSERT INTO f VALUES ('seven')`, seen, `INSERT INTO f VALUES ('eight')`}, {seen},
+					{`INSERT INTO f(f) VALUES ('automerge=2')`},
 				} {
 					So(write(ctx, qs...), ShouldBeNil)
+				}
+				for i := 0; i < 20; i++ { // enough for an automatic merge
+					var text strings.Builder
+					for j := 0; j < 3000; j++ {
+						fmt.Fprintf(&text, "w%d ", (i*7919+j*104729)%50021)
+					}
+					So(write(ctx, `INSERT INTO f VALUES ('`+text.String()+`')`), ShouldBeNil)
 				}
 				replicate()
 				for _, q := range []string{`SELECT * FROM f_segdir`, `SELECT * FROM r`} {
@@ -1287,6 +1296,10 @@ func TestWriteRequest(t *testing.T) {
 				}
 			})
 		}
+		Convey("An insert should fail instead of getting a random rowid", func() {
+			So(write(ctx, `INSERT INTO t(rowid, a) VALUES (9223372036854775807, 3)`), ShouldBeNil)
+			So(write(ctx, `INSERT INTO t VALUES (4)`), ShouldNotBeNil)
+		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,
 				`INSERT INTO t SELECT a + 1 FROM t`), ShouldBeNil)

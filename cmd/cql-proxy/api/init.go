@@ -97,12 +97,11 @@ func AddRoutes(e *gin.Engine) {
 
 	// user auth
 	v3User := v3.Group("/")
-	v3User.Use(userSessionInject)
-	v3User.Use(projectIDInject)
+	v3User.Use(projectIDInject, userSessionInject)
 	{
 		v3User.GET("/auth/authorize/:provider", userOAuthAuthorize)
 		v3User.GET("/auth/callback/:provider", userOAuthCallback)
-		v3User.POST("/auth/callback/:provider", userOAuthAPICallback)
+		v3User.POST("/auth/callback/:provider", userOAuthCallback)
 	}
 	v3UserLogin := v3User.Group("/")
 	v3UserLogin.Use(userCheckRequireLogin)
@@ -123,12 +122,11 @@ func AddRoutes(e *gin.Engine) {
 
 	// alias
 	userAuthAlias := e.Group("/")
-	userAuthAlias.Use(userSessionInject)
-	userAuthAlias.Use(projectIDInject)
+	userAuthAlias.Use(projectIDInject, userSessionInject)
 	{
 		userAuthAlias.GET("/auth/authorize/:provider", userOAuthAuthorize)
 		userAuthAlias.GET("/auth/callback/:provider", userOAuthCallback)
-		userAuthAlias.POST("/auth/callback/:provider", userOAuthAPICallback)
+		userAuthAlias.POST("/auth/callback/:provider", userOAuthCallback)
 
 		userAuthAliasLoggedIn := userAuthAlias.Group("/")
 		userAuthAliasLoggedIn.Use(userCheckRequireLogin)

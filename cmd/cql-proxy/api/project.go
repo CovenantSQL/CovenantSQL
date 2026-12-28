@@ -1201,7 +1201,7 @@ func updateProjectTableRules(c *gin.Context) {
 	}
 	defer unlock()
 
-	pc, ptc, gc, err := model.GetProjectTableRules(projectDB, r.Table)
+	pc, ptc, gc, _, err := model.GetProjectTableRules(projectDB, r.Table)
 	if err != nil {
 		_ = c.Error(err)
 		if errors.Is(err, sql.ErrNoRows) {

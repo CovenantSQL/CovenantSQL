@@ -226,13 +226,13 @@ func GetProjectMiscConfig(db *gorp.DbMap) (p *ProjectConfig, pc *ProjectMiscConf
 }
 
 // GetProjectTableRules returns specified table config of project, with the user groups its rules can
-// refer to.
+// refer to and the misc config of the same moment, which is nil if the project has none.
 func GetProjectTableRules(db *gorp.DbMap, tableName string) (
-	p *ProjectConfig, pc *ProjectTableConfig, gc *ProjectGroupConfig, err error) {
+	p *ProjectConfig, pc *ProjectTableConfig, gc *ProjectGroupConfig, mc *ProjectMiscConfig, err error) {
 	var configs []*ProjectConfig
 
-	_, err = db.Select(&configs, `SELECT * FROM "____config" WHERE "type" = ? AND "key" = ? OR "type" = ?`,
-		ProjectConfigTable, tableName, ProjectConfigGroup)
+	_, err = db.Select(&configs, `SELECT * FROM "____config" WHERE "type" = ? AND "key" = ? OR "type" IN (?, ?)`,
+		ProjectConfigTable, tableName, ProjectConfigGroup, ProjectConfigMisc)
 	if err != nil {
 		err = fmt.Errorf("get project table rules failed: %w", err)
 		return
@@ -241,9 +241,12 @@ func GetProjectTableRules(db *gorp.DbMap, tableName string) (
 	gc = &ProjectGroupConfig{}
 
 	for _, c := range configs {
-		if c.Type == ProjectConfigGroup {
+		switch c.Type {
+		case ProjectConfigGroup:
 			err = json.Unmarshal(c.RawValue, gc)
-		} else {
+		case ProjectConfigMisc:
+			err = json.Unmarshal(c.RawValue, &mc)
+		default:
 			err = json.Unmarshal(c.RawValue, &pc)
 			p = c
 			p.Value = pc

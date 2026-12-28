@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
@@ -41,18 +42,32 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/cmd/cql-proxy/model"
 )
 
-// providerUser answers the requests of a GitHub or Facebook login.
-type providerUser struct{ user, emails string }
+// providerUser answers the requests of a login at a provider that has the callback in its
+// authorization.
+type providerUser struct{ user, emails, callback string }
 
 func (g providerUser) RoundTrip(r *http.Request) (*http.Response, error) {
 	const token = `{"access_token": "token", "token_type": "bearer"}`
 	status := http.StatusOK
+	if r.Method == http.MethodPost {
+		want := url.Values{
+			"grant_type": {"authorization_code"}, "code": {"code"}, "client_id": {"id"}, "client_secret": {"secret"},
+		}
+		if g.callback != "" {
+			want.Set("redirect_uri", g.callback)
+		}
+		if err := r.ParseForm(); err != nil || !reflect.DeepEqual(r.PostForm, want) {
+			r.URL.Path = "refused"
+		}
+	}
 	body, ok := map[string]string{
 		"github.com/login/oauth/access_token":        token,
 		"api.github.com/user":                        g.user,
 		"api.github.com/user/emails":                 g.emails,
 		"graph.facebook.com/v3.2/oauth/access_token": token,
 		"graph.facebook.com/me":                      g.user,
+		"oauth2.googleapis.com/token":                token,
+		"www.googleapis.com/oauth2/v2/userinfo":      g.user,
 	}[r.URL.Host+r.URL.Path]
 	if !ok || body == "" {
 		status, body = http.StatusBadRequest, `{"error": {"message": "refused"}}`
@@ -73,7 +88,7 @@ func (l *queryLog) Printf(format string, v ...interface{}) { _, _ = fmt.Fprintf(
 
 func (l *queryLog) contains(part string) bool { return strings.Contains(l.String(), part) }
 
-func TestUserSessions(t *testing.T) {
+func TestUserAPI(t *testing.T) {
 	p := newTestProject(t)
 	enabled := true
 	for _, provider := range []string{"github", "facebook", "google"} {
@@ -87,49 +102,60 @@ func TestUserSessions(t *testing.T) {
 	e := gin.New()
 	e.Use(func(c *gin.Context) {
 		c.Set("db", p.proxyDB)
-		c.Set("project", p.Project)
-		c.Set("config", &config.Config{AdminAuth: &config.AdminAuthConfig{OAuthExpires: time.Hour}})
+		c.Set("config", &config.Config{
+			Hosts:     []string{"proxy.example.com"},
+			AdminAuth: &config.AdminAuthConfig{OAuthExpires: time.Hour},
+			UserAuth:  &config.UserAuthConfig{Providers: []string{"github", "facebook", "google", "weibo", "other"}},
+		})
 	})
-	admin := e.Group("/admin/:db", adminSessionInject, adminCheck)
-	admin.PUT("/config/misc", updateProjectMiscConfig)
-	admin.POST("/table", createProjectTable)
-	admin.PUT("/table/:table/rules", updateProjectTableRules)
-	admin.POST("/user", preRegisterProjectUser)
-	admin.PUT("/user/:id", updateProjectUser)
-	user := e.Group("/", userSessionInject)
-	user.GET("/authorize/:provider", userOAuthAuthorize)
-	user.POST("/callback/:provider", userOAuthAPICallback)
-	user.GET("/userinfo", userCheckRequireLogin, getUserInfo)
-	user.POST("/logout", userCheckRequireLogin, userAuthLogout)
-	user.POST("/data/:table/count", userDataCount)
+	AddRoutes(e)
 
-	do := func(method, path, token, body string) string {
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
+	host := p.Alias + ".proxy.example.com"
+	send := func(req *http.Request, token string) *httptest.ResponseRecorder {
+		req.Host = host
+		if req.ContentLength > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		req.Header.Set("X-CQL-Token", token)
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, req)
-		return w.Body.String()
+		return w
 	}
-	login := func(provider string, g providerUser) (token string, status int, body string) {
-		w := httptest.NewRecorder()
-		e.ServeHTTP(w, httptest.NewRequest("GET", "/authorize/"+provider, nil))
+	do := func(method, path, token, body string) string {
+		return send(httptest.NewRequest(method, path, strings.NewReader(body)), token).Body.String()
+	}
+	// authorize begins a login in a browser with these cookies and returns the state of it
+	site := &url.URL{Scheme: "http", Host: host}
+	authorize := func(cookies http.CookieJar, provider, callback string) string {
+		req := httptest.NewRequest("GET", "/v3/auth/authorize/"+provider+"?callback="+url.QueryEscape(callback), nil)
+		for _, cookie := range cookies.Cookies(site) {
+			req.AddCookie(cookie)
+		}
+		w := send(req, "")
+		cookies.SetCookies(site, w.Result().Cookies())
 		location, err := url.Parse(w.Header().Get("Location"))
 		So(err, ShouldBeNil)
-
+		So(location.Query().Get("redirect_uri"), ShouldEqual, callback)
+		return location.Query().Get("state")
+	}
+	// comeBack ends a login after the provider has sent the browser back
+	comeBack := func(cookies http.CookieJar, provider, state string, g providerUser) (token string, status int, body string) {
 		ctx, cancel := context.WithTimeout(context.WithValue(
 			context.Background(), oauth2.HTTPClient, &http.Client{Transport: g}), 10*time.Second)
 		defer cancel()
-		req := httptest.NewRequest("POST", "/callback/"+provider+"?code=code&state="+
-			url.QueryEscape(location.Query().Get("state")), nil).WithContext(ctx)
-		for _, cookie := range w.Result().Cookies() {
+		req := httptest.NewRequest("POST", "/v3/auth/callback/"+provider+"?code=code&state="+
+			url.QueryEscape(state), nil).WithContext(ctx)
+		for _, cookie := range cookies.Cookies(site) {
 			req.AddCookie(cookie)
 		}
-		w = httptest.NewRecorder()
-		e.ServeHTTP(w, req)
+		w := send(req, "")
 		var resp struct{ Data struct{ Token string } }
 		So(json.Unmarshal(w.Body.Bytes(), &resp), ShouldBeNil)
 		return resp.Data.Token, w.Code, w.Body.String()
+	}
+	login := func(provider string, g providerUser) (token string, status int, body string) {
+		cookies, _ := cookiejar.New(nil)
+		return comeBack(cookies, provider, authorize(cookies, provider, g.callback), g)
 	}
 	mustLogin := func(name string, id int) (token string) {
 		token, status, _ := login("github", providerUser{
@@ -145,13 +171,13 @@ func TestUserSessions(t *testing.T) {
 		So(err, ShouldBeNil)
 		return token
 	}
-	path := "/admin/" + string(p.DB)
+	path := "/v3/admin/project/" + string(p.DB)
 	createTable := func(table, names, types string) {
 		So(do("POST", path+"/table", developer(1), fmt.Sprintf(
 			`{"table": "%s", "names": [%s], "types": [%s]}`, table, names, types)), ShouldContainSubstring, `"success":true`)
 	}
 	// each user has as many notes as their ID, and nobody has one more
-	const count = "/data/notes/count"
+	const count = "/v3/data/notes/count"
 	notes := func(n int) string { return answer(fmt.Sprintf(`{"count":%d}`, n)) }
 	denied := failure(ErrEnforceRuleOnQueryFailed)
 	Convey("The project has users", t, func() {
@@ -171,8 +197,13 @@ func TestUserSessions(t *testing.T) {
 		So(do("POST", count, "unknown", `{}`), ShouldEqual, denied)
 		So(do("POST", count, "", `{}`), ShouldEqual, denied)
 		So(do("POST", count+"?token="+bob, "", `{}`), ShouldEqual, notes(2))
-		So(do("GET", "/userinfo", alice, ""), ShouldContainSubstring, `"name":"alice"`)
-		So(do("GET", "/userinfo", "unknown", ""), ShouldEqual, failure(ErrNotAuthorizedUser))
+		So(do("GET", "/v3/userinfo", alice, ""), ShouldContainSubstring, `"name":"alice"`)
+		So(do("GET", "/v3/userinfo", "unknown", ""), ShouldEqual, failure(ErrNotAuthorizedUser))
+
+		alias := host
+		host = "example.com"
+		defer func() { host = alias }()
+		So(do("POST", count+"?project="+string(p.DB), alice, `{}`), ShouldEqual, notes(1))
 	})
 
 	Convey("A request does not write to the project", t, func() {
@@ -200,9 +231,9 @@ func TestUserSessions(t *testing.T) {
 
 	Convey("A logout ends the session", t, func() {
 		alice, other := mustLogin("alice", 11), mustLogin("alice", 11)
-		So(do("POST", "/logout", alice, ""), ShouldEqual, answer("null"))
+		So(do("POST", "/v3/auth/logout", alice, ""), ShouldEqual, answer("null"))
 		So(do("POST", count, alice, `{}`), ShouldEqual, denied)
-		So(do("POST", "/logout", alice, ""), ShouldEqual, failure(ErrNotAuthorizedUser))
+		So(do("POST", "/v3/auth/logout", alice, ""), ShouldEqual, failure(ErrNotAuthorizedUser))
 		So(do("POST", count, other, `{}`), ShouldEqual, notes(1))
 	})
 
@@ -230,7 +261,7 @@ func TestUserSessions(t *testing.T) {
 		alice, admin := mustLogin("alice", 11), developer(1)
 		So(do("POST", count, alice, `{}`), ShouldEqual, notes(1))
 		So(do("POST", count, admin, `{}`), ShouldEqual, notes(4))
-		So(do("POST", "/logout", alice, ""), ShouldEqual, answer("null"))
+		So(do("POST", "/v3/auth/logout", alice, ""), ShouldEqual, answer("null"))
 
 		for _, part := range []string{
 			`insert into "____session"`, `SELECT * FROM "____session"`, `delete from "____session"`,
@@ -261,7 +292,7 @@ func TestUserSessions(t *testing.T) {
 	Convey("The developer of the project sees every row, another one none", t, func() {
 		So(do("POST", count, developer(1), `{}`), ShouldEqual, notes(4))
 		So(do("POST", count, developer(2), `{}`), ShouldEqual, denied)
-		So(do("POST", "/logout", developer(1), ""), ShouldEqual, failure(ErrNotAuthorizedUser))
+		So(do("POST", "/v3/auth/logout", developer(1), ""), ShouldEqual, failure(ErrNotAuthorizedUser))
 	})
 
 	refuse := func(prefix string) {
@@ -273,10 +304,129 @@ func TestUserSessions(t *testing.T) {
 		})
 	}
 
+	userRequests := [][2]string{
+		{"GET", "/v3/auth/authorize/github"}, {"GET", "/auth/authorize/github"},
+		{"GET", "/v3/auth/callback/github"}, {"GET", "/auth/callback/github"},
+		{"POST", "/v3/auth/callback/github"}, {"POST", "/auth/callback/github"},
+		{"POST", "/v3/auth/logout"}, {"POST", "/auth/logout"}, {"GET", "/v3/userinfo"},
+		{"GET", "/v3/data/open/find"}, {"POST", "/v3/data/open/find"},
+		{"GET", "/v3/data/open/count"}, {"POST", "/v3/data/open/count"},
+		{"POST", "/v3/data/open/insert"}, {"POST", "/v3/data/open/update"}, {"POST", "/v3/data/open/remove"},
+	}
+	// refused expects that all requests of a user are answered with an error
+	refused := func(token string, status int, err error) {
+		for _, r := range userRequests {
+			w := send(httptest.NewRequest(r[0], r[1], strings.NewReader(`{}`)), token)
+			So(w.Body.String(), ShouldEqual, failure(err))
+			So(w.Code, ShouldEqual, status)
+		}
+	}
+
+	moveConfig := func(from, to model.ProjectConfigType) (err error) {
+		_, err = p.node.db.Exec(`UPDATE "____config" SET "type" = ? WHERE "type" = ?`, to, from)
+		return
+	}
+
+	Convey("A table without rules is open to everyone in an enabled project only", t, func() {
+		createTable("open", `"a"`, `"TEXT"`)
+		alice := mustLogin("alice", 11)
+		for _, token := range []string{"", alice} {
+			So(do("POST", "/v3/data/open/insert", token, `{"data": {"a": "x"}}`), ShouldEqual,
+				answer(`{"affected_rows":1,"last_insert_id":1}`))
+			So(do("POST", "/v3/data/open/update", token, `{"update": {"a": "y"}}`), ShouldEqual,
+				answer(`{"affected_rows":1}`))
+			So(do("GET", "/v3/data/open/find", token, ""), ShouldEqual, answer(`[{"a":"y"}]`))
+			So(do("GET", "/v3/data/open/count", token, ""), ShouldEqual, answer(`{"count":1}`))
+			So(do("POST", "/v3/data/open/remove", token, `{}`), ShouldEqual, answer(`{"affected_rows":1}`))
+		}
+
+		So(do("PUT", path+"/config/misc", developer(1), `{"enabled": false}`), ShouldContainSubstring, `"success":true`)
+		refused("", http.StatusForbidden, ErrProjectIsDisabled)
+		refused(alice, http.StatusForbidden, ErrProjectIsDisabled)
+		refused(developer(2), http.StatusForbidden, ErrProjectIsDisabled)
+		So(do("POST", count, developer(1), `{}`), ShouldEqual, notes(4))
+
+		// a new project has no config
+		So(moveConfig(model.ProjectConfigMisc, -1), ShouldBeNil)
+		refused("", http.StatusForbidden, ErrProjectIsDisabled)
+		So(do("POST", count, developer(1), `{}`), ShouldEqual, notes(4))
+		So(moveConfig(-1, model.ProjectConfigMisc), ShouldBeNil)
+
+		So(do("PUT", path+"/config/misc", developer(1), `{"enabled": true}`), ShouldContainSubstring, `"success":true`)
+		So(do("POST", count, alice, `{}`), ShouldEqual, notes(1))
+	})
+
+	Convey("The rules of a project that was disabled after the check do not count", t, func() {
+		p.onAnswer(func(query string, _ []interface{}) error {
+			if query == `SELECT * FROM "____config" WHERE "type" = ? LIMIT 1` {
+				return moveConfig(model.ProjectConfigMisc, -1)
+			}
+			return nil
+		})
+		for _, r := range userRequests[9:] {
+			So(do(r[0], r[1], "", `{}`), ShouldEqual, failure(ErrPrepareExecutionContextFailed))
+			So(moveConfig(-1, model.ProjectConfigMisc), ShouldBeNil)
+		}
+		So(do("POST", count, developer(1), `{}`), ShouldEqual, notes(4))
+		So(moveConfig(-1, model.ProjectConfigMisc), ShouldBeNil)
+	})
+
+	Convey("A project that can not be opened is an error of its own", t, func() {
+		moveKey := func(from, to int64) {
+			_, err := p.proxyDB.Exec(`UPDATE "private_keys" SET "developer_id" = ? WHERE "developer_id" = ?`, to, from)
+			So(err, ShouldBeNil)
+		}
+		moveKey(1, -1)
+		refused("", http.StatusInternalServerError, ErrLoadProjectDatabaseFailed)
+		moveKey(-1, 1)
+	})
+
+	Convey("A config that can not be read is an error of its own", t, func() {
+		alice := mustLogin("alice", 11)
+		refuse(`SELECT * FROM "____config" WHERE "type" = ? LIMIT 1`)
+		refused(alice, http.StatusInternalServerError, ErrGetProjectConfigFailed)
+
+		refuse(`SELECT * FROM "____config" WHERE "type" = ? AND "key" = ? LIMIT 1`)
+		for _, r := range userRequests[:6] {
+			So(do(r[0], r[1], "", `{}`), ShouldEqual, failure(ErrGetProjectConfigFailed))
+		}
+	})
+
+	Convey("A provider that is not enabled is refused", t, func() {
+		// the developer has not enabled the first, and the proxy does not allow the second
+		for provider, body := range map[string]string{
+			"weibo":    `{"client_id": "id", "client_secret": "secret"}`,
+			"unlisted": `{"client_id": "id", "client_secret": "secret", "enabled": true}`,
+		} {
+			So(do("PUT", path+"/oauth/"+provider, developer(1), body), ShouldContainSubstring, `"success":true`)
+		}
+		for _, r := range userRequests[:6] {
+			for _, provider := range []string{"weibo", "unlisted", "unknown"} {
+				w := send(httptest.NewRequest(r[0], strings.Replace(r[1], "github", provider, 1), nil), "")
+				So(w.Body.String(), ShouldEqual, failure(errors.New("oauth provider disabled")))
+				So(w.Code, ShouldEqual, http.StatusForbidden)
+			}
+		}
+	})
+
+	Convey("A provider that is not supported is refused", t, func() {
+		_, err := model.AddProjectConfig(p.db, model.ProjectConfigOAuth, "other",
+			&model.ProjectOAuthConfig{ClientID: "id", ClientSecret: "secret", Enabled: &enabled})
+		So(err, ShouldBeNil)
+		for _, r := range userRequests[:6] {
+			So(do(r[0], strings.Replace(r[1], "github", "other", 1), "", ""), ShouldEqual,
+				failure(auth.ErrUnsupportedUserAuthProvider))
+		}
+	})
+
 	Convey("A session that can not be read is not a missing one", t, func() {
 		alice := mustLogin("alice", 11)
 		refuse(`SELECT * FROM "____session"`)
 		So(do("POST", count, alice, `{}`), ShouldEqual, failure(ErrGetSessionFailed))
+		// and not a disabled project either
+		So(moveConfig(model.ProjectConfigMisc, -1), ShouldBeNil)
+		So(do("POST", count, alice, `{}`), ShouldEqual, failure(ErrGetSessionFailed))
+		So(moveConfig(-1, model.ProjectConfigMisc), ShouldBeNil)
 	})
 
 	Convey("A session has the age that is configured", t, func() {
@@ -297,8 +447,7 @@ func TestUserSessions(t *testing.T) {
 		for provider, scope := range map[string]string{
 			"google": "openid profile email", "facebook": "email", "github": "user:email read:user",
 		} {
-			w := httptest.NewRecorder()
-			e.ServeHTTP(w, httptest.NewRequest("GET", "/authorize/"+provider, nil))
+			w := send(httptest.NewRequest("GET", "/v3/auth/authorize/"+provider, nil), "")
 			location, err := url.Parse(w.Header().Get("Location"))
 			So(err, ShouldBeNil)
 			So(location.Query().Get("scope"), ShouldEqual, scope)
@@ -311,13 +460,60 @@ func TestUserSessions(t *testing.T) {
 			token, status, _ := login("facebook", providerUser{
 				user: fmt.Sprintf(`{"id": "%d", "name": "%s"}`, i%2+21, name)})
 			So(status, ShouldEqual, http.StatusOK)
-			So(do("GET", "/userinfo", token, ""), ShouldContainSubstring, `"name":"`+name+`"`)
+			So(do("GET", "/v3/userinfo", token, ""), ShouldContainSubstring, `"name":"`+name+`"`)
 			tokens[token] = true
 		}
 		So(tokens, ShouldHaveLength, 3)
 		var users int
 		So(p.node.db.QueryRow(`SELECT COUNT(1) FROM "____user" WHERE "provider" = 'facebook'`).Scan(&users), ShouldBeNil)
 		So(users, ShouldEqual, 2)
+	})
+
+	Convey("The provider gets the callback of the authorization with the code", t, func() {
+		for provider, g := range map[string]providerUser{
+			"github": {
+				user:   `{"id": 15, "name": "erin"}`,
+				emails: `[{"email": "erin@example.com", "primary": true, "verified": true}]`,
+			},
+			"facebook": {user: `{"id": "15", "name": "erin", "email": "erin@example.com"}`},
+			"google":   {user: `{"id": "15", "name": "erin", "email": "erin@example.com"}`},
+		} {
+			for _, g.callback = range []string{
+				"", "http://" + host + "/auth/callback/" + provider, "https://example.com/login?next=a%20b&x=;",
+			} {
+				_, status, _ := login(provider, g)
+				So(status, ShouldEqual, http.StatusOK)
+			}
+		}
+
+		// two logins in one browser, the first one ends last
+		cookies, _ := cookiejar.New(nil)
+		const erin = `{"id": "15", "name": "erin", "email": "erin@example.com"}`
+		google := providerUser{user: erin, callback: "https://example.com/a"}
+		facebook := providerUser{user: erin, callback: "https://example.com/b"}
+		first := authorize(cookies, "google", google.callback)
+		second := authorize(cookies, "facebook", facebook.callback)
+		_, status, _ := comeBack(cookies, "facebook", second, facebook)
+		So(status, ShouldEqual, http.StatusOK)
+		_, status, _ = comeBack(cookies, "google", first, google)
+		So(status, ShouldEqual, http.StatusOK)
+	})
+
+	Convey("A user without an email finds their own rows by $user_email", t, func() {
+		createTable("mails", `"email"`, `"TEXT"`)
+		So(do("PUT", path+"/table/mails/rules", developer(1), `{"rules": {
+			"insert": {"default": {"email": "$user_email"}}, "count": {"default": {"email": "$user_email"}}}}`),
+			ShouldContainSubstring, `"success":true`)
+		loginAs := func(user string) string {
+			token, status, _ := login("facebook", providerUser{user: user})
+			So(status, ShouldEqual, http.StatusOK)
+			return token
+		}
+		const carol, dave = `{"id": "21", "name": "carol"}`, `{"id": "22", "name": "dave"}`
+		So(do("POST", "/v3/data/mails/insert", loginAs(carol), `{"data": {"email": ""}}`), ShouldEqual,
+			answer(`{"affected_rows":1,"last_insert_id":1}`))
+		So(do("GET", "/v3/data/mails/count", loginAs(carol), ""), ShouldEqual, answer(`{"count":1}`))
+		So(do("GET", "/v3/data/mails/count", loginAs(dave), ""), ShouldEqual, answer(`{"count":0}`))
 	})
 
 	Convey("Two users of a provider never have the same email", t, func() {
@@ -341,7 +537,7 @@ func TestUserSessions(t *testing.T) {
 		So(state("frank"), ShouldEqual, model.ProjectUserStatePreRegistered)
 		frank := mustLogin("frank", 14)
 		So(state("frank"), ShouldEqual, model.ProjectUserStateEnabled)
-		So(do("GET", "/userinfo", frank, ""), ShouldContainSubstring, `"provide_id":"14"`)
+		So(do("GET", "/v3/userinfo", frank, ""), ShouldContainSubstring, `"provide_id":"14"`)
 
 		p.onAnswer(func(query string, _ []interface{}) error {
 			if !strings.HasPrefix(query, `SELECT * FROM "____user" WHERE "provider" = ?`) {
@@ -371,10 +567,10 @@ func TestUserSessions(t *testing.T) {
 
 	Convey("A login that the provider does not confirm fails", t, func() {
 		for _, g := range []providerUser{
-			{`null`, `[]`},
-			{`{"id": 13}`, `null`},
-			{`{"id": 13}`, `[{"email": "a@example.com", "primary": true, "verified": false}]`},
-			{`{"id": 13}`, `[{"email": "a@example.com", "primary": false, "verified": true}]`},
+			{user: `null`, emails: `[]`},
+			{user: `{"id": 13}`, emails: `null`},
+			{user: `{"id": 13}`, emails: `[{"email": "a@example.com", "primary": true, "verified": false}]`},
+			{user: `{"id": 13}`, emails: `[{"email": "a@example.com", "primary": false, "verified": true}]`},
 		} {
 			token, status, body := login("github", g)
 			So(token, ShouldBeEmpty)

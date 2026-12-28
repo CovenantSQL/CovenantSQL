@@ -190,6 +190,7 @@ func TestDataRules(t *testing.T) {
 	admin.DELETE("/table/:table", dropProjectTable)
 	admin.PUT("/table/:table/rules", updateProjectTableRules)
 	data := e.Group("/data/:table", func(c *gin.Context) {
+		c.Set("project_db", p.db)
 		s := &model.Session{}
 		if user := c.GetHeader("user"); user != "" {
 			s.Store = gin.H{"user_id": user}
@@ -275,8 +276,7 @@ func TestDataRules(t *testing.T) {
 		createTable("unloaded")
 		refused := 0
 		p.onAnswer(func(query string, _ []interface{}) error {
-			// the config of the project itself is read with LIMIT 1
-			if strings.Contains(query, `"____config"`) && !strings.Contains(query, "LIMIT 1") {
+			if strings.Contains(query, `"____config"`) {
 				refused++
 				return errors.New("refused")
 			}

@@ -403,6 +403,9 @@ func (s *State) ReplayBlock(block *types.Block) (err error) {
 	s.Lock()
 	defer s.Unlock()
 	defer func() {
+		if err != nil {
+			return
+		}
 		// After the connection is free again
 		maps.DeleteFunc(s.early, func(offset uint64, _ *types.Request) bool { return offset < s.Seq() })
 		_ = s.writeEarly()

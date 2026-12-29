@@ -385,6 +385,18 @@ func TestFullProcess(t *testing.T) {
 		_, err = db.Exec("INSERT INTO test VALUES(?)", 4)
 		So(err, ShouldBeNil)
 
+		_, err = db.Exec("CREATE VIRTUAL TABLE docs USING fts5(body)")
+		So(err, ShouldBeNil)
+		_, err = db.Exec("INSERT INTO docs VALUES ('one two three'), ('two'), ('three')")
+		So(err, ShouldBeNil)
+		search := func(db *sql.DB) (found string) {
+			row := db.QueryRow("SELECT group_concat(body || rank, ', ') FROM (SELECT body, rank FROM docs WHERE docs MATCH 'two' ORDER BY rank)")
+			So(row.Scan(&found), ShouldBeNil)
+			return
+		}
+		found := search(db)
+		So(found, ShouldStartWith, "two-")
+
 		row := db.QueryRow("SELECT * FROM test LIMIT 1")
 
 		var result int
@@ -444,6 +456,8 @@ func TestFullProcess(t *testing.T) {
 		err = row.Scan(&result)
 		So(err, ShouldBeNil)
 		So(result, ShouldEqual, 4)
+
+		So(search(dbMirror), ShouldEqual, found)
 
 		// test write query, must not success
 		_, err = dbMirror.Exec("INSERT INTO test VALUES(?)", 5)

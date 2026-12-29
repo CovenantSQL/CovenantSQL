@@ -18,6 +18,7 @@ package xenomint
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -1499,6 +1500,66 @@ func TestWriteRequest(t *testing.T) {
 					{Values: []interface{}{int64(0), int64(0)}},
 				})
 			}
+		})
+		Convey("An fts5 table should be the same after failed requests, restarts and a replay", func() {
+			// restart gives a miner a new connection.
+			restart := func(st *State) {
+				conn, err := st.strg.Writer().Conn(ctx)
+				So(err, ShouldBeNil)
+				So(conn.Raw(func(interface{}) error { return driver.ErrBadConn }), ShouldEqual, driver.ErrBadConn)
+			}
+			const seen = `INSERT INTO r SELECT f, rank FROM f WHERE f MATCH 'one OR two' ORDER BY rank`
+			for _, qs := range [][]string{
+				{`CREATE VIRTUAL TABLE f USING fts5(x)`, `CREATE TABLE r (id, n)`},
+				{`INSERT INTO f VALUES ('one two three')`}, {`INSERT INTO f VALUES ('two'), ('four')`}, {seen},
+				{`INSERT INTO f(f, rank) VALUES ('automerge', 2)`}, {seen},
+				{`UPDATE f SET x = 'one' WHERE rowid = 2`}, {seen},
+				{`DELETE FROM f WHERE rowid = 1`}, {seen},
+				{`INSERT INTO f(f) VALUES ('rebuild')`}, {`INSERT INTO f VALUES ('two one')`}, {seen},
+				{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(3.0)')`}, {seen, `INSERT INTO f VALUES ('one')`, seen},
+			} {
+				So(write(ctx, qs...), ShouldBeNil)
+				restart(follower)
+				for _, c := range []struct {
+					queries []string
+					refusal string
+				}{
+					{[]string{`INSERT INTO f(f, rank) VALUES ('secure-delete', 1)`, `INSERT INTO t VALUES (1)`},
+						"execute at #1 failed: UNIQUE constraint failed: t.a"},
+					{[]string{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(2.0)')`, `INSERT INTO t VALUES (1)`},
+						"execute at #1 failed: UNIQUE constraint failed: t.a"},
+					{[]string{`REPLACE INTO f_config VALUES ('rank', 'bm25(2.0)')`},
+						"execute at #0 failed: table f_config may not be modified"},
+				} {
+					err := write(ctx, c.queries...)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldEqual, c.refusal)
+				}
+			}
+			replicate()
+			for _, table := range []string{"f_data", "f_idx", "f_content", "f_docsize", "f_config", "r"} {
+				rows := read(leader, `SELECT * FROM `+table)
+				So(rows, ShouldNotBeEmpty)
+				So(read(follower, `SELECT * FROM `+table), ShouldResemble, rows)
+				So(read(replica, `SELECT * FROM `+table), ShouldResemble, rows)
+			}
+		})
+		Convey("A block should have the same effect as its requests on a copy of the schema", func() {
+			const long = `printf('%.*c', 5000, 'x')`
+			for _, qs := range [][]string{
+				{`CREATE VIRTUAL TABLE f USING fts4(x)`, `CREATE VIRTUAL TABLE g USING fts4(x)`},
+				{`INSERT INTO g VALUES (` + long + `)`, `INSERT INTO f VALUES (` + long + `)`},
+				{`DROP TABLE f`, `CREATE VIRTUAL TABLE h USING fts4(x)`,
+					`CREATE TABLE r (type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)`},
+				{`INSERT INTO r SELECT * FROM sqlite_master`},
+			} {
+				So(write(ctx, qs...), ShouldBeNil)
+			}
+			replicate()
+			rows := read(leader, `SELECT * FROM r`)
+			So(rows, ShouldNotBeEmpty)
+			So(read(follower, `SELECT * FROM r`), ShouldResemble, rows)
+			So(read(replica, `SELECT * FROM r`), ShouldResemble, rows)
 		})
 		Convey("A request should see its own changes", func() {
 			So(write(ctx, `INSERT INTO t VALUES (3)`, `DELETE FROM t WHERE a = 1`,

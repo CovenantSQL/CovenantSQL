@@ -45,10 +45,10 @@ var deniedFuncs = map[string]bool{
 	"fts3_tokenizer": true, "fts5_source_id": true, "sqlcipher_export": true,
 }
 
-// allowedPragmas are, with seqPragmas, the only PRAGMAs allowed once the authorizer is installed:
-// the table_info that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may
-// report the build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite
-// compiles them, even under EXPLAIN.
+// allowedPragmas are, with seqPragmas, the only PRAGMAs a query may use once the authorizer is
+// installed: the table_info that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other
+// PRAGMA may report the build or the host, and some, like rekey and case_sensitive_like, act as
+// soon as SQLite compiles them, even under EXPLAIN.
 var allowedPragmas = map[string]bool{"table_info": true}
 
 // seqPragmas may be set but not read, because clients can read a PRAGMA as a table.
@@ -57,7 +57,11 @@ var seqPragmas = map[string]bool{"user_version": true, "application_id": true}
 func authorize(op int, arg1, arg2, db string) int {
 	switch {
 	case op == sqlite3.SQLITE_FUNCTION && deniedFuncs[strings.ToLower(arg2)],
-		op == sqlite3.SQLITE_PRAGMA && !allowedPragmas[strings.ToLower(arg1)] && !(seqPragmas[arg1] && arg2 != ""),
+		// FTS5 runs PRAGMA main.data_version to see writes of other connections. The value is
+		// the connection's own; the table pragma_data_version cannot name a database.
+		op == sqlite3.SQLITE_PRAGMA && !allowedPragmas[strings.ToLower(arg1)] &&
+			!(seqPragmas[arg1] && arg2 != "") &&
+			!(arg1 == "data_version" && arg2 == "" && db == "main"),
 		// A query may only use its own database file. VACUUM attaches the database it writes.
 		op == sqlite3.SQLITE_ATTACH,
 		// Temporary objects last until the connection closes, which differs per miner. Creating
@@ -129,6 +133,9 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 	// Every replica of a database executes the same queries, so none of them may
 	// see the current time: 'now' in any form gives NULL.
 	dsn.AddParam("vfs", "nocurrenttime")
+	// FTS5 keeps parts of its shadow tables in memory, so after a direct write to them a query
+	// gives other results on a miner that was restarted since.
+	dsn.AddParam("_defensive", "1")
 
 	dsn.AddParam("_journal_mode", "WAL")
 	readerDSN := dsn.Clone()

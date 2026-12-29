@@ -871,8 +871,8 @@ func (c *Chain) fetchBlockByIndexKey(indexKey []byte) (b *types.Block, err error
 	return
 }
 
-// CheckAndPushNewBlock checks a block of another peer, executes its writes and adds it to the chain. It
-// returns an ErrBlockNotAdded if this node does not refuse the block, but failed to add it.
+// CheckAndPushNewBlock checks a block that a peer has sent, executes its writes and adds it to the chain.
+// It returns an ErrBlockNotAdded if this node does not refuse the block, but failed to add it.
 func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	height := c.rt.getHeightFromTime(block.Timestamp())
 	head := c.rt.getHead()

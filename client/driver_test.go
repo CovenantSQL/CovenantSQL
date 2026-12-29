@@ -282,14 +282,11 @@ func TestWaitDBCreation(t *testing.T) {
 		var err error
 		var dsn string
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		err = WaitDBCreation(ctx, "invalid dsn")
+		err = WaitDBCreation(context.Background(), "invalid dsn")
 		So(err, ShouldNotBeNil)
 
 		// use default init but failed
-		err = WaitDBCreation(ctx, "covenantsql://db")
+		err = WaitDBCreation(context.Background(), "covenantsql://db")
 		So(err, ShouldNotBeNil)
 
 		stopTestService, _, err = startTestService()
@@ -297,6 +294,8 @@ func TestWaitDBCreation(t *testing.T) {
 		defer stopTestService()
 		defer stopPeersUpdater()
 
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
 		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
 

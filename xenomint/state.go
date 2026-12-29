@@ -63,8 +63,8 @@ type earlyWrite struct {
 //
 // A write that this miner accepts from a client goes to keep right before its commit. The function has
 // to complete the response, and to store both until a block has them: a kill or a stop in between must
-// not lose them. If the commit fails, the function that keep returns removes them for good, because the
-// next write gets the same offset. Only the State of a leader has a keep.
+// not lose them. If the commit fails, the function that keep returns has to remove them for good,
+// because the next write gets the same offset. Only the State of a leader has a keep.
 func NewState(
 	nodeID proto.NodeID, strg xi.Storage,
 	keep func(*types.Request, *types.Response) (drop func() error, err error)) (s *State,

@@ -1676,23 +1676,23 @@ func TestSameOnEveryMiner(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		requests [][]string
-		refused  []int
+		refused  map[int]string
 	}{
 		{"a full-text table is dropped after its first merge and a change of another table", [][]string{
 			{`CREATE TABLE t (a INT)`}, {`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('a')`},
 			{`INSERT INTO f(f) VALUES ('merge=8,2')`}, {`ALTER TABLE t ADD COLUMN b INT`}, {`DROP TABLE f`},
 			{`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('b')`},
-		}, nil},
+		}, map[int]string{}},
 		{"a full-text table uses the columns of a table that a later request replaces", [][]string{
 			{`CREATE TABLE t (a TEXT)`}, {`CREATE VIRTUAL TABLE f USING fts4(content=t)`},
 			{`INSERT INTO f(docid, a) VALUES (1, 'x')`, `DROP TABLE t`, `CREATE TABLE t (b TEXT)`},
 			{`INSERT INTO t VALUES ('x'), ('y')`}, {`INSERT INTO f(docid, b) VALUES (2, 'y')`},
-		}, nil},
+		}, map[int]string{}},
 		{"a request drops a table before the full-text table that uses its columns", [][]string{
 			{`CREATE TABLE t (a TEXT)`}, {`CREATE VIRTUAL TABLE f USING fts4(content=t)`},
 			{`INSERT INTO t VALUES ('x')`}, {`INSERT INTO f(docid, a) VALUES (1, 'x')`},
 			{`DROP TABLE t`, `DROP TABLE f`},
-		}, []int{4}},
+		}, map[int]string{4: "execute at #1 failed: no such table: main.t"}},
 	} {
 		Convey("A leader, a miner that starts again before each request and one that only gets a block should "+
 			"have the same results and rows when "+c.name, t, func() {
@@ -1705,7 +1705,7 @@ func TestSameOnEveryMiner(t *testing.T) {
 					return NewState(nodeID, strg, kept.keep)
 				}
 				leader, replica = open("leader"), open("replica")
-				refused         []int
+				refused         = map[int]string{}
 			)
 			for i, qs := range c.requests {
 				var queries []types.Query
@@ -1719,7 +1719,7 @@ func TestSameOnEveryMiner(t *testing.T) {
 				So(restarted.Close(), ShouldBeNil)
 				if err != nil {
 					So(rerr, ShouldBeError, err.Error())
-					refused = append(refused, i)
+					refused[i] = err.Error()
 					continue
 				}
 				So(rerr, ShouldBeNil)

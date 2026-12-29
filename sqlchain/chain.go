@@ -688,8 +688,8 @@ func (c *Chain) runCurrentTurn() {
 }
 
 // catchUp runs the turns that have begun, and settles each of them, the present one included. It
-// returns false if the last one is not settled, because a peer did not answer or the producer has not
-// begun or is not done, and if the chain stops.
+// returns false if the last one is not settled, because a peer did not answer, the producer has not
+// begun or is not done, or this node failed to add its block, and if the chain stops.
 func (c *Chain) catchUp() bool {
 	for c.rt.ctx.Err() == nil {
 		_, d := c.rt.nextTick() // before asking, so that the answer is final if the next turn has begun

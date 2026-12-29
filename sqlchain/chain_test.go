@@ -1540,7 +1540,7 @@ func TestBlockNotAdded(t *testing.T) {
 	block, err := producer.FetchBlock(1)
 	must(err)
 
-	// A call to the producer would bring its key back
+	// Not with a call to the producer, which can bring its key back
 	node, err := kms.GetNodeInfo(block.Producer())
 	must(err)
 	must(kms.DelNode(node.ID))

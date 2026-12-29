@@ -1678,7 +1678,7 @@ func TestSameOnEveryMiner(t *testing.T) {
 		requests [][]string
 		refused  map[int]string
 	}{
-		{"a full-text table is dropped after its first merge and a change of another table", [][]string{
+		{"a full-text table is dropped after its first merge command and a change of another table", [][]string{
 			{`CREATE TABLE t (a INT)`}, {`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('a')`},
 			{`INSERT INTO f(f) VALUES ('merge=8,2')`}, {`ALTER TABLE t ADD COLUMN b INT`}, {`DROP TABLE f`},
 			{`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('b')`},

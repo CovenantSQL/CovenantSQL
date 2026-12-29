@@ -1692,6 +1692,7 @@ func TestSameOnEveryMiner(t *testing.T) {
 			{`CREATE TABLE t (a TEXT)`}, {`CREATE VIRTUAL TABLE f USING fts4(content=t)`},
 			{`INSERT INTO t VALUES ('x')`}, {`INSERT INTO f(docid, a) VALUES (1, 'x')`},
 			{`DROP TABLE t`, `DROP TABLE f`},
+			{`INSERT INTO t VALUES ('y')`, `INSERT INTO f(docid, a) VALUES (2, 'y')`},
 		}, map[int]string{4: "execute at #1 failed: no such table: main.t"}},
 	} {
 		Convey("A leader, a miner that starts again before each request and one that only gets a block should "+

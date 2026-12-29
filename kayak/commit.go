@@ -140,8 +140,9 @@ func (r *Runtime) leaderDoCommit(req *commitReq) {
 	)
 
 	// Execute the request before there is a commit log. If it fails here, for whatever reason, the followers
-	// must not get it from the log, because the next request gets its offset. If there is none before a
-	// restart, this node may still execute it then, and bring it to them with a block.
+	// must not get it from the log, because the next request gets its offset. If the disk also refuses to
+	// remove it from the kept ones, this node may execute it at the next start, and bring it to them with a
+	// block.
 	// Not wrapping underlying handler commit error.
 	cr.result, cr.err = r.doCommit(req.ctx, req.data, offset, true)
 

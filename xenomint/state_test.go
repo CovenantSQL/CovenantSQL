@@ -1520,12 +1520,20 @@ func TestWriteRequest(t *testing.T) {
 			} {
 				So(write(ctx, qs...), ShouldBeNil)
 				restart(follower)
-				for _, qs := range [][]string{
-					{`INSERT INTO f(f, rank) VALUES ('secure-delete', 1)`, `INSERT INTO t VALUES (1)`},
-					{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(2.0)')`, `INSERT INTO t VALUES (1)`},
-					{`REPLACE INTO f_config VALUES ('rank', 'bm25(2.0)')`},
+				for _, c := range []struct {
+					queries []string
+					refusal string
+				}{
+					{[]string{`INSERT INTO f(f, rank) VALUES ('secure-delete', 1)`, `INSERT INTO t VALUES (1)`},
+						"execute at #1 failed: UNIQUE constraint failed: t.a"},
+					{[]string{`INSERT INTO f(f, rank) VALUES ('rank', 'bm25(2.0)')`, `INSERT INTO t VALUES (1)`},
+						"execute at #1 failed: UNIQUE constraint failed: t.a"},
+					{[]string{`REPLACE INTO f_config VALUES ('rank', 'bm25(2.0)')`},
+						"execute at #0 failed: table f_config may not be modified"},
 				} {
-					So(write(ctx, qs...), ShouldNotBeNil)
+					err := write(ctx, c.queries...)
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldEqual, c.refusal)
 				}
 			}
 			replicate()

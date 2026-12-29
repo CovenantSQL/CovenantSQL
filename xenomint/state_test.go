@@ -18,6 +18,7 @@ package xenomint
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -305,7 +306,7 @@ func TestState(t *testing.T) {
 				So(err, ShouldWrap, ErrStatefulQueryParts)
 			})
 			Convey("# does not start a comment", func() {
-				_, _, err = convertQueryAndBuildArgs(`explain select #p; select 2`, nil)
+				_, _, _, err = convertQueryAndBuildArgs(`explain select #p; select 2`, nil)
 				So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
 			})
 		})
@@ -679,28 +680,28 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 		)
 
 		// show tables query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SHOW TABLES", []types.NamedArg{})
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// show index query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SHOW INDEX FROM TABLE a", []types.NamedArg{})
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// show create table query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SHOW CREATE TABLE a", []types.NamedArg{})
 		So(sanitizedQuery, ShouldContainSubstring, "sqlite_master")
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// desc table query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"DESC a", []types.NamedArg{})
 		So(sanitizedQuery, ShouldContainSubstring, "table_info")
 		So(sanitizedArgs, ShouldHaveLength, 0)
@@ -708,7 +709,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// ddl query
 		ddlQuery := "CREATE TABLE test (test int)"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
@@ -716,7 +717,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE test USING xxfunc(foo bar)"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
@@ -724,7 +725,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE papers USING fts3(author, document, tokenize=porter)"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
@@ -732,7 +733,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE papers USING fts3()"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
@@ -740,42 +741,42 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// ddl query
 		ddlQuery = "CREATE VIRTUAL TABLE mail USING fts3(subject VARCHAR(256) NOT NULL, body TEXT CHECK(length(body)<10240))"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
 		So(sanitizedArgs, ShouldHaveLength, 0)
 		So(err, ShouldBeNil)
 
 		// test invalid query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"CREATE 1", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 
 		// contains stateful query parts, create table with default current_timestamp
 		ddlQuery = "CREATE TABLE test (test datetime default current_timestamp)"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using time expression
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT current_timestamp", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT current_date", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT current_time", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
 
 		// contains stateful query parts, using random function
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT random()", []types.NamedArg{})
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrStatefulQueryParts)
@@ -787,37 +788,37 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 			"SELECT unixepoch('2000-01-01', 'localtime')",
 			"SELECT timediff('now', '2000-01-01')",
 		} {
-			sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+			sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 				q, []types.NamedArg{})
 			So(err, ShouldWrap, ErrStatefulQueryParts)
 		}
 
 		// counterpart with a fixed time
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT unixepoch('2000-01-01'), timediff('2000-01-02', '2000-01-01')", []types.NamedArg{})
 		So(err, ShouldBeNil)
 
 		// one statement per query, which may end with a semicolon
-		_, _, err = convertQueryAndBuildArgs("SELECT 1; SELECT func(); SELECT * FROM a", nil)
+		_, _, _, err = convertQueryAndBuildArgs("SELECT 1; SELECT func(); SELECT * FROM a", nil)
 		So(err, ShouldWrap, sqlite3.ErrMultipleStatements)
-		sanitizedQuery, _, err = convertQueryAndBuildArgs("SELECT * FROM a;", nil)
+		sanitizedQuery, _, _, err = convertQueryAndBuildArgs("SELECT * FROM a;", nil)
 		So(err, ShouldBeNil)
 		So(sanitizedQuery, ShouldEqual, "SELECT * FROM a;")
 
 		// counterpart to prove successful parsing of normal query
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT count(*) FROM enrondata1 WHERE content MATCH 'linux'", []types.NamedArg{})
 		So(err, ShouldBeNil)
 
 		// counterpart with args
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"SELECT ?", []types.NamedArg{{Value: "1"}})
 		So(err, ShouldBeNil)
 		So(sanitizedArgs, ShouldHaveLength, 1)
 
 		// counterpart with valid default value of column definition
 		ddlQuery = "CREATE TABLE test (test int default 1)"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, []types.NamedArg{})
 		So(err, ShouldBeNil)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
@@ -825,39 +826,39 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 
 		// invalid table name to create
 		ddlQuery = "CREATE TABLE sqlite_test (test int)"
-		_, _, err = convertQueryAndBuildArgs(
+		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to drop
 		ddlQuery = "DROP TABLE sqlite_test"
-		_, _, err = convertQueryAndBuildArgs(
+		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// invalid table name to alter
 		ddlQuery = "ALTER TABLE sqlite_test RENAME TO normal"
-		_, _, err = convertQueryAndBuildArgs(
+		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		ddlQuery = "ALTER TABLE test RENAME TO sqlite_test"
-		_, _, err = convertQueryAndBuildArgs(
+		_, _, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldNotBeNil)
 		So(err, ShouldWrap, ErrInvalidTableName)
 
 		// SQLite would stop reading the rewritten query at the NUL
-		_, _, err = convertQueryAndBuildArgs("DESC `t\x00`", nil)
+		_, _, _, err = convertQueryAndBuildArgs("DESC `t\x00`", nil)
 		So(err, ShouldNotBeNil)
 		So(err.Error(), ShouldContainSubstring, "NUL")
 
 		// valid counterpart of alter statement
 		ddlQuery = "ALTER TABLE test RENAME to test2"
-		sanitizedQuery, sanitizedArgs, err = convertQueryAndBuildArgs(
+		sanitizedQuery, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			ddlQuery, nil)
 		So(err, ShouldBeNil)
 		So(sanitizedQuery, ShouldEqual, ddlQuery)
@@ -868,10 +869,10 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 			"INSERT INTO t VALUES (random(), 'begin')",
 			"INSERT INTO t (commit_time) VALUES (random())",
 		} {
-			_, _, err = convertQueryAndBuildArgs(q, nil)
+			_, _, _, err = convertQueryAndBuildArgs(q, nil)
 			So(err, ShouldWrap, ErrStatefulQueryParts)
 		}
-		_, sanitizedArgs, err = convertQueryAndBuildArgs(
+		_, sanitizedArgs, _, err = convertQueryAndBuildArgs(
 			"INSERT INTO t (commit_time) VALUES (?)", []types.NamedArg{{Value: 1}})
 		So(err, ShouldBeNil)
 		So(sanitizedArgs, ShouldHaveLength, 1)
@@ -887,7 +888,7 @@ func TestConvertQueryAndBuildArgs(t *testing.T) {
 			"COMMIT /* a */; INSERT INTO t VALUES (random()) /* b */",
 			"CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END",
 		} {
-			_, _, err = convertQueryAndBuildArgs(q, nil)
+			_, _, _, err = convertQueryAndBuildArgs(q, nil)
 			So(err, ShouldNotBeNil)
 		}
 	})
@@ -1667,6 +1668,104 @@ func TestRestart(t *testing.T) {
 					So(rows(m), ShouldResemble, []int64{1, 2, 3})
 				}
 			})
+		})
+	}
+}
+
+func TestSameOnEveryMiner(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		requests [][]string
+		refused  map[int]string
+	}{
+		{"a full-text table is dropped after its first merge command and a change of another table", [][]string{
+			{`CREATE TABLE t (a INT)`}, {`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('a')`},
+			{`INSERT INTO f(f) VALUES ('merge=8,2')`}, {`ALTER TABLE t ADD COLUMN b INT`}, {`DROP TABLE f`},
+			{`CREATE VIRTUAL TABLE f USING fts3(x)`}, {`INSERT INTO f VALUES ('b')`},
+		}, map[int]string{}},
+		{"a full-text table uses the columns of a table that a later request replaces", [][]string{
+			{`CREATE TABLE t (a TEXT)`}, {`CREATE VIRTUAL TABLE f USING fts4(content=t)`},
+			{`INSERT INTO f(docid, a) VALUES (1, 'x')`, `DROP TABLE t`, `CREATE TABLE t (b TEXT)`},
+			{`INSERT INTO t VALUES ('x'), ('y')`}, {`INSERT INTO f(docid, b) VALUES (2, 'y')`},
+		}, map[int]string{}},
+		{"a request drops a table before the full-text table that uses its columns", [][]string{
+			{`CREATE TABLE t (a TEXT)`}, {`CREATE VIRTUAL TABLE f USING fts4(content=t)`},
+			{`INSERT INTO t VALUES ('x')`}, {`INSERT INTO f(docid, a) VALUES (1, 'x')`},
+			{`DROP TABLE t`, `DROP TABLE f`},
+			{`INSERT INTO t VALUES ('y')`, `INSERT INTO f(docid, a) VALUES (2, 'y')`},
+		}, map[int]string{4: "execute at #1 failed: no such table: main.t"}},
+	} {
+		Convey("A leader, a miner that starts again before each request and one that only gets a block should "+
+			"have the same results and rows when "+c.name, t, func() {
+			var (
+				dir  = t.TempDir()
+				kept = keptWrites{}
+				open = func(name string) *State {
+					strg, err := xs.NewSqlite("file:" + path.Join(dir, name))
+					So(err, ShouldBeNil)
+					return NewState(nodeID, strg, kept.keep)
+				}
+				leader, replica = open("leader"), open("replica")
+				refused         = map[int]string{}
+			)
+			for i, qs := range c.requests {
+				var queries []types.Query
+				for _, q := range qs {
+					queries = append(queries, buildQuery(q))
+				}
+				req := buildRequest(types.WriteQuery, queries)
+				_, want, err := leader.Query(req, true)
+				restarted := open("restarted")
+				_, got, rerr := restarted.Query(req, false)
+				So(restarted.Close(), ShouldBeNil)
+				if err != nil {
+					So(rerr, ShouldBeError, err.Error())
+					refused[i] = err.Error()
+					continue
+				}
+				So(rerr, ShouldBeNil)
+				So(got.Header.AffectedRows, ShouldEqual, want.Header.AffectedRows)
+				So(got.Header.LastInsertID, ShouldEqual, want.Header.LastInsertID)
+			}
+			So(refused, ShouldResemble, c.refused)
+			So(replica.ReplayBlock(kept.block(leader.Seq())), ShouldBeNil)
+			So(leader.Close(), ShouldBeNil)
+			So(replica.Close(), ShouldBeNil)
+
+			// content returns the rows of sqlite_master, which has the root pages, and of all tables that have
+			// pages, also of those behind a full-text table. The files themselves can differ in unused bytes:
+			// which of them a page keeps when SQLite uses it again depends on the transaction that has freed it.
+			content := func(name string) map[string][][]interface{} {
+				db, err := sql.Open("sqlite3", path.Join(dir, name))
+				So(err, ShouldBeNil)
+				defer func() { _ = db.Close() }()
+				content := make(map[string][][]interface{})
+				read := func(q string) [][]interface{} {
+					rows, err := db.Query(q)
+					So(err, ShouldBeNil)
+					defer func() { _ = rows.Close() }()
+					cols, err := rows.Columns()
+					So(err, ShouldBeNil)
+					for rows.Next() {
+						row, dest := make([]interface{}, len(cols)), make([]interface{}, len(cols))
+						for i := range row {
+							dest[i] = &row[i]
+						}
+						So(rows.Scan(dest...), ShouldBeNil)
+						content[q] = append(content[q], row)
+					}
+					So(rows.Err(), ShouldBeNil)
+					return content[q]
+				}
+				So(read(`PRAGMA integrity_check`), ShouldResemble, [][]interface{}{{"ok"}})
+				So(read(`SELECT * FROM sqlite_master`), ShouldNotBeEmpty)
+				for _, table := range read(`SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0`) {
+					read(fmt.Sprintf(`SELECT rowid, * FROM "%s"`, table[0]))
+				}
+				return content
+			}
+			So(content("restarted"), ShouldResemble, content("leader"))
+			So(content("replica"), ShouldResemble, content("leader"))
 		})
 	}
 }

@@ -109,6 +109,7 @@ type commitReq struct {
 	data       interface{}
 	index      uint64
 	lastCommit uint64
+	offset     uint64
 	log        *kt.Log
 	result     *commitFuture
 	tm         *timer.Timer
@@ -316,7 +317,7 @@ func (r *Runtime) Apply(ctx context.Context, req interface{}) (result interface{
 
 	// rollback
 	if prepareLog != nil {
-		r.doLeaderRollback(ctx, tm, prepareLog)
+		r.doLeaderRollback(ctx, tm, prepareLog.Index)
 	}
 
 	return

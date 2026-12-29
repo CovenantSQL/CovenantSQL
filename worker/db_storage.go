@@ -19,7 +19,6 @@ package worker
 import (
 	"bytes"
 	"container/list"
-	"context"
 	"fmt"
 
 	"github.com/CovenantSQL/CovenantSQL/types"
@@ -91,8 +90,13 @@ func (db *Database) Check(rawReq interface{}) (err error) {
 	return
 }
 
+// Seq implements kayak.types.Handler.Seq.
+func (db *Database) Seq() uint64 {
+	return db.chain.Seq()
+}
+
 // Commit implements kayak.types.Handler.Commit.
-func (db *Database) Commit(rawReq interface{}, isLeader bool) (result interface{}, err error) {
+func (db *Database) Commit(rawReq interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
 	// convert query and check syntax
 	var (
 		req *types.Request
@@ -112,11 +116,8 @@ func (db *Database) Commit(rawReq interface{}, isLeader bool) (result interface{
 		return
 	}
 
-	// reset context, commit should never be canceled
-	req.SetContext(context.Background())
-
 	// execute
-	result, err = db.chain.Query(req, isLeader)
+	result, err = db.chain.WriteAt(req, offset, isLeader)
 	return
 }
 

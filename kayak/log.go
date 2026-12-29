@@ -21,11 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"runtime/trace"
 
 	kt "github.com/CovenantSQL/CovenantSQL/kayak/types"
 	"github.com/CovenantSQL/CovenantSQL/kayak/wal"
+	"github.com/CovenantSQL/CovenantSQL/proto"
+	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
 func (r *Runtime) newLog(ctx context.Context, logType kt.LogType, data []byte) (l *kt.Log, err error) {
@@ -66,6 +67,31 @@ func (r *Runtime) writeWAL(ctx context.Context, l *kt.Log) (err error) {
 	return
 }
 
+// finishCommit executes the request of a commit log if this node does not have it any more, or not yet.
+func (r *Runtime) finishCommit(l, prepareLog *kt.Log) (err error) {
+	var (
+		ctx    = context.Background()
+		offset uint64
+		req    interface{}
+	)
+	if offset, err = r.commitOffset(l); err != nil || offset < r.sh.Seq() {
+		return
+	}
+	if req, err = r.doDecodePayload(ctx, prepareLog.Data); err != nil {
+		return
+	}
+	if _, err = r.doCommit(ctx, req, offset, r.role == proto.Leader); err != nil {
+		if r.role == proto.Leader {
+			// It has executed the request before, and must not give its offset to another one
+			return fmt.Errorf("execute request %d again: %w", offset, err)
+		}
+		// A follower tries again with the next one. The one that failed may be before this one.
+		log.WithField("i", l.Index).WithError(err).Warning("request in wal failed")
+		err = nil
+	}
+	return
+}
+
 func (r *Runtime) readLogs() (err error) {
 	// load logs, only called during init
 	var l *kt.Log
@@ -103,6 +129,9 @@ func (r *Runtime) readLogs() (err error) {
 			r.lastCommit = l.Index
 			// resolve previous prepared
 			delete(r.pendingPrepares, prepareLog.Index)
+			if err = r.finishCommit(l, prepareLog); err != nil {
+				return
+			}
 		case kt.LogRollback:
 			var prepareLog *kt.Log
 			if _, prepareLog, err = r.getPrepareLog(context.Background(), l); err != nil {

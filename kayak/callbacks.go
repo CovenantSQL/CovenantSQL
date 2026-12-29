@@ -47,7 +47,9 @@ func (r *Runtime) doDecodePayload(ctx context.Context, data []byte) (req interfa
 	return
 }
 
-func (r *Runtime) doCommit(ctx context.Context, req interface{}, isLeader bool) (result interface{}, err error) {
+func (r *Runtime) doCommit(
+	ctx context.Context, req interface{}, offset uint64, isLeader bool) (result interface{}, err error,
+) {
 	defer trace.StartRegion(ctx, "commitCallback").End()
-	return r.sh.Commit(req, isLeader)
+	return r.sh.Commit(req, offset, isLeader)
 }

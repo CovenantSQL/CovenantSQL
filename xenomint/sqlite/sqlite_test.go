@@ -202,6 +202,21 @@ func TestStorage(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, "not authorized")
 			})
+			Convey("The sequence can be neither read nor changed by EXPLAIN", func() {
+				for _, q := range []string{
+					`PRAGMA user_version`, `PRAGMA application_id`,
+					`SELECT * FROM pragma_user_version`, `SELECT * FROM pragma_application_id`,
+				} {
+					err = w.QueryRow(q).Scan(new(int))
+					So(err, ShouldNotBeNil)
+					So(err.Error(), ShouldContainSubstring, "not authorized")
+				}
+				_, err = w.Exec(`EXPLAIN PRAGMA user_version = 5`)
+				So(err, ShouldBeNil)
+				seq, err := readSeq(fmt.Sprint("file:", fl))
+				So(err, ShouldBeNil)
+				So(seq, ShouldEqual, 0)
+			})
 			Convey("But SHOW, which runs table_info, works", func() {
 				_, err = w.Exec(`CREATE TABLE "s" ("a" INT)`)
 				So(err, ShouldBeNil)
@@ -1275,6 +1290,30 @@ func TestRekeyDenied(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(st.Close(), ShouldBeNil)
 	})
+}
+
+func TestSeq(t *testing.T) {
+	for _, params := range []string{"", "?_crypto_key=k"} {
+		Convey("A database should keep the sequence of its last transaction "+params, t, func() {
+			dsn := fmt.Sprint("file:", path.Join(t.TempDir(), "seq"), params)
+			var last uint64
+			for _, seq := range []uint64{0, 1, 1<<31 - 1, 1 << 31, 1<<32 - 1, 1 << 32, 1<<32 + 1, 1<<64 - 1, 2} {
+				st, err := NewSqlite(dsn)
+				So(err, ShouldBeNil)
+				So(st.Seq(), ShouldEqual, last)
+				tx, err := st.Writer().Begin()
+				So(err, ShouldBeNil)
+				So(StoreSeq(tx, last, seq), ShouldBeNil)
+				So(tx.Commit(), ShouldBeNil)
+				tx, err = st.Writer().Begin()
+				So(err, ShouldBeNil)
+				So(StoreSeq(tx, seq, ^seq), ShouldBeNil)
+				So(tx.Rollback(), ShouldBeNil)
+				So(st.Close(), ShouldBeNil)
+				last = seq
+			}
+		})
+	}
 }
 
 func TestCryptoKey(t *testing.T) {

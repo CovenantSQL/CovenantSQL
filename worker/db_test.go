@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -45,10 +46,11 @@ import (
 
 var rootHash = hash.Hash{}
 
-const (
-	PubKeyStorePath = "./public.keystore"
-	testDatabaseID  = proto.DatabaseID("00000bef611d346c0cbe1beaa76e7f0ed705a194fdf9ac3a248ec70e9c198bf9")
-)
+const PubKeyStorePath = "./public.keystore"
+
+// testDatabaseID is the database of the running test. Each run of a test gets another one, because all
+// chains share a LevelDB that may outlive the run.
+var testDatabaseID proto.DatabaseID
 
 // cancelCommitHandler cancels the caller only after kayak has dequeued the commit.
 type cancelCommitHandler struct {
@@ -58,11 +60,11 @@ type cancelCommitHandler struct {
 	committed      chan error
 }
 
-func (h *cancelCommitHandler) Commit(req interface{}, isLeader bool) (interface{}, error) {
+func (h *cancelCommitHandler) Commit(req interface{}, offset uint64, isLeader bool) (interface{}, error) {
 	h.cancel()
 	// Keep the result unavailable until Query has returned on cancellation.
 	<-h.callerReturned
-	result, err := h.Database.Commit(req, isLeader)
+	result, err := h.Database.Commit(req, offset, isLeader)
 	h.committed <- err
 	return result, err
 }
@@ -521,8 +523,7 @@ func TestCommitFetchedLogs(t *testing.T) {
 		So(peers.Sign(privateKey), ShouldBeNil)
 
 		cfg := &DBConfig{
-			// the chains of a process share their storage, which keeps them apart by this ID
-			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			DatabaseID:       testDatabaseID,
 			RootDir:          rootDir,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
@@ -539,7 +540,7 @@ func TestCommitFetchedLogs(t *testing.T) {
 		missed := fetchedLogs{}
 		db.kayakRuntime.WaiterNewCallerFunc = func(proto.NodeID) kayak.Caller { return missed }
 
-		var index uint64 // of the next log
+		var index, offset uint64 // of the next log and the next write
 		request := func(qt types.QueryType, id proto.DatabaseID, age time.Duration, query string) *types.Request {
 			req, err := buildQueryEx(qt, 1, index+1, age, id, []string{query})
 			So(err, ShouldBeNil)
@@ -551,17 +552,25 @@ func TestCommitFetchedLogs(t *testing.T) {
 			So(err, ShouldBeNil)
 			prepare = &kt.Log{LogHeader: kt.LogHeader{Index: index, Type: kt.LogPrepare, Producer: leader}, Data: data}
 			data = binary.BigEndian.AppendUint64(nil, index)
-			if index > 0 {
-				data = binary.BigEndian.AppendUint64(data, index-1) // the commit log before
-			}
+			data = binary.BigEndian.AppendUint64(data, max(index, 1)-1) // the commit log before
+			data = binary.BigEndian.AppendUint64(data, offset)
 			commit = &kt.Log{LogHeader: kt.LogHeader{Index: index + 1, Type: kt.LogCommit, Producer: leader}, Data: data}
 			index += 2
 			return
 		}
-		push := func(query string) {
-			prepare, commit := logs(request(types.WriteQuery, cfg.DatabaseID, 0, query))
+		apply := func(req *types.Request) {
+			prepare, commit := logs(req)
 			So(db.kayakRuntime.FollowerApply(leader, prepare), ShouldBeNil)
 			So(db.kayakRuntime.FollowerApply(leader, commit), ShouldBeNil)
+			offset++
+		}
+		push := func(query string) {
+			apply(request(types.WriteQuery, cfg.DatabaseID, 0, query))
+		}
+		restart := func() {
+			So(db.Shutdown(), ShouldBeNil)
+			db, err = NewDatabase(cfg, peers, genesis)
+			So(err, ShouldBeNil)
 		}
 		rows := func() (values []interface{}) {
 			resp, err := db.chain.Query(request(types.ReadQuery, cfg.DatabaseID, 0, "SELECT v FROM t"), false)
@@ -577,11 +586,12 @@ func TestCommitFetchedLogs(t *testing.T) {
 
 			unsigned := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
 			unsigned.Header.Signature = nil
-			otherDatabase := request(types.WriteQuery, testDatabaseID, 0, "INSERT INTO t VALUES (2)")
+			otherDatabase := request(types.WriteQuery, proto.DatabaseID(rootHash.String()), 0, "INSERT INTO t VALUES (2)")
+			notAWrite := request(types.ReadQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (2)")
 			expired := request(types.WriteQuery, cfg.DatabaseID, 2*cfg.MaxWriteTimeGap, "INSERT INTO t VALUES (3)")
-			// the follower waits LogWaitTimeout before it fetches a log, here for all three at once
+			// the follower waits LogWaitTimeout before it fetches a log, here for all of them at once
 			var commits []*kt.Log
-			for _, req := range []*types.Request{unsigned, otherDatabase, expired} {
+			for _, req := range []*types.Request{unsigned, otherDatabase, notAWrite, expired} {
 				prepare, commit := logs(req)
 				missed[prepare.Index] = prepare
 				commits = append(commits, commit)
@@ -593,14 +603,157 @@ func TestCommitFetchedLogs(t *testing.T) {
 			for range commits {
 				So(<-errs, ShouldBeNil)
 			}
+			offset++ // the leader has refused the others as well
 			So(rows(), ShouldResemble, []interface{}{int64(3)})
 
 			push("INSERT INTO t VALUES (4)")
-			So(db.Shutdown(), ShouldBeNil)
-			db, err = NewDatabase(cfg, peers, genesis)
-			So(err, ShouldBeNil)
+			restart()
 			push("INSERT INTO t VALUES (5)")
 			So(rows(), ShouldResemble, []interface{}{int64(3), int64(4), int64(5)})
+		})
+		Convey("It should execute each write once, wherever it gets it from", func() {
+			push("CREATE TABLE t (v INT)")
+			// It stops between the log and the database
+			prepare, commit := logs(request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)"))
+			offset++
+			So(db.kayakWal.Write(prepare), ShouldBeNil)
+			So(db.kayakWal.Write(commit), ShouldBeNil)
+			restart()
+			So(rows(), ShouldResemble, []interface{}{int64(1)})
+			// A block brings a write before its logs
+			req := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (2)")
+			_, err := db.chain.WriteAt(req, offset, false)
+			So(err, ShouldBeNil)
+			apply(req)
+			push("INSERT INTO t VALUES (3)")
+			restart()
+			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2), int64(3)})
+		})
+		Convey("It should not execute a write before the one that it lacks", func() {
+			push("CREATE TABLE t (v INT)")
+			// The leader has executed the first one, but a kill has kept it from the log
+			first := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (1)")
+			second := request(types.WriteQuery, cfg.DatabaseID, 0, "INSERT INTO t VALUES (2)")
+			offset++
+			apply(second)
+			So(rows(), ShouldBeEmpty)
+			restart()
+			So(rows(), ShouldBeEmpty)
+			_, err := db.chain.WriteAt(first, 1, false) // from the next block
+			So(err, ShouldBeNil)
+			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2)})
+			push("INSERT INTO t VALUES (3)")
+			So(rows(), ShouldResemble, []interface{}{int64(1), int64(2), int64(3)})
+		})
+	})
+}
+
+func TestRestartLeader(t *testing.T) {
+	Convey("Given a leader", t, func() {
+		cleanup, server, err := initNode()
+		So(err, ShouldBeNil)
+		defer cleanup()
+		rootDir := t.TempDir()
+		kayakMuxService, err := NewDBKayakMuxService("DBKayak", server)
+		So(err, ShouldBeNil)
+		chainMuxService, err := sqlchain.NewMuxService("sqlchain", server)
+		So(err, ShouldBeNil)
+		peers, err := getPeers(1)
+		So(err, ShouldBeNil)
+		cfg := &DBConfig{
+			DatabaseID:       testDatabaseID,
+			RootDir:          rootDir,
+			DataDir:          rootDir,
+			KayakMux:         kayakMuxService,
+			ChainMux:         chainMuxService,
+			MaxWriteTimeGap:  5 * time.Second,
+			UpdateBlockCount: 2,
+		}
+		genesis, err := types.CreateRandomBlock(rootHash, true)
+		So(err, ShouldBeNil)
+		db, err := NewDatabase(cfg, peers, genesis)
+		So(err, ShouldBeNil)
+		defer func() { _ = db.Shutdown() }()
+
+		var seqNo uint64
+		request := func(qt types.QueryType, query string) *types.Request {
+			seqNo++
+			req, err := buildQuery(qt, 1, seqNo, []string{query})
+			So(err, ShouldBeNil)
+			return req
+		}
+		var writes []hash.Hash // in the order of their offsets
+		write := func(query string) {
+			req := request(types.WriteQuery, query)
+			_, err := db.Query(req)
+			So(err, ShouldBeNil)
+			writes = append(writes, req.Header.Hash())
+		}
+		storageFile := filepath.Join(rootDir, StorageFileName)
+
+		write("CREATE TABLE t (v INT)")
+		write("INSERT INTO t VALUES (1)")
+		So(db.Shutdown(), ShouldBeNil)
+		old, err := os.ReadFile(storageFile)
+		So(err, ShouldBeNil)
+		db, err = NewDatabase(cfg, peers, genesis)
+		So(err, ShouldBeNil)
+		write("INSERT INTO t VALUES (2)")
+		_, err = db.Query(request(types.WriteQuery, "INSERT INTO missing VALUES (1)"))
+		So(err, ShouldNotBeNil)
+		// Only Kayak still has the next write. The prepare log before it was rolled back.
+		req := request(types.WriteQuery, "INSERT INTO t VALUES (3)")
+		writes = append(writes, req.Header.Hash())
+		data, err := db.EncodePayload(req)
+		So(err, ShouldBeNil)
+		So(db.kayakWal.Write(&kt.Log{
+			LogHeader: kt.LogHeader{Index: 8, Type: kt.LogPrepare, Producer: db.nodeID}, Data: data,
+		}), ShouldBeNil)
+		data = nil
+		for _, n := range []uint64{8, 5, 3} { // the prepare log, the last commit log, and the offset
+			data = binary.BigEndian.AppendUint64(data, n)
+		}
+		So(db.kayakWal.Write(&kt.Log{
+			LogHeader: kt.LogHeader{Index: 9, Type: kt.LogCommit, Producer: db.nodeID}, Data: data,
+		}), ShouldBeNil)
+		So(db.Shutdown(), ShouldBeNil)
+		_, before, _, err := db.chain.FetchBlockByCount(-1)
+		So(err, ShouldBeNil)
+
+		Convey("It should execute each write once and put it in one block", func() {
+			// The database has also lost a write that both the chain and Kayak have
+			So(os.WriteFile(storageFile, old, 0600), ShouldBeNil)
+			db, err = NewDatabase(cfg, peers, genesis)
+			So(err, ShouldBeNil)
+			write("INSERT INTO t VALUES (4)")
+			resp, err := db.Query(request(types.ReadQuery, "SELECT v FROM t ORDER BY rowid"))
+			So(err, ShouldBeNil)
+			So(resp.Payload.Rows, ShouldHaveLength, 4)
+			for i, row := range resp.Payload.Rows {
+				So(row.Values, ShouldResemble, []interface{}{int64(i + 1)})
+			}
+
+			var published []hash.Hash
+			deadline := time.Now().Add(5 * conf.GConf.SQLChainPeriod)
+			for count := int32(1); len(published) < len(writes) && time.Now().Before(deadline); {
+				block, _, _, err := db.chain.FetchBlockByCount(count)
+				So(err, ShouldBeNil)
+				if block == nil {
+					time.Sleep(conf.GConf.SQLChainPeriod / 10)
+					continue
+				}
+				for _, q := range block.QueryTxs {
+					if q.Request.Header.QueryType == types.WriteQuery {
+						So(q.Response.LogOffset, ShouldEqual, len(published))
+						published = append(published, q.Request.Header.Hash())
+					}
+				}
+				if count > before { // the client has got the error before the restart
+					So(block.FailedReqs, ShouldBeEmpty)
+				}
+				count++
+			}
+			So(published, ShouldResemble, writes)
 		})
 	})
 }
@@ -633,7 +786,7 @@ func TestCatchUpFirst(t *testing.T) {
 		So(genesis.PackAsGenesis(), ShouldBeNil)
 
 		cfg := &DBConfig{
-			DatabaseID:       proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
+			DatabaseID:       testDatabaseID,
 			RootDir:          rootDir,
 			DataDir:          rootDir,
 			KayakMux:         kayakMuxService,
@@ -942,7 +1095,7 @@ func TestDatabase_DecodeNilPayload(t *testing.T) {
 		req, err := db.DecodePayload([]byte{0xc0}) // msgpack nil
 		So(err, ShouldBeNil)
 		So(db.Check(req), ShouldWrap, ErrInvalidRequest)
-		_, err = db.Commit(req, false)
+		_, err = db.Commit(req, 0, false)
 		So(err, ShouldWrap, ErrInvalidRequest)
 	})
 }

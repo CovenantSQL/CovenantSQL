@@ -49,26 +49,17 @@ func (q *QueryTracker) Ready() bool {
 type pool struct {
 	// Failed queries: hash => Request
 	failed map[hash.Hash]*types.Request
-	// Succeeded queries
-	reads   map[hash.Hash]*QueryTracker
-	queries []*QueryTracker
+	// Succeeded reads
+	reads map[hash.Hash]*QueryTracker
 	// Atomic counters for stats
 	failedRequestCount int32
-	trackerCount       int32
 }
 
 func newPool() *pool {
 	return &pool{
-		failed:  make(map[hash.Hash]*types.Request),
-		reads:   make(map[hash.Hash]*QueryTracker),
-		queries: make([]*QueryTracker, 0),
+		failed: make(map[hash.Hash]*types.Request),
+		reads:  make(map[hash.Hash]*QueryTracker),
 	}
-}
-
-func (p *pool) enqueue(q *QueryTracker) {
-	p.queries = append(p.queries, q)
-	atomic.StoreInt32(&p.trackerCount, int32(len(p.queries)))
-	return
 }
 
 func (p *pool) enqueueRead(q *QueryTracker) {

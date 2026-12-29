@@ -28,6 +28,7 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,7 +63,12 @@ func RandStringRunes(n int) string {
 type sqliteStorage struct {
 	st  *storage.Storage
 	dsn string
+	seq uint64
+	// broken makes Commit fail
+	broken bool
 }
+
+var errBroken = errors.New("storage is broken")
 
 type queryStructure struct {
 	ConnID    uint64
@@ -105,7 +111,18 @@ func (s *sqliteStorage) Check(data interface{}) (err error) {
 	return nil
 }
 
-func (s *sqliteStorage) Commit(data interface{}, isLeader bool) (result interface{}, err error) {
+func (s *sqliteStorage) Seq() uint64 {
+	return atomic.LoadUint64(&s.seq)
+}
+
+func (s *sqliteStorage) Commit(data interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
+	if s.broken {
+		return nil, errBroken
+	}
+	if offset != s.Seq() {
+		err = errors.New("invalid offset")
+		return
+	}
 	var d *queryStructure
 	var ok bool
 	if d, ok = data.(*queryStructure); !ok {
@@ -113,7 +130,9 @@ func (s *sqliteStorage) Commit(data interface{}, isLeader bool) (result interfac
 		return
 	}
 
-	result, err = s.st.Exec(context.Background(), d.Queries)
+	if result, err = s.st.Exec(context.Background(), d.Queries); err == nil {
+		atomic.AddUint64(&s.seq, 1)
+	}
 
 	return
 }
@@ -129,10 +148,11 @@ func (s *sqliteStorage) Close() {
 	}
 }
 
-// recorder records the requests that it executes.
+// recorder records the requests that it executes. It fails those that start with "bad".
 type recorder struct {
 	checked  func()
 	decoded  func()
+	seq      uint64
 	requests []string
 }
 
@@ -154,8 +174,16 @@ func (r *recorder) Check(interface{}) error {
 	return nil
 }
 
-func (r *recorder) Commit(req interface{}, isLeader bool) (result interface{}, err error) {
-	r.requests = append(r.requests, req.(string))
+func (r *recorder) Seq() uint64 {
+	return r.seq
+}
+
+func (r *recorder) Commit(req interface{}, offset uint64, isLeader bool) (result interface{}, err error) {
+	r.requests = append(r.requests, fmt.Sprint(req, " at ", offset, ", leader ", isLeader))
+	if strings.HasPrefix(req.(string), "bad") {
+		return nil, errors.New("bad request")
+	}
+	r.seq++
 	return
 }
 
@@ -454,19 +482,33 @@ func TestRuntime(t *testing.T) {
 		So(rt2.FollowerApply(stranger, &injected), ShouldEqual, kt.ErrNotFromLeader)
 		So(rt2.FollowerApply(node2, &injected), ShouldEqual, kt.ErrNotFromLeader)
 
-		// test rollback
-		q := &queryStructure{
-			Queries: []storage.Query{
-				{
-					Pattern: "INVALID QUERY",
-				},
-			},
+		// test rollback: the follower must not execute a request that fails on the leader, even if only
+		// the leader has a problem, because the next one gets its offset
+		insert := func(t1 string) *queryStructure {
+			return &queryStructure{Queries: []storage.Query{{
+				Pattern: "INSERT INTO test (t1) VALUES(?)", Args: []sql.NamedArg{sql.Named("", t1)},
+			}}}
 		}
-		_, _, err = rt1.Apply(context.Background(), q)
-		So(err, ShouldNotBeNil)
+		db1.broken = true
+		_, _, err = rt1.Apply(context.Background(), insert("refused"))
+		So(err, ShouldEqual, errBroken)
+		db1.broken = false
+		_, index, err := rt1.Apply(context.Background(), insert("accepted"))
+		So(err, ShouldBeNil)
+		atomic.AddUint64(&count, 1)
+		for _, db := range []*sqliteStorage{db1, db2} {
+			_, _, rows, err := db.Query(context.Background(), []storage.Query{
+				{Pattern: "SELECT t1 FROM test WHERE t2 IS NULL"},
+			})
+			So(err, ShouldBeNil)
+			So(fmt.Sprintf("%s", rows), ShouldEqual, "[[accepted]]")
+		}
+		l, err = wal1.Get(index - 2) // before the prepare and the commit log of the last request
+		So(err, ShouldBeNil)
+		So(l.Type, ShouldEqual, kt.LogRollback)
 
 		// test timeout
-		q = &queryStructure{
+		q := &queryStructure{
 			Queries: []storage.Query{
 				{
 					Pattern: "INSERT INTO test (t1, t2, t3) VALUES(?, ?, ?)",
@@ -555,7 +597,7 @@ func TestRuntime(t *testing.T) {
 			Data: []byte("happy1"),
 		})
 		So(err, ShouldBeNil)
-		data := make([]byte, 16)
+		data := make([]byte, 24)
 		binary.BigEndian.PutUint64(data, 0) // prepare log index
 		binary.BigEndian.PutUint64(data, 0) // last commit index
 		err = w.Write(&kt.Log{
@@ -598,7 +640,7 @@ func TestRuntime(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		cfg := &kt.RuntimeConfig{
-			Handler:          nil,
+			Handler:          &recorder{seq: 1},
 			PrepareThreshold: 1.0,
 			CommitThreshold:  1.0,
 			PrepareTimeout:   time.Second,
@@ -619,7 +661,7 @@ func TestRuntime(t *testing.T) {
 		So(rt.Shutdown(), ShouldBeNil)
 		So(func() { rt.Shutdown() }, ShouldNotPanic)
 	})
-	Convey("test log loading checks the last commit of each commit", t, func() {
+	Convey("test log loading checks each commit", t, func() {
 		node1 := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
 		peers := &proto.Peers{
 			PeersHeader: proto.PeersHeader{
@@ -632,24 +674,30 @@ func TestRuntime(t *testing.T) {
 		So(peers.Sign(privKey), ShouldBeNil)
 
 		producer := proto.NodeID("0000000000000000000000000000000000000000000000000000000000000000")
-		commitData := func(prepareIndex, lastCommit uint64) []byte {
-			data := make([]byte, 16)
-			binary.BigEndian.PutUint64(data, prepareIndex)
-			binary.BigEndian.PutUint64(data[8:], lastCommit)
-			return data
+		commitData := func(numbers ...uint64) (data []byte) {
+			for _, n := range numbers {
+				data = binary.BigEndian.AppendUint64(data, n)
+			}
+			return
 		}
-		// load replays a WAL whose second commit names lastCommit as the previous one.
-		load := func(lastCommit uint64) error {
+		type request struct {
+			payload string
+			// commit has the index of the prepare log, that of the last commit log, and the offset
+			commit []uint64
+		}
+		// load replays a WAL with a prepare and a commit log for each request.
+		load := func(handler kt.Handler, requests ...request) error {
 			dir := filepath.Join(t.TempDir(), "wal.db")
 			w, err := kl.NewLevelDBWal(dir)
 			So(err, ShouldBeNil)
-			for _, l := range []*kt.Log{
-				{LogHeader: kt.LogHeader{Index: 0, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy1")},
-				{LogHeader: kt.LogHeader{Index: 1, Type: kt.LogCommit, Producer: producer}, Data: commitData(0, 0)},
-				{LogHeader: kt.LogHeader{Index: 2, Type: kt.LogPrepare, Producer: producer}, Data: []byte("happy2")},
-				{LogHeader: kt.LogHeader{Index: 3, Type: kt.LogCommit, Producer: producer}, Data: commitData(2, lastCommit)},
-			} {
-				So(w.Write(l), ShouldBeNil)
+			for i, r := range requests {
+				index := uint64(i) * 2
+				So(w.Write(&kt.Log{
+					LogHeader: kt.LogHeader{Index: index, Type: kt.LogPrepare, Producer: producer}, Data: []byte(r.payload),
+				}), ShouldBeNil)
+				So(w.Write(&kt.Log{
+					LogHeader: kt.LogHeader{Index: index + 1, Type: kt.LogCommit, Producer: producer}, Data: commitData(r.commit...),
+				}), ShouldBeNil)
 			}
 			w.Close()
 
@@ -657,6 +705,7 @@ func TestRuntime(t *testing.T) {
 			So(err, ShouldBeNil)
 			defer w.Close()
 			_, err = kayak.NewRuntime(&kt.RuntimeConfig{
+				Handler:          handler,
 				PrepareThreshold: 1.0,
 				CommitThreshold:  1.0,
 				PrepareTimeout:   time.Second,
@@ -671,8 +720,26 @@ func TestRuntime(t *testing.T) {
 			return err
 		}
 
-		So(load(1), ShouldBeNil)
-		So(load(0), ShouldWrap, kt.ErrInvalidLog)
+		done := &recorder{seq: 2}
+		So(load(done, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 1, 1}}), ShouldBeNil)
+		So(done.requests, ShouldBeEmpty)
+		// The last commit is wrong, and the offset is missing
+		So(load(done, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 0, 1}}), ShouldWrap, kt.ErrInvalidLog)
+		So(load(done, request{"a", []uint64{0, 0}}), ShouldWrap, kt.ErrInvalidLog)
+
+		// The node lacks the last requests
+		behind := &recorder{seq: 1}
+		So(load(behind, request{"a", []uint64{0, 0, 0}}, request{"b", []uint64{2, 1, 1}},
+			request{"c", []uint64{4, 3, 2}}), ShouldBeNil)
+		So(behind.requests, ShouldResemble, []string{"b at 1, leader true", "c at 2, leader true"})
+
+		// A request that has succeeded before fails now. A follower gets it from a block.
+		fails := request{"bad a", []uint64{0, 0, 0}}
+		So(load(&recorder{}, fails), ShouldNotBeNil)
+		peers.Leader = producer
+		peers.Servers = append(peers.Servers, producer)
+		So(peers.Sign(privKey), ShouldBeNil)
+		So(load(&recorder{}, fails, request{"b", []uint64{2, 1, 1}}), ShouldBeNil)
 	})
 	Convey("test commit logs that a follower cannot execute", t, func() {
 		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
@@ -704,19 +771,20 @@ func TestRuntime(t *testing.T) {
 				return errors.New("the log is neither applied nor refused")
 			}
 		}
-		commitData := func(prepare, last uint64) []byte {
-			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, prepare), last)
+		commitData := func(prepare, last, offset uint64) []byte {
+			data := binary.BigEndian.AppendUint64(nil, prepare)
+			return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(data, last), offset)
 		}
 		So(apply(0, kt.LogPrepare, []byte("a")), ShouldBeNil)
 		So(apply(1, kt.LogPrepare, []byte("b")), ShouldBeNil)
-		So(apply(2, kt.LogCommit, commitData(0, 0)), ShouldBeNil)
+		So(apply(2, kt.LogCommit, commitData(0, 0, 0)), ShouldBeNil)
 		So(apply(3, kt.LogPrepare, []byte("c")), ShouldBeNil)
 
 		wal.err = errors.New("no space")
-		So(apply(4, kt.LogCommit, commitData(1, 2)), ShouldWrap, wal.err)
+		So(apply(4, kt.LogCommit, commitData(1, 2, 1)), ShouldWrap, wal.err)
 		wal.err = nil
 		// Log 3 is no commit log
-		So(apply(4, kt.LogCommit, commitData(1, 3)), ShouldWrap, kt.ErrInvalidLog)
+		So(apply(4, kt.LogCommit, commitData(1, 3, 1)), ShouldWrap, kt.ErrInvalidLog)
 
 		// The same log twice: none gets into the queue before both have come
 		var both sync.WaitGroup
@@ -727,7 +795,7 @@ func TestRuntime(t *testing.T) {
 		}
 		errs := make(chan error)
 		for i := 0; i < 2; i++ {
-			go func() { errs <- apply(4, kt.LogCommit, commitData(1, 2)) }()
+			go func() { errs <- apply(4, kt.LogCommit, commitData(1, 2, 1)) }()
 		}
 		err1, err2 := <-errs, <-errs
 		if err1 == nil {
@@ -738,18 +806,18 @@ func TestRuntime(t *testing.T) {
 
 		// The node stops while a log waits for another one, and while a log is on the way to the queue
 		waiting := make(chan error)
-		go func() { waiting <- apply(7, kt.LogCommit, commitData(3, 6)) }()
+		go func() { waiting <- apply(7, kt.LogCommit, commitData(3, 6, 3)) }()
 		for fetches.calls.Load() == 0 {
 			time.Sleep(time.Millisecond)
 		}
 		handler.decoded = func() { _ = rt.Shutdown() }
-		So(apply(5, kt.LogCommit, commitData(3, 4)), ShouldWrap, kt.ErrStopped)
+		So(apply(5, kt.LogCommit, commitData(3, 4, 2)), ShouldWrap, kt.ErrStopped)
 		So(<-waiting, ShouldWrap, kt.ErrStopped)
 		time.Sleep(50 * time.Millisecond)
 		calls := fetches.calls.Load()
 		time.Sleep(100 * time.Millisecond)
 		So(fetches.calls.Load(), ShouldEqual, calls)
-		So(handler.requests, ShouldResemble, []string{"a", "b"})
+		So(handler.requests, ShouldResemble, []string{"a at 0, leader false", "b at 1, leader false"})
 	})
 	Convey("test write while the leader is stopped", t, func() {
 		leader := proto.NodeID("000005aa62048f85da4ae9698ed59c14ec0d48a88a07c15a32265634e7e64ade")
@@ -758,7 +826,7 @@ func TestRuntime(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(peers.Sign(privKey), ShouldBeNil)
 		// write stops the leader, or only closes its log, at the point that at chooses.
-		write := func(at func(h *recorder, w *hookedWal, rt *kayak.Runtime, mem *kl.MemWal)) {
+		write := func(executed int, at func(h *recorder, w *hookedWal, rt *kayak.Runtime, mem *kl.MemWal)) {
 			handler, mem := &recorder{}, kl.NewMemWal()
 			wal := &hookedWal{Wal: mem}
 			rt, err := kayak.NewRuntime(&kt.RuntimeConfig{
@@ -772,21 +840,21 @@ func TestRuntime(t *testing.T) {
 			defer cancel()
 			_, _, err = rt.Apply(ctx, "a")
 			So(err, ShouldWrap, kt.ErrStopped)
-			So(handler.requests, ShouldBeEmpty)
+			So(handler.requests, ShouldHaveLength, executed)
 		}
 		// Before the prepare log
-		write(func(h *recorder, _ *hookedWal, rt *kayak.Runtime, mem *kl.MemWal) {
+		write(0, func(h *recorder, _ *hookedWal, rt *kayak.Runtime, mem *kl.MemWal) {
 			h.checked = func() {
 				_ = rt.Shutdown()
 				mem.Close()
 			}
 		})
 		// Before the commit queue
-		write(func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
+		write(0, func(_ *recorder, w *hookedWal, rt *kayak.Runtime, _ *kl.MemWal) {
 			w.written = func() { _ = rt.Shutdown() }
 		})
-		// The log is closed before the commit log
-		write(func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
+		// The log is closed after the prepare log, so the request runs, but gets no commit log
+		write(1, func(_ *recorder, w *hookedWal, _ *kayak.Runtime, mem *kl.MemWal) { w.written = mem.Close })
 	})
 }
 

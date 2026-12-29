@@ -18,11 +18,15 @@ package sqlchain
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"path"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -30,6 +34,8 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 
 	"github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/conf"
@@ -97,6 +103,37 @@ func TestIndexKey(t *testing.T) {
 	}
 }
 
+// fullStorage fails once to create a journal, when failAfter gets to 0, and to sync one after it calls failSync.
+type fullStorage struct {
+	storage.Storage
+	failAfter int
+	failSync  func()
+}
+
+type journal struct {
+	storage.Writer
+	disk *fullStorage
+}
+
+func (j journal) Sync() error {
+	if j.disk.failSync != nil {
+		j.disk.failSync()
+		return syscall.EIO
+	}
+	return j.Writer.Sync()
+}
+
+func (s *fullStorage) Create(fd storage.FileDesc) (storage.Writer, error) {
+	if fd.Type == storage.TypeJournal {
+		s.failAfter--
+		if s.failAfter == 0 {
+			return nil, syscall.ENOSPC
+		}
+	}
+	w, err := s.Storage.Create(fd)
+	return journal{w, s}, err
+}
+
 func TestNewChainAfterFailedOpen(t *testing.T) {
 	Convey("Given a chain and no open database", t, func() {
 		// All chains of a process share the database, so set that of the other tests aside
@@ -113,7 +150,7 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 		So(err, ShouldBeNil)
 		genesis, err := createRandomBlock(genesisHash, true)
 		So(err, ShouldBeNil)
-		prefix := path.Join(testDataDir, t.Name())
+		prefix := path.Join(t.TempDir(), "chain")
 		config := &Config{
 			DatabaseID:      proto.DatabaseID(hash.THashH([]byte(t.Name())).String()),
 			ChainFilePrefix: prefix,
@@ -149,6 +186,373 @@ func TestNewChainAfterFailedOpen(t *testing.T) {
 			_, err = NewChain(config)
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldNotContainSubstring, "key2")
+		})
+		user, _, err := asymmetric.GenSecp256k1KeyPair()
+		So(err, ShouldBeNil)
+		start := func(ctx context.Context) *Chain {
+			chain, err := NewChainWithContext(ctx, config)
+			So(err, ShouldBeNil)
+			return chain
+		}
+		ctx := context.Background()
+		request := func(qt types.QueryType, queries ...string) *types.Request {
+			req := &types.Request{}
+			for _, query := range queries {
+				req.Payload.Queries = append(req.Payload.Queries, types.Query{Pattern: query})
+			}
+			req.Header.QueryType = qt
+			req.Header.DatabaseID = config.DatabaseID
+			So(req.Sign(user), ShouldBeNil)
+			return req
+		}
+		write := func(chain *Chain, queries ...string) *types.QueryAsTx {
+			req := request(types.WriteQuery, queries...)
+			resp, err := chain.Query(req, true)
+			So(err, ShouldBeNil)
+			return &types.QueryAsTx{Request: req, Response: &resp.Header}
+		}
+		turn := 0
+		// produce makes a block, which should have these writes with the first responses to them
+		produce := func(chain *Chain, writes ...*types.QueryAsTx) (block *types.Block) {
+			turn++
+			So(chain.produceBlock(genesis.Timestamp().Add(time.Duration(turn)*config.Period)), ShouldBeNil)
+			last := chain.rt.getHead().node
+			So(last.height, ShouldEqual, turn)
+			block, err := chain.fetchBlockByIndexKey(last.indexKey())
+			So(err, ShouldBeNil)
+			So(block.QueryTxs, ShouldHaveLength, len(writes))
+			for i, w := range writes {
+				So(block.QueryTxs[i].Request.Header.Hash(), ShouldEqual, w.Request.Header.Hash())
+				So(block.QueryTxs[i].Response.Hash(), ShouldEqual, w.Response.Hash())
+				So(block.QueryTxs[i].Response.LogOffset, ShouldEqual, w.Response.LogOffset)
+			}
+			kept, err := chain.keptWrites(chain.st.Seq())
+			So(err, ShouldBeNil)
+			So(kept, ShouldBeEmpty)
+			return
+		}
+		// save saves the data file, and the chain starts with the saved one after restore
+		save := func() (restore func()) {
+			data, err := os.ReadFile(prefix)
+			So(err, ShouldBeNil)
+			return func() { So(os.WriteFile(prefix, data, 0600), ShouldBeNil) }
+		}
+		Convey("Its next block should have the writes from before a restart", func() {
+			canceled, cancel := context.WithCancel(ctx)
+			chain := start(canceled)
+			writes := []*types.QueryAsTx{write(chain, "CREATE TABLE t (a INT)"), write(chain, "INSERT INTO t VALUES (1)")}
+			// The chain stops while it waits for the response of a read
+			_, _, err := chain.st.Query(request(types.ReadQuery, "SELECT a FROM t"), false)
+			So(err, ShouldBeNil)
+			cancel()
+			So(chain.produceBlock(genesis.Timestamp().Add(testPeriod)), ShouldEqual, context.Canceled)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			writes = append(writes, write(chain, "INSERT INTO t VALUES (2)"))
+			So(writes[2].Response.LogOffset, ShouldEqual, 2)
+			produce(chain, writes...)
+			produce(chain, write(chain, "INSERT INTO t VALUES (3)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that was kept but not committed before a kill should run at the next start", func() {
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			req := request(types.WriteQuery, "INSERT INTO t VALUES (1)")
+			resp := &types.Response{Header: types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
+				Request: req.Header.RequestHeader, RequestHash: req.Header.Hash(), LogOffset: 1, AffectedRows: 1,
+			}}}
+			_, err := chain.keepWrite(req, resp)
+			So(err, ShouldBeNil)
+			produce(chain, first)
+			So(chain.Stop(), ShouldBeNil)
+			chain = start(ctx)
+			last := write(chain, "INSERT INTO t VALUES (2)")
+			So(last.Response.LogOffset, ShouldEqual, 2)
+			produce(chain, &types.QueryAsTx{Request: req, Response: &resp.Header}, last)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should go on after LevelDB could not create a file", func() {
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			conf := leveldbConf
+			conf.WriteBuffer = 4 * opt.KiB
+			var err error
+			blkDB, err = leveldb.Open(disk, &conf)
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a TEXT)")
+			// It is larger than the buffer, so LevelDB creates a journal before it, and another one after it
+			insert := "INSERT INTO t VALUES ('" + strings.Repeat("a", 8*opt.KiB) + "')"
+			disk.failAfter = 1
+			_, err = chain.Query(request(types.WriteQuery, insert), true)
+			So(err, ShouldWrap, syscall.ENOSPC)
+			disk.failAfter = 2
+			large := write(chain, insert)
+			So(disk.failAfter, ShouldEqual, 0)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			disk.failAfter = 2
+			produce(chain, first, large)
+			So(disk.failAfter, ShouldEqual, 0)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			So(chain.rt.getHead().Height, ShouldEqual, 1)
+			produce(chain, write(chain, "INSERT INTO t VALUES ('b')"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A write that failed at the commit should not run at the next start", func() {
+			config.DataFile += "?_busy_timeout=1"
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			// This one needs the lock only for the sequence
+			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
+			So(err, ShouldNotBeNil)
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+			So(chain.Stop(), ShouldBeNil)
+
+			chain = start(ctx)
+			produce(chain, first, write(chain, "INSERT INTO t VALUES (1)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should lose no write after LevelDB could not sync the removal of one", func() {
+			config.DataFile += "?_busy_timeout=1"
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			var err error
+			blkDB, err = leveldb.Open(disk, &leveldbConf)
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			first := write(chain, "CREATE TABLE t (a INT)")
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			other := make(chan error, 1)
+			disk.failSync = func() { // another chain waits to write
+				go func() { other <- store(&leveldb.Batch{}, []byte("other"), nil) }()
+				time.Sleep(10 * time.Millisecond)
+			}
+			// This one needs the lock only for the sequence
+			_, err = chain.Query(request(types.WriteQuery, "SELECT 1"), true)
+			So(err, ShouldWrap, syscall.EIO)
+			disk.failSync = nil
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+			// The next start would not find the next write
+			So(<-other, ShouldWrap, leveldb.ErrReadOnly)
+			_, err = chain.Query(request(types.WriteQuery, "INSERT INTO t VALUES (1)"), true)
+			So(err, ShouldWrap, leveldb.ErrReadOnly)
+			So(chain.Stop(), ShouldBeNil)
+
+			So(blkDB.Close(), ShouldBeNil)
+			blkDB, err = leveldb.Open(disk, &leveldbConf)
+			So(err, ShouldBeNil)
+			chain = start(ctx)
+			produce(chain, first, write(chain, "INSERT INTO t VALUES (2)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should execute the writes that its state has lost", func() {
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)"))
+			So(chain.Stop(), ShouldBeNil)
+			restore := save()
+			chain = start(ctx)
+			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
+			produce(chain, write(chain, "INSERT INTO t VALUES (2)"))
+			writes := []*types.QueryAsTx{write(chain, "INSERT INTO t VALUES (3)"), write(chain, "INSERT INTO t VALUES (4)")}
+			So(chain.Stop(), ShouldBeNil)
+
+			restore()
+			chain = start(ctx)
+			_, resp, err := chain.st.Query(request(types.ReadQuery, "SELECT a FROM t ORDER BY rowid"), false)
+			So(err, ShouldBeNil)
+			So(resp.Payload.Rows, ShouldResemble, []types.ResponseRow{
+				{Values: []interface{}{int64(1)}}, {Values: []interface{}{int64(2)}},
+				{Values: []interface{}{int64(3)}}, {Values: []interface{}{int64(4)}},
+			})
+			chain.st.CommitEx() // the read
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (5)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should take back a block of its own that it has lost", func() {
+			chain := start(ctx)
+			w := write(chain, "CREATE TABLE t (a INT)")
+			block := produce(chain, w)
+			last := chain.rt.getHead().node
+			So(chain.Stop(), ShouldBeNil)
+			// The block and the end of the kept write were one change
+			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
+			_, err := chain.keepWrite(w.Request, &types.Response{Header: *w.Response})
+			So(err, ShouldBeNil)
+
+			chain = start(ctx)
+			So(chain.rt.getHead().Height, ShouldEqual, 0)
+			chain.rt.SetNextTurn(last.height + 1)
+			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
+			produce(chain, write(chain, "INSERT INTO t VALUES (1)"))
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should take a write that Kayak lacks from a block", func() {
+			chain := start(ctx)
+			block := produce(chain, write(chain, "CREATE TABLE t (a INT)"), write(chain, "INSERT INTO t VALUES (1)"))
+			last := chain.rt.getHead().node
+			next := write(chain, "INSERT INTO t VALUES (2)")
+			So(chain.Stop(), ShouldBeNil)
+			So(blkDB.Delete(utils.ConcatAll(chain.metaBlockIndex, last.indexKey()), nil), ShouldBeNil)
+			So(blkDB.Delete(chain.writeKey(next.Response.LogOffset), nil), ShouldBeNil)
+			So(os.Remove(prefix), ShouldBeNil)
+
+			chain = start(ctx)
+			_, err := chain.WriteAt(next.Request, next.Response.LogOffset, true) // from Kayak
+			So(err, ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 0)
+			_, err = chain.writesForBlock()
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "when it can reach all others")
+			chain.rt.SetNextTurn(last.height + 1)
+			So(chain.CheckAndPushNewBlock(block), ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 3)
+			writes, err := chain.writesForBlock()
+			So(err, ShouldBeNil)
+			So(writes, ShouldHaveLength, 1)
+			So(writes[0].Request.Header.Hash(), ShouldEqual, next.Request.Header.Hash())
+			produce(chain, writes...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should run the kept writes after a gap once Kayak has filled it", func() {
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)"))
+			lost := write(chain, "INSERT INTO t VALUES (1)")
+			writes := []*types.QueryAsTx{
+				lost, write(chain, "INSERT INTO t VALUES (2)"), write(chain, "INSERT INTO t VALUES (3)"),
+			}
+			So(chain.Stop(), ShouldBeNil)
+			So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
+			So(os.Remove(prefix), ShouldBeNil)
+			for i := 0; i < 2; i++ { // the first time it stops before Kayak has run
+				chain = start(ctx)
+				So(chain.Seq(), ShouldEqual, 1)
+				_, err := chain.writesForBlock()
+				So(err, ShouldNotBeNil)
+				if i == 0 {
+					So(chain.Stop(), ShouldBeNil)
+				}
+			}
+			_, err := chain.WriteAt(lost.Request, 1, true)
+			So(err, ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 4)
+			kept, err := chain.writesForBlock()
+			So(err, ShouldBeNil)
+			So(kept, ShouldHaveLength, len(writes))
+			So(kept[0].Request.Header.Hash(), ShouldEqual, lost.Request.Header.Hash())
+			writes[0] = kept[0] // it has a new response, but the others have their first one
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (4)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not run before all writes from Kayak are in its state", func() {
+			config.Period = time.Hour // no turn begins
+			disk := &fullStorage{Storage: storage.NewMemStorage()}
+			conf := leveldbConf
+			conf.WriteBuffer = 4 * opt.KiB
+			var err error
+			blkDB, err = leveldb.Open(disk, &conf)
+			So(err, ShouldBeNil)
+			chain := start(ctx)
+			write(chain, "CREATE TABLE t (a TEXT)")
+			// The second one comes first, and LevelDB cannot store it when its turn has come
+			large := "INSERT INTO t VALUES ('" + strings.Repeat("a", 8*opt.KiB) + "')"
+			_, err = chain.WriteAt(request(types.WriteQuery, large), 2, true)
+			So(err, ShouldBeNil)
+			disk.failAfter = 1
+			_, err = chain.WriteAt(request(types.WriteQuery, "INSERT INTO t VALUES ('b')"), 1, true)
+			So(err, ShouldBeNil)
+			So(chain.Seq(), ShouldEqual, 2)
+			chain.Start(func() {})
+			So(chain.CaughtUp(), ShouldBeTrue)
+			So(chain.Seq(), ShouldEqual, 3)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not start while the storage refuses a kept write", func() {
+			config.DataFile += "?_busy_timeout=1"
+			chain := start(ctx)
+			writes := []*types.QueryAsTx{write(chain, "CREATE TABLE t (a INT)")}
+			So(chain.Stop(), ShouldBeNil)
+			restore := save()
+			chain = start(ctx)
+			writes = append(writes, write(chain, "INSERT INTO t VALUES (1)"))
+			So(chain.Stop(), ShouldBeNil)
+			restore()
+
+			db, err := sql.Open("sqlite3", prefix)
+			So(err, ShouldBeNil)
+			defer func() { _ = db.Close() }()
+			lock, err := db.Conn(ctx)
+			So(err, ShouldBeNil)
+			_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+			So(err, ShouldBeNil)
+			_, err = NewChain(config)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "execute kept write 1")
+			So(lock.Close(), ShouldBeNil)
+			So(db.Close(), ShouldBeNil)
+
+			chain = start(ctx)
+			produce(chain, append(writes, write(chain, "INSERT INTO t VALUES (2)"))...)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("A follower should run although a write of the leader fails there", func() {
+			config.Period = time.Hour // no turn begins
+			config.Peers.Leader = ""
+			chain := start(ctx)
+			_, err := chain.WriteAt(request(types.WriteQuery, "INSERT INTO missing VALUES (1)"), 0, false)
+			So(err, ShouldNotBeNil)
+			chain.Start(func() {})
+			So(chain.CaughtUp(), ShouldBeTrue)
+			So(chain.Stop(), ShouldBeNil)
+		})
+		Convey("It should not run without a write that is lost and in no block", func() {
+			config.Period = time.Hour // no turn begins
+			chain := start(ctx)
+			produce(chain, write(chain, "CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"))
+			w := write(chain, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
+			last := write(chain, "INSERT INTO t VALUES (4)")
+			So(chain.Stop(), ShouldBeNil)
+			check := func(ok bool) {
+				chain = start(ctx)
+				_, err := chain.writesForBlock()
+				So(err == nil, ShouldEqual, ok)
+				if !ok {
+					So(err.Error(), ShouldContainSubstring, "move the storage.db3 files")
+				}
+				chain.Start(func() {})
+				So(chain.CaughtUp(), ShouldEqual, ok)
+				// The other miners go on in any case
+				resp := &FetchBlockResp{}
+				err = (&ChainRPCService{chain: chain}).FetchBlock(config.Server, &FetchBlockReq{Height: 1}, resp)
+				So(err, ShouldBeNil)
+				So(resp.NextTurn, ShouldEqual, 2)
+				So(chain.Stop(), ShouldBeNil)
+			}
+			check(true)
+			for _, lost := range []*types.QueryAsTx{last, w} {
+				So(blkDB.Delete(chain.writeKey(lost.Response.LogOffset), nil), ShouldBeNil)
+				check(false)
+			}
+			// All writes of a follower are missing until the leader makes its next block
+			config.Peers.Leader = ""
+			check(true)
 		})
 	})
 }
@@ -272,7 +676,7 @@ func TestCheckAndPushNewBlockMembers(t *testing.T) {
 	if height := c.rt.getHead().Height; height != 0 {
 		t.Errorf("unexpected height after a block that was refused: %d", height)
 	}
-	// The leader sends a write that failed there to the followers too
+	// The failed requests are not replayed
 	failed := newBlock(read)
 	failed.FailedReqs = []*types.Request{insert}
 	must(failed.PackAndSignBlock(pk))
@@ -410,6 +814,11 @@ func TestBillingFailedRequest(t *testing.T) {
 // It does not start them.
 func newTestChains(t *testing.T, databaseID proto.DatabaseID, num int) []*chainParams {
 	t.Helper()
+	return newTestChainsWithLeader(t, databaseID, num, 0)
+}
+
+func newTestChainsWithLeader(t *testing.T, databaseID proto.DatabaseID, num, leader int) []*chainParams {
+	t.Helper()
 	// Create genesis block
 	genesis, err := createRandomBlock(genesisHash, true)
 
@@ -453,6 +862,7 @@ func newTestChains(t *testing.T, databaseID proto.DatabaseID, num int) []*chainP
 
 	// Rip BP from peer list
 	peers.Servers = peers.Servers[:num]
+	peers.Leader = peers.Servers[leader]
 
 	// Create sql-chain instances
 	chains := make([]*chainParams, num)
@@ -648,13 +1058,11 @@ func TestMultiChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error occurred: %v", err)
 	}
-	for i, v := range chains {
-		cli, err := newRandomNode(v.chain, i == 0)
-		if err != nil {
-			t.Fatalf("error occurred: %v", err)
-		}
-		err = cli.sendQuery(req)
-		if err != nil {
+	if err = cli.sendQuery(req); err != nil {
+		t.Fatalf("error occurred: %v", err)
+	}
+	for _, v := range chains[1:] {
+		if _, _, err = v.chain.st.Query(req, false); err != nil {
 			t.Fatalf("error occurred: %v", err)
 		}
 	}
@@ -844,6 +1252,7 @@ func TestLateBlockAtTurnEnd(t *testing.T) {
 		v.rt.startService(v)
 		t.Cleanup(func() { _ = v.Stop() })
 	}
+	producer.settled.Store(true)
 	producer.caughtUp.Store(true)
 	producer.runCurrentTurn()
 	if !other.catchUp() || other.rt.getHead().Height != 0 {
@@ -864,9 +1273,8 @@ func TestLateBlockAtTurnEnd(t *testing.T) {
 // have begun, also if the last one begins while the peer waits for an answer.
 func TestStartAfterBlock(t *testing.T) {
 	const create = "CREATE TABLE IF NOT EXISTS t (v INT)"
-	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3, 2) // the producer has a write
 	starting, silent, producer := chains[0].chain, chains[1].chain, chains[2].chain
-	chains[0].config.Peers.Leader = chains[2].config.Server // the producer has a write
 	for i, v := range []*Chain{starting, silent, producer} {
 		stopClock(v, max(1, int32(i)))
 		t.Cleanup(func() { _ = v.Stop() })
@@ -874,7 +1282,7 @@ func TestStartAfterBlock(t *testing.T) {
 	// There was no block in turn 1, and the producer has made that of turn 2
 	silent.rt.startService(silent)
 	silent.rt.SetNextTurn(2)
-	silent.caughtUp.Store(true)
+	silent.settled.Store(true)
 	producer.rt.startService(producer)
 	query(t, producer, types.WriteQuery, create, "INSERT INTO t VALUES (1)")
 	if err := producer.produceBlock(producer.rt.now()); err != nil {
@@ -987,6 +1395,7 @@ func TestClockSetBack(t *testing.T) {
 	peer := newHeldPeer(t, chains[1].config.Server, route.SQLChainRPCName)
 	stopClock(c, 2)
 	c.rt.SetNextTurn(2)
+	c.caughtUp.Store(true)
 	query(t, c, types.ReadQuery, "SELECT 1")
 	go func() {
 		<-peer.called
@@ -1032,7 +1441,7 @@ func TestStopBeforeTurn(t *testing.T) {
 	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
 	c, settled := chains[0].chain, chains[1].chain
 	silent := newHeldPeer(t, chains[2].config.Server, route.SQLChainRPCName)
-	settled.caughtUp.Store(true)
+	settled.settled.Store(true)
 	settled.rt.SetNextTurn(5)
 	settled.rt.startService(settled)
 	t.Cleanup(func() { _ = settled.Stop() })
@@ -1055,9 +1464,8 @@ func TestStopBeforeTurn(t *testing.T) {
 // TestLostBlock checks that a peer that has lost its data runs the writes in its own blocks again, and
 // that the next producer does not go on without such a block meanwhile.
 func TestLostBlock(t *testing.T) {
-	chains := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3)
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 3, 1) // the producer has a write
 	other, producer, next := chains[0].chain, chains[1].chain, chains[2].chain
-	chains[0].config.Peers.Leader = chains[1].config.Server // the producer has a write
 	config := *chains[1].config
 	config.DataFile += "-empty"
 	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage
@@ -1096,6 +1504,46 @@ func TestLostBlock(t *testing.T) {
 	if rows != "[{[1]}]" {
 		t.Errorf("unexpected rows: %s", rows)
 	}
+}
+
+// TestStartInOwnTurn checks that a peer that has lost its last block, but not the writes in it, makes no
+// other block in the same turn.
+func TestStartInOwnTurn(t *testing.T) {
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2, 1) // the producer has a write
+	other, producer := chains[0].chain, chains[1].chain
+	config := *chains[1].config
+	config.DataFile += "-restarted"
+	restarted, err := NewChain(&config) // before there is a block, because the chains share their storage
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []*Chain{other, producer, restarted} {
+		stopClock(v, 1)
+	}
+	producer.rt.startService(producer)
+	query(t, producer, types.WriteQuery, "CREATE TABLE t (v INT)")
+	if err = producer.produceBlock(producer.rt.now()); err != nil {
+		t.Fatal(err)
+	}
+	other.Start(func() {})
+	t.Cleanup(func() { _ = other.Stop() })
+	waitFor(t, "the block", func() bool { return other.rt.getHead().Height == 1 })
+	_ = producer.Stop()
+
+	query(t, restarted, types.WriteQuery, "CREATE TABLE t (v INT)")
+	started := make(chan struct{})
+	restarted.Start(func() { close(started) })
+	t.Cleanup(func() { _ = restarted.Stop() })
+	<-started
+	if head := other.rt.getHead().Head; restarted.rt.getHead().Head != head {
+		t.Fatal("the chain has forked")
+	}
+	// It makes one in its next turn
+	query(t, restarted, types.WriteQuery, "INSERT INTO t VALUES (1)")
+	for _, v := range []*Chain{other, restarted} {
+		v.rt.updateTime(v.rt.now().Add(2 * time.Hour))
+	}
+	waitFor(t, "the next block", func() bool { return other.rt.getHead().Height == 3 })
 }
 
 // TestExpiredAfterStart checks that a chain that starts with the block of the present turn, so that it
@@ -1242,7 +1690,7 @@ func TestSettleTurn(t *testing.T) {
 			}
 			v.chain.rt.SetNextTurn(p.nextTurn)
 			v.chain.producing.Store(p.producing)
-			v.chain.caughtUp.Store(!p.starting)
+			v.chain.settled.Store(!p.starting)
 		}
 		c.rt.SetNextTurn(4)
 		c.rt.updateTime(c.rt.chainInitTime.Add(time.Duration(test.current)*period + time.Minute))

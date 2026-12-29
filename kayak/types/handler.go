@@ -21,5 +21,8 @@ type Handler interface {
 	EncodePayload(req interface{}) (data []byte, err error)
 	DecodePayload(data []byte) (req interface{}, err error)
 	Check(request interface{}) error
-	Commit(request interface{}, isLeader bool) (result interface{}, err error)
+	// Seq returns the offset of the next request. A request that fails does not change it.
+	Seq() uint64
+	// Commit executes a request at its offset. A node that lacks one before it executes it later.
+	Commit(request interface{}, offset uint64, isLeader bool) (result interface{}, err error)
 }

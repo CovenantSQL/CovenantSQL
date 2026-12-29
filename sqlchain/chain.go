@@ -19,9 +19,11 @@ package sqlchain
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"expvar"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -57,11 +59,15 @@ const (
 
 var (
 	metaBlockIndex = [4]byte{'B', 'L', 'C', 'K'}
+	metaWriteIndex = [4]byte{'W', 'R', 'T', 'E'}
 
 	leveldbConf = opt.Options{
 		Compression: opt.SnappyCompression,
+		// If the disk is full, such a transaction never gives back the lock that all writes need
+		DisableLargeBatchTransaction: true,
 	}
-	leveldbLock sync.Mutex
+	// leveldbLock is held to open blkDB, to write it (RLock), and to write it alone
+	leveldbLock sync.RWMutex
 	blkDB       *leveldb.DB
 
 	chainVars = expvar.NewMap(mwMinerChain)
@@ -77,7 +83,9 @@ type Chain struct {
 
 	// producing tells whether this node is making the block of its next turn right now
 	producing atomic.Bool
-	// caughtUp is set once this node has settled all turns that have begun
+	// settled is set once this node has settled all turns that have begun
+	settled atomic.Bool
+	// caughtUp is set once settled is and, on the leader, all of its writes are there and executed
 	caughtUp atomic.Bool
 	// billMutex is held while a billing is made
 	billMutex sync.Mutex
@@ -97,8 +105,14 @@ type Chain struct {
 	pk *asymmetric.PrivateKey
 	// addr is the AccountAddress generate from public key.
 	addr *proto.AccountAddress
-	// key prefix
+	// key prefixes of the blocks, and of the writes of this node that are in none
 	metaBlockIndex []byte
+	metaWriteIndex []byte
+
+	// isLeader tells whether this node is the one that accepts writes from clients
+	isLeader bool
+	// nextOffset is the offset of the first write that is in no block
+	nextOffset uint64
 
 	// Atomic counters for stats
 	cachedBlockCount int32
@@ -155,19 +169,11 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		err = fmt.Errorf("open data file of database %s: %w", c.DatabaseID, err)
 		return
 	}
-	st := x.NewState(c.Server, strg)
-	defer func() {
-		if err != nil {
-			_ = st.Close()
-			chain = nil
-		}
-	}()
 
 	// Create chain state
 	chain = &Chain{
 		bi:           newBlockIndex(),
 		ai:           newAckIndex(),
-		st:           st,
 		cl:           rpc.NewCaller(),
 		rt:           newRunTime(ctx, c),
 		responses:    make(chan *types.ResponseHeader),
@@ -180,9 +186,23 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 		pk:             pk,
 		addr:           &addr,
 		metaBlockIndex: utils.ConcatAll(metaKeyPrefix[:], metaBlockIndex[:]),
+		metaWriteIndex: utils.ConcatAll(metaKeyPrefix[:], metaWriteIndex[:]),
+		isLeader:       c.Peers.Leader == c.Server,
 
 		expVars: new(expvar.Map).Init(),
 	}
+	var keep func(*types.Request, *types.Response) (func() error, error)
+	if chain.isLeader {
+		keep = chain.keepWrite
+	}
+	st := x.NewState(c.Server, strg, keep)
+	chain.st = st
+	defer func() {
+		if err != nil {
+			_ = st.Close()
+			chain = nil
+		}
+	}()
 
 	chain.expVars.Set(mwMinerChainBlockCount, new(expvar.Int))
 	chain.expVars.Set(mwMinerChainBlockHeight, new(expvar.Int))
@@ -196,7 +216,6 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 
 	// Read blocks and rebuild memory index
 	var (
-		id           uint64
 		last, parent *blockNode
 		blockIter    = blkDB.NewIterator(util.BytesPrefix(chain.metaBlockIndex), nil)
 	)
@@ -234,9 +253,13 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 			}
 		}
 
-		// Update id
-		if nid, ok := block.CalcNextID(); ok && nid > id {
-			id = nid
+		chain.updateNextOffset(block)
+		// After a power failure, the state may lack the writes of the last blocks
+		if chain.nextOffset > strg.Seq() {
+			if err = st.ReplayBlock(block); err != nil {
+				err = fmt.Errorf("replay stored block %s: %w", block.BlockHash(), err)
+				return
+			}
 		}
 
 		// do not cache block in memory in reloading
@@ -247,6 +270,23 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	if err = blockIter.Error(); err != nil {
 		err = fmt.Errorf("accumulated error of iterator: %w", err)
 		return
+	}
+
+	// Execute the writes that a kill has kept from the state, or that it has lost in a power failure. If
+	// LevelDB has lost one of them as well, those after it wait until Kayak or a block brings it.
+	writes, err := chain.keptWrites(math.MaxUint64)
+	if err != nil {
+		return
+	}
+	for _, w := range writes {
+		offset := w.Response.LogOffset
+		if offset < st.Seq() {
+			continue
+		}
+		if _, err = st.WriteAt(w.Request, offset, false); err != nil {
+			err = fmt.Errorf("execute kept write %d: %w", offset, err)
+			return
+		}
 	}
 
 	// Initiate chain Genesis if block list is empty
@@ -264,7 +304,6 @@ func NewChainWithContext(ctx context.Context, c *Config) (chain *Chain, err erro
 	chain.rt.setHead(head)
 	chain.rt.SetNextTurn(head.Height + 1)
 	chain.ai.advance(chain.rt.getMinValidHeight())
-	chain.st.SetSeq(id)
 
 	// update metric
 	chain.updateMetrics()
@@ -282,6 +321,103 @@ func (c *Chain) genesis(b *types.Block) (err error) {
 		return
 	}
 	return c.pushBlock(b)
+}
+
+func (c *Chain) writeKey(offset uint64) []byte {
+	return binary.BigEndian.AppendUint64(bytes.Clone(c.metaWriteIndex), offset)
+}
+
+// keepWrite stores a write that this node has accepted from a client. It stays there until pushBlock
+// stores a block of this node that has it, or until drop removes it.
+func (c *Chain) keepWrite(req *types.Request, resp *types.Response) (drop func() error, err error) {
+	if err = c.completeResponse(resp); err != nil {
+		return
+	}
+	var enc *bytes.Buffer
+	if enc, err = utils.EncodeMsgPack(&types.QueryAsTx{Request: req, Response: &resp.Header}); err != nil {
+		return
+	}
+	key := c.writeKey(resp.Header.LogOffset)
+	drop = func() (err error) {
+		leveldbLock.Lock() // no chain may write between a failed Sync and SetReadOnly
+		defer leveldbLock.Unlock()
+		// Without Sync, a power failure could bring it back instead of the next write with this offset
+		if err = blkDB.Delete(key, &opt.WriteOptions{Sync: true}); err != nil {
+			// The journal may have the removal, but LevelDB gives its sequence number to the next write too,
+			// and then skips that one at the next start
+			err = errors.Join(err, blkDB.SetReadOnly())
+		}
+		return
+	}
+	err = store(&leveldb.Batch{}, key, enc.Bytes())
+	return
+}
+
+// store writes batch and value at key. LevelDB may need a new file after it has stored them. If it cannot
+// create that one, it returns an error, which must not count, because the next start finds what is stored.
+func store(batch *leveldb.Batch, key, value []byte) (err error) {
+	batch.Put(key, value)
+	leveldbLock.RLock()
+	defer leveldbLock.RUnlock()
+	if err = blkDB.Write(batch, nil); err != nil {
+		if stored, getErr := blkDB.Get(key, nil); getErr == nil && bytes.Equal(stored, value) {
+			log.WithError(err).Warning("stored, but the next write may fail")
+			err = nil
+		}
+	}
+	return
+}
+
+// keptWrites returns the kept writes below the offset end. Only those below the sequence of the state
+// are committed.
+func (c *Chain) keptWrites(end uint64) (writes []*types.QueryAsTx, err error) {
+	iter := blkDB.NewIterator(&util.Range{Start: c.metaWriteIndex, Limit: c.writeKey(end)}, nil)
+	defer iter.Release()
+	for iter.Next() {
+		w := &types.QueryAsTx{}
+		if err = utils.DecodeMsgPack(iter.Value(), w); err != nil {
+			return
+		}
+		writes = append(writes, w)
+	}
+	err = iter.Error()
+	return
+}
+
+// writesForBlock returns the writes that the next block of this node has. It fails if the node has executed
+// one that it no longer has, because LevelDB has lost it in a power failure, or if it lacks one before others.
+func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
+	if !c.isLeader {
+		return // it keeps none
+	}
+	next, seq, end := c.nextOffset, c.st.Seq(), c.st.End() // in this order, because writes go on
+	if writes, err = c.keptWrites(end); err != nil {
+		return
+	}
+	for _, w := range writes {
+		if w.Response.LogOffset == next {
+			next += uint64(len(w.Request.Payload.Queries))
+		}
+	}
+	switch {
+	case next < seq:
+		err = fmt.Errorf("the write at offset %d is lost and in no block, the next one gets %d. Stop the miner, "+
+			"move the storage.db3 files of the database away, but keep them, because they may have the only copy of "+
+			"the write, and start the miner again: it builds the database from the blocks and the Kayak logs. If it "+
+			"then logs a next offset below %d, the Kayak logs lack writes too. Followers that have those skip the new "+
+			"ones with their offsets, so their data differ from then on", next, end, end)
+	case next < end:
+		err = fmt.Errorf("the write at offset %d is lost, but this node has a later one. Another miner can still have "+
+			"it in a block that this node has made: start the miner again when it can reach all others. If none has "+
+			"the write, the database cannot go on", next)
+	}
+	return
+}
+
+func (c *Chain) updateNextOffset(b *types.Block) {
+	if next, ok := b.CalcNextID(); ok && next > c.nextOffset {
+		c.nextOffset = next
+	}
 }
 
 // pushBlock pushes the signed block header to extend the current main chain.
@@ -303,13 +439,21 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 		return
 	}
 
-	// Put block
-	err = blkDB.Put(blockKey, encBlock.Bytes(), nil)
-	if err != nil {
+	// Put block, which takes the place of the kept writes that it has
+	batch := &leveldb.Batch{}
+	if b.Producer() == c.rt.getServer() {
+		for _, q := range b.QueryTxs {
+			if q.Request.Header.QueryType == types.WriteQuery {
+				batch.Delete(c.writeKey(q.Response.LogOffset))
+			}
+		}
+	}
+	if err = store(batch, blockKey, encBlock.Bytes()); err != nil {
 		err = fmt.Errorf("put %s: %w", string(node.indexKey()), err)
 		return
 	}
 	atomic.AddInt32(&c.cachedBlockCount, 1)
+	c.updateNextOffset(b)
 	c.rt.setHead(head)
 	c.bi.addBlock(node)
 
@@ -361,8 +505,12 @@ func (c *Chain) pushBlock(b *types.Block) (err error) {
 
 // produceBlock prepares, signs and pushes the pending block, which the other peers fetch.
 func (c *Chain) produceBlock(now time.Time) (err error) {
-	frs, qts := c.st.CommitEx()
-	if len(frs) == 0 && len(qts) == 0 {
+	writes, err := c.writesForBlock()
+	if err != nil {
+		return
+	}
+	frs, reads := c.st.CommitEx()
+	if len(frs) == 0 && len(writes) == 0 && len(reads) == 0 {
 		c.logEntryWithHeadState().Debug("no query found in current period, skip block producing")
 		return
 	}
@@ -378,10 +526,10 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 			},
 		},
 		FailedReqs: frs,
-		QueryTxs:   make([]*types.QueryAsTx, len(qts)),
+		QueryTxs:   append(make([]*types.QueryAsTx, 0, len(writes)+len(reads)), writes...),
 		Acks:       c.ai.acks(c.rt.getHeightFromTime(now)),
 	}
-	for i, v := range qts {
+	for _, v := range reads {
 		// TODO(leventeliu): maybe block waiting at a ready channel instead?
 		for !v.Ready() {
 			time.Sleep(c.rt.period / 10)
@@ -390,11 +538,11 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 				return
 			}
 		}
-		block.QueryTxs[i] = &types.QueryAsTx{
+		block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{
 			// TODO(leventeliu): add acks for billing.
 			Request:  v.Req,
 			Response: &v.Resp.Header,
-		}
+		})
 	}
 	// Sign block
 	if err = block.PackAndSignBlock(c.pk); err != nil {
@@ -490,7 +638,9 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 // has not begun, because the time that it reads becomes the time of the block.
 func (c *Chain) runCurrentTurn() {
 	h := c.rt.getNextTurn()
-	isMyTurn := c.rt.isMyTurn()
+	// In the turn in which it starts, this node may have made a block before and lost it with its data.
+	// Another one would fork the chain, and the peers give back the first.
+	isMyTurn := c.rt.isMyTurn() && c.CaughtUp()
 	// Before looking at the clock: a peer that sees this node idle when the turn is over passes it
 	c.producing.Store(isMyTurn)
 	now, d := c.rt.nextTick()
@@ -560,7 +710,23 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 	for ctx.Err() == nil {
 		d := c.rt.tick / 10 // before asking again
 		if c.catchUp() {
-			caughtUp()
+			c.settled.Store(true)
+			if !c.CaughtUp() {
+				var err error
+				if c.isLeader { // a follower tries again with the next write
+					err = c.st.RunEarly()
+				}
+				if err == nil {
+					_, err = c.writesForBlock()
+				}
+				if err != nil {
+					c.logEntry().WithError(err).Error("cannot serve this database")
+				} else {
+					c.caughtUp.Store(true)
+					c.logEntry().WithField("next_offset", c.st.Seq()).Info("caught up")
+					caughtUp()
+				}
+			}
 			_, d = c.rt.nextTick()
 		}
 		time.Sleep(d)
@@ -611,16 +777,16 @@ func (c *Chain) bill(h int32) {
 }
 
 // Start starts the main process of the sql-chain. It calls caughtUp once all turns that have begun are
-// settled, and waits a tick at most for that, because a peer may not answer.
+// settled and, on the leader, all of its writes are there and executed. It waits a tick at most for that,
+// because a peer may not answer.
 func (c *Chain) Start(caughtUp func()) {
 	c.rt.startService(c)
 	done := make(chan struct{})
 	c.rt.goFunc(func(ctx context.Context) {
-		c.mainCycle(ctx, sync.OnceFunc(func() {
-			c.caughtUp.Store(true)
+		c.mainCycle(ctx, func() {
 			caughtUp()
 			close(done)
-		}))
+		})
 	})
 	select {
 	case <-done:
@@ -629,7 +795,8 @@ func (c *Chain) Start(caughtUp func()) {
 	c.logEntryWithHeadState().Info("started successfully")
 }
 
-// CaughtUp tells whether the turns that had begun when the sql-chain started are settled.
+// CaughtUp tells whether the turns that had begun when the sql-chain started are settled and, on the
+// leader, all of its writes are there and executed.
 func (c *Chain) CaughtUp() bool {
 	return c.caughtUp.Load()
 }
@@ -767,8 +934,8 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 		return
 	}
 
-	// Only the leader takes writes from clients and puts them in its blocks. A follower can have some among
-	// its failed requests, which are not replayed.
+	// Only the leader takes writes from clients and puts them in its blocks. The failed requests do not
+	// matter here, because they are not replayed.
 	if block.Producer() != peers.Leader && slices.ContainsFunc(block.QueryTxs, func(q *types.QueryAsTx) bool {
 		return q.Request.Header.QueryType != types.ReadQuery
 	}) {
@@ -835,13 +1002,34 @@ func (c *Chain) Query(
 	if tracker, resp, err = c.st.QueryWithContext(req.GetContext(), req, isLeader); err != nil {
 		return
 	}
-	resp.Header.ResponseAccount = *c.addr
-	if err = resp.BuildHash(); err != nil {
-		err = fmt.Errorf("failed to build response hash: %w", err)
+	if tracker == nil { // a write, whose response keepWrite has completed
+		return
+	}
+	if err = c.completeResponse(resp); err != nil {
 		return
 	}
 	// Block producing must not depend on the caller receiving or indexing the response.
 	tracker.UpdateResp(resp)
+	return
+}
+
+// Seq returns the offset of the next write.
+func (c *Chain) Seq() uint64 {
+	return c.st.Seq()
+}
+
+// WriteAt executes a write that has its offset from the leader, or keeps it until this node has the
+// writes before it. It cannot be canceled.
+func (c *Chain) WriteAt(req *types.Request, offset uint64, isLeader bool) (resp *types.Response, err error) {
+	c.expVars.Get(mwMinerChainRequestsCount).(mw.Metric).Add(1)
+	return c.st.WriteAt(req, offset, isLeader)
+}
+
+func (c *Chain) completeResponse(resp *types.Response) (err error) {
+	resp.Header.ResponseAccount = *c.addr
+	if err = resp.BuildHash(); err != nil {
+		err = fmt.Errorf("failed to build response hash: %w", err)
+	}
 	return
 }
 

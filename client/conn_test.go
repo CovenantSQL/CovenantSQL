@@ -40,7 +40,7 @@ func TestConn(t *testing.T) {
 		defer stopTestService()
 
 		var db *sql.DB
-		db, err = sql.Open("covenantsql", "covenantsql://db?update_interval=400ms")
+		db, err = sql.Open("covenantsql", testDSN+"?update_interval=400ms")
 		So(db, ShouldNotBeNil)
 		So(err, ShouldBeNil)
 
@@ -177,7 +177,7 @@ func TestTransaction(t *testing.T) {
 		defer stopTestService()
 
 		var db *sql.DB
-		db, err = sql.Open("covenantsql", "covenantsql://db")
+		db, err = sql.Open("covenantsql", testDSN)
 		So(db, ShouldNotBeNil)
 		So(err, ShouldBeNil)
 

@@ -35,7 +35,7 @@ func TestStmt(t *testing.T) {
 		defer stopTestService()
 
 		var db *sql.DB
-		db, err = sql.Open("covenantsql", "covenantsql://db")
+		db, err = sql.Open("covenantsql", testDSN)
 		So(db, ShouldNotBeNil)
 		So(err, ShouldBeNil)
 

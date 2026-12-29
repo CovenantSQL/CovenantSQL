@@ -44,6 +44,10 @@ const (
 	PubKeyStorePath = "./public.keystore"
 )
 
+// testDSN is the DSN of the database that startTestService creates. It is another one each time,
+// because all chains share a LevelDB that outlives a test.
+var testDSN string
+
 var (
 	rootHash                      = hash.Hash{}
 	stubNextNonce pi.AccountNonce = 1
@@ -134,7 +138,8 @@ func startTestService() (stopTestService func(), tempDir string, err error) {
 	var peers *proto.Peers
 	var block *types.Block
 
-	dbID := proto.DatabaseID("db")
+	dbID := proto.DatabaseID(hash.THashH([]byte(rootDir)).String())
+	testDSN = "covenantsql://" + string(dbID)
 
 	// create sqlchain block
 	block, err = types.CreateRandomBlock(rootHash, true)

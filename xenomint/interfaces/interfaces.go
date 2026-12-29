@@ -21,9 +21,11 @@ import (
 )
 
 // Storage is the interface implemented by an object that returns standard *sql.DB as Reader or
-// Writer and can be closed by Close.
+// Writer and can be closed by Close. Seq returns the sequence that was stored in it when it was
+// opened.
 type Storage interface {
 	Reader() *sql.DB
 	Writer() *sql.DB
+	Seq() uint64
 	Close() error
 }

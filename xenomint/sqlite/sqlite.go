@@ -18,6 +18,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 
@@ -44,16 +45,19 @@ var deniedFuncs = map[string]bool{
 	"fts3_tokenizer": true, "fts5_source_id": true, "sqlcipher_export": true,
 }
 
-// allowedPragmas are the only PRAGMAs allowed once the authorizer is installed: the table_info
-// that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may report the
-// build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite compiles
-// them, even under EXPLAIN.
+// allowedPragmas are, with seqPragmas, the only PRAGMAs allowed once the authorizer is installed:
+// the table_info that SHOW is rewritten to. The DSN PRAGMAs run before that. Any other PRAGMA may
+// report the build or the host, and some, like rekey and case_sensitive_like, act as soon as SQLite
+// compiles them, even under EXPLAIN.
 var allowedPragmas = map[string]bool{"table_info": true}
+
+// seqPragmas may be set but not read, because clients can read a PRAGMA as a table.
+var seqPragmas = map[string]bool{"user_version": true, "application_id": true}
 
 func authorize(op int, arg1, arg2, db string) int {
 	switch {
 	case op == sqlite3.SQLITE_FUNCTION && deniedFuncs[strings.ToLower(arg2)],
-		op == sqlite3.SQLITE_PRAGMA && !allowedPragmas[strings.ToLower(arg1)],
+		op == sqlite3.SQLITE_PRAGMA && !allowedPragmas[strings.ToLower(arg1)] && !(seqPragmas[arg1] && arg2 != ""),
 		// A query may only use its own database file. VACUUM attaches the database it writes.
 		op == sqlite3.SQLITE_ATTACH,
 		// Temporary objects last until the connection closes, which differs per miner. Creating
@@ -109,6 +113,7 @@ type SQLite3 struct {
 	filename string
 	reader   *sql.DB
 	writer   *sql.DB
+	seq      uint64
 }
 
 // NewSqlite returns a new SQLite3 instance attached to filename.
@@ -141,7 +146,47 @@ func NewSqlite(filename string) (s *SQLite3, err error) {
 		_ = instance.Close()
 		return
 	}
+	if instance.seq, err = readSeq(dsn.Format()); err != nil {
+		_ = instance.Close()
+		return
+	}
 	s = instance
+	return
+}
+
+// readSeq reads the sequence with a connection that has no authorizer. A new file has the sequence 0.
+func readSeq(dsn string) (seq uint64, err error) {
+	var (
+		db        *sql.DB
+		low, high int32
+	)
+	if db, err = sql.Open("sqlite3", dsn); err != nil {
+		return
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+	if err = db.QueryRow("PRAGMA user_version").Scan(&low); err != nil {
+		return
+	}
+	if err = db.QueryRow("PRAGMA application_id").Scan(&high); err != nil {
+		return
+	}
+	return uint64(uint32(high))<<32 | uint64(uint32(low)), nil
+}
+
+// StoreSeq changes the sequence from last to seq as a part of tx. It is in the header of the database
+// file, where clients cannot see it, unlike a table: its low half is the user_version, its high half
+// the application_id.
+func StoreSeq(tx *sql.Tx, last, seq uint64) (err error) {
+	if seq>>32 != last>>32 {
+		if _, err = tx.Exec(fmt.Sprintf("PRAGMA application_id = %d", int32(seq>>32))); err != nil {
+			return
+		}
+	}
+	if seq != last {
+		_, err = tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", int32(seq)))
+	}
 	return
 }
 
@@ -153,6 +198,11 @@ func (s *SQLite3) Reader() *sql.DB {
 // Writer implements Writer method of the xenomint/interfaces.Storage interface.
 func (s *SQLite3) Writer() *sql.DB {
 	return s.writer
+}
+
+// Seq implements Seq method of the xenomint/interfaces.Storage interface.
+func (s *SQLite3) Seq() uint64 {
+	return s.seq
 }
 
 // Close implements Close method of the xenomint/interfaces.Storage interface.

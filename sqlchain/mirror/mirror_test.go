@@ -263,7 +263,7 @@ func TestSaveBlock(t *testing.T) {
 		So(err, ShouldBeNil)
 		strg, err := xs.NewSqlite(FJ(t.TempDir(), "db"))
 		So(err, ShouldBeNil)
-		s := &Service{dbID: "db", st: x.NewState("", strg)}
+		s := &Service{dbID: "db", st: x.NewState("", strg, nil)}
 		Reset(func() { So(s.st.Close(), ShouldBeNil) })
 
 		request := func(qt types.QueryType, dbID proto.DatabaseID, pattern string) *types.Request {
@@ -274,9 +274,9 @@ func TestSaveBlock(t *testing.T) {
 			So(req.Sign(key), ShouldBeNil)
 			return req
 		}
-		newBlock := func(write *types.Request) *types.Block {
+		newBlock := func(write *types.Request, offset uint64) *types.Block {
 			resp := &types.SignedResponseHeader{ResponseHeader: types.ResponseHeader{
-				Request: write.Header.RequestHeader, RequestHash: write.Header.Hash(),
+				Request: write.Header.RequestHeader, RequestHash: write.Header.Hash(), LogOffset: offset,
 			}}
 			So(resp.BuildHash(), ShouldBeNil)
 			b := &types.Block{QueryTxs: []*types.QueryAsTx{{Request: write, Response: resp}}}
@@ -289,8 +289,8 @@ func TestSaveBlock(t *testing.T) {
 			return resp.Payload.Rows
 		}
 
-		valid := newBlock(request(types.WriteQuery, "db", "CREATE TABLE a (v INT)"))
-		exchanged := newBlock(request(types.WriteQuery, "db", "CREATE TABLE b (v INT)"))
+		valid := newBlock(request(types.WriteQuery, "db", "CREATE TABLE a (v INT)"), 0)
+		exchanged := newBlock(request(types.WriteQuery, "db", "CREATE TABLE b (v INT)"), 0)
 		exchanged.QueryTxs = valid.QueryTxs
 		unsigned := request(types.WriteQuery, "db", "CREATE TABLE c (v INT)")
 		unsigned.Header.Signature = nil
@@ -300,9 +300,9 @@ func TestSaveBlock(t *testing.T) {
 			err   error
 		}{
 			"the valid members of another block": {exchanged, types.ErrMerkleRootVerification},
-			"an unsigned write":                  {newBlock(unsigned), verifier.ErrSignatureNotMatch},
+			"an unsigned write":                  {newBlock(unsigned, 0), verifier.ErrSignatureNotMatch},
 			"a write for another database": {
-				newBlock(request(types.WriteQuery, "other", "CREATE TABLE d (v INT)")), types.ErrDatabaseNotMatch,
+				newBlock(request(types.WriteQuery, "other", "CREATE TABLE d (v INT)"), 0), types.ErrDatabaseNotMatch,
 			},
 		} {
 			Convey("It should not replay a block with "+name, func() {
@@ -316,6 +316,25 @@ func TestSaveBlock(t *testing.T) {
 			So(s.saveBlock(0, &types.Block{}), ShouldBeNil)
 			So(s.saveBlock(1, valid), ShouldBeNil)
 			So(tables(), ShouldResemble, []types.ResponseRow{{Values: []interface{}{"a"}}})
+		})
+
+		Convey("It should go on after a restart, also with a block that it has replayed already", func() {
+			old := conf.GConf
+			conf.GConf = &conf.Config{WorkingRoot: t.TempDir()}
+			defer func() { conf.GConf = old }()
+			insert := newBlock(request(types.WriteQuery, "db", "INSERT INTO a VALUES (1)"), 1)
+			for i, block := range []*types.Block{valid, insert, insert} {
+				server, err := createServer("127.0.0.1:0")
+				So(err, ShouldBeNil)
+				mirror, err := NewService("db", server)
+				So(err, ShouldBeNil)
+				So(mirror.saveBlock(int32(i+1), block), ShouldBeNil)
+				_, resp, err := mirror.st.Query(request(types.ReadQuery, "db", "SELECT v FROM a"), false)
+				So(err, ShouldBeNil)
+				So(resp.Payload.Rows, ShouldHaveLength, min(i, 1))
+				So(mirror.st.Close(), ShouldBeNil)
+				server.Stop()
+			}
 		})
 	})
 }

@@ -23,6 +23,8 @@ import (
 var (
 	// ErrMissingParent indicates the parent of the current query attempt is missing.
 	ErrMissingParent = errors.New("query missing parent")
+	// ErrInvalidOffset indicates that the leader has executed another write at the offset.
+	ErrInvalidOffset = errors.New("invalid offset")
 	// ErrInvalidRequest indicates the query is invalid.
 	ErrInvalidRequest = errors.New("invalid request")
 	// ErrMuxServiceNotFound indicates that the multiplexing service endpoint is not found.

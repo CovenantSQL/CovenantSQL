@@ -1731,10 +1731,10 @@ func TestSameOnEveryMiner(t *testing.T) {
 			So(leader.Close(), ShouldBeNil)
 			So(replica.Close(), ShouldBeNil)
 
-			// content returns all rows that a query could read: those of sqlite_master, which has the root
-			// pages, and of all tables, also of those behind a full-text table. The files themselves can differ
-			// in unused bytes: a page that SQLite uses again keeps the old ones if the same transaction has freed
-			// it, and is cleared otherwise.
+			// content returns the rows of sqlite_master, which has the root pages, and of all tables that have
+			// pages, also of those behind a full-text table. The files themselves can differ in unused bytes: a
+			// page that SQLite uses again keeps the old ones if the same transaction has freed it, and is cleared
+			// otherwise.
 			content := func(name string) map[string][][]interface{} {
 				db, err := sql.Open("sqlite3", path.Join(dir, name))
 				So(err, ShouldBeNil)

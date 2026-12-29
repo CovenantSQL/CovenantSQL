@@ -26,11 +26,13 @@ import (
 	"math/rand"
 	"os"
 	"path"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	. "github.com/smartystreets/goconvey/convey"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -1218,6 +1220,26 @@ func query(t *testing.T, c *Chain, qt types.QueryType, patterns ...string) *type
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// TestReadRowsAreFreed checks that the rows of a read do not stay in memory until there is a block or an
+// ack.
+func TestReadRowsAreFreed(t *testing.T) {
+	c := newTestChains(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 1)[0].chain
+	t.Cleanup(func() { _ = c.Stop() })
+	resp := query(t, c, types.ReadQuery, "SELECT 1")
+	if err := c.AddResponse(&resp.Header); err != nil {
+		t.Fatal(err)
+	}
+	freed := weak.Make(resp)
+	resp = nil
+	goruntime.GC()
+	if freed.Value() != nil {
+		t.Error("the response is still in memory")
+	}
+	if _, reads := c.st.CommitEx(); len(reads) != 1 || !reads[0].Ready() {
+		t.Errorf("unexpected reads for the next block: %v", reads)
+	}
 }
 
 // TestLateBlock checks that a peer takes the block of a producer that has told it before, in the same

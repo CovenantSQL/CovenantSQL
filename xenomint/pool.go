@@ -28,14 +28,16 @@ import (
 type QueryTracker struct {
 	sync.RWMutex
 	Req  *types.Request
-	Resp *types.Response
+	Resp *types.SignedResponseHeader
 }
 
-// UpdateResp updates response of the QueryTracker within locking scope.
+// UpdateResp updates response of the QueryTracker within locking scope. It copies the header, because a
+// pointer to it would keep the rows in memory until there is a block.
 func (q *QueryTracker) UpdateResp(resp *types.Response) {
+	header := resp.Header
 	q.Lock()
 	defer q.Unlock()
-	q.Resp = resp
+	q.Resp = &header
 }
 
 // Ready reports whether the query is ready for block producing. It is assumed that all objects

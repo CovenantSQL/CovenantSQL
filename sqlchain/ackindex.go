@@ -51,7 +51,8 @@ func (i *multiAckIndex) addResponse(resp *types.SignedResponseHeader) (err error
 		}
 		return
 	}
-	i.respIndex[key] = resp
+	header := *resp // a pointer into the response would keep its rows in memory
+	i.respIndex[key] = &header
 	return
 }
 

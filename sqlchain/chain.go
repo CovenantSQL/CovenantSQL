@@ -541,7 +541,7 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 		block.QueryTxs = append(block.QueryTxs, &types.QueryAsTx{
 			// TODO(leventeliu): add acks for billing.
 			Request:  v.Req,
-			Response: &v.Resp.Header,
+			Response: v.Resp,
 		})
 	}
 	// Sign block

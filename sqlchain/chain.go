@@ -85,7 +85,7 @@ type Chain struct {
 	producing atomic.Bool
 	// settled is set once this node has settled all turns that have begun
 	settled atomic.Bool
-	// caughtUp is set once settled is, unless this node is the leader and has lost a write
+	// caughtUp is set once settled is and, on the leader, all of its writes are there and executed
 	caughtUp atomic.Bool
 	// billMutex is held while a billing is made
 	billMutex sync.Mutex
@@ -777,8 +777,8 @@ func (c *Chain) bill(h int32) {
 }
 
 // Start starts the main process of the sql-chain. It calls caughtUp once all turns that have begun are
-// settled and, on the leader, no write is lost. It waits a tick at most for that, because a peer may not
-// answer.
+// settled and, on the leader, all of its writes are there and executed. It waits a tick at most for that,
+// because a peer may not answer.
 func (c *Chain) Start(caughtUp func()) {
 	c.rt.startService(c)
 	done := make(chan struct{})
@@ -796,7 +796,7 @@ func (c *Chain) Start(caughtUp func()) {
 }
 
 // CaughtUp tells whether the turns that had begun when the sql-chain started are settled and, on the
-// leader, no write is lost.
+// leader, all of its writes are there and executed.
 func (c *Chain) CaughtUp() bool {
 	return c.caughtUp.Load()
 }

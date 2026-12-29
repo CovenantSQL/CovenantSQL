@@ -989,7 +989,6 @@ func (c *Chain) UpdatePeers(peers *proto.Peers) error {
 }
 
 // Query queries req from local chain state and publishes the response for pooled queries.
-// The returned response must not be modified after publication.
 func (c *Chain) Query(
 	req *types.Request, isLeader bool) (resp *types.Response, err error,
 ) {

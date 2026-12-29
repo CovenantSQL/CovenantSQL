@@ -32,7 +32,7 @@ type QueryTracker struct {
 }
 
 // UpdateResp updates response of the QueryTracker within locking scope. It copies the header, because a
-// pointer to it would keep the rows in memory until there is a block.
+// pointer to it would keep the rows in memory as long as the block that has it.
 func (q *QueryTracker) UpdateResp(resp *types.Response) {
 	header := resp.Header
 	q.Lock()

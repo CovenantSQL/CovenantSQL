@@ -1506,6 +1506,81 @@ func TestLostBlock(t *testing.T) {
 	}
 }
 
+// TestBlockNotAdded checks that a peer that fails to add a valid block asks for it again and does not go
+// on without it, also if the turn of the block is over.
+func TestBlockNotAdded(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// All chains of a process share the database, so set that of the other tests aside
+	blk, disk := blkDB, storage.NewMemStorage()
+	open := func() {
+		var err error
+		blkDB, err = leveldb.Open(disk, &leveldbConf)
+		must(err)
+	}
+	open()
+	t.Cleanup(func() {
+		_ = blkDB.Close()
+		blkDB = blk
+	})
+	chains := newTestChainsWithLeader(t, proto.DatabaseID(hash.THashH([]byte(t.Name())).String()), 2, 1) // the producer has writes
+	c, producer := chains[0].chain, chains[1].chain
+	stopClock(producer, 1)
+	producer.rt.startService(producer)
+	t.Cleanup(func() { _ = producer.Stop() })
+	query(t, producer, types.WriteQuery, "CREATE TABLE t (v INT)", "INSERT INTO t VALUES (1)")
+	must(producer.produceBlock(producer.rt.now()))
+	stopClock(c, 2)
+	c.rt.SetNextTurn(2)
+	t.Cleanup(func() { _ = c.Stop() })
+	block, err := producer.FetchBlock(1)
+	must(err)
+
+	// A call to the producer would bring its key back
+	node, err := kms.GetNodeInfo(block.Producer())
+	must(err)
+	must(kms.DelNode(node.ID))
+	if err = c.CheckAndPushNewBlock(block); !errors.Is(err, ErrBlockNotAdded) {
+		t.Errorf("unexpected error without the key of the producer: %v", err)
+	}
+	must(kms.SetNode(node))
+
+	db, err := sql.Open("sqlite3", chains[0].config.DataFile)
+	must(err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec("CREATE TABLE t (v INT)")
+	must(err)
+	if settled, err := c.settleTurn(); settled || !errors.Is(err, ErrBlockNotAdded) || c.rt.getNextTurn() != 2 {
+		t.Errorf("the writes fail: settled = %v, err = %v, next turn = %d", settled, err, c.rt.getNextTurn())
+	}
+	_, err = db.Exec("DROP TABLE t")
+	must(err)
+
+	// Both nodes store the block under this key
+	key := utils.ConcatAll(producer.metaBlockIndex, producer.rt.getHead().node.indexKey())
+	stored, err := blkDB.Get(key, nil)
+	must(err)
+	must(blkDB.Delete(key, nil))
+	must(blkDB.SetReadOnly())
+	if err = c.CheckAndPushNewBlock(block); !errors.Is(err, ErrBlockNotAdded) || c.rt.getHead().Height != 0 {
+		t.Errorf("the block cannot be stored: err = %v, head = %d", err, c.rt.getHead().Height)
+	}
+	must(blkDB.Close())
+	open()
+	must(blkDB.Put(key, stored, nil))
+
+	if settled, err := c.settleTurn(); !settled || err != nil || c.rt.getHead().Height != 1 {
+		t.Errorf("settled = %v, err = %v, head = %d", settled, err, c.rt.getHead().Height)
+	}
+	if rows := fmt.Sprint(query(t, c, types.ReadQuery, "SELECT v FROM t").Payload.Rows); rows != "[{[1]}]" {
+		t.Errorf("unexpected rows: %s", rows)
+	}
+}
+
 // TestStartInOwnTurn checks that a peer that has lost its last block, but not the writes in it, makes no
 // other block in the same turn.
 func TestStartInOwnTurn(t *testing.T) {

@@ -26,6 +26,9 @@ var (
 	// ErrInvalidBlock indicates an invalid block which does not extend the best chain while
 	// pushing new blocks.
 	ErrInvalidBlock = errors.New("invalid block")
+	// ErrBlockNotAdded indicates that this node failed to check, execute or store a block that may be
+	// valid.
+	ErrBlockNotAdded = errors.New("could not add block")
 	// ErrMultipleAckOfSeqNo indicates that multiple acknowledgements for a same sequence number is
 	// detected.
 	ErrMultipleAckOfSeqNo = errors.New("multiple acknowledgements of same sequence number")

@@ -555,13 +555,14 @@ func (c *Chain) produceBlock(now time.Time) (err error) {
 // is none, or if this node refuses the block and all other peers have answered or one of them has
 // settled it. A refusal only counts once the turn is over, unless this node is the producer. The next
 // turn must not start before: its block would not extend a block that is only late, and the chain would
-// fork.
+// fork. For the same reason, a block that this node failed to add is not refused, but fetched again.
 //
 // "None" is final only once the turn is over, so catchUp asks again before it runs the next turn. This
 // does not rely on a producer that has said so to make no block in the rest of its turn.
 //
 // The answer of the producer is enough. The others are asked if it cannot say, or if it is this node.
-// An error tells that a peer did not answer, also if another one could settle the turn.
+// An error tells that a peer did not answer, also if another one could settle the turn, or that this
+// node failed to add the block.
 func (c *Chain) settleTurn() (settled bool, err error) {
 	var (
 		next    = c.rt.getNextTurn()
@@ -600,6 +601,9 @@ func (c *Chain) settleTurn() (settled bool, err error) {
 			cerr := c.CheckAndPushNewBlock(resp.Block)
 			if cerr == nil {
 				return true, err
+			}
+			if errors.Is(cerr, ErrBlockNotAdded) {
+				return false, cerr
 			}
 			le.WithError(cerr).Error("failed to check and push new block")
 			// This node goes on without the block if the other peers allow it
@@ -691,7 +695,7 @@ func (c *Chain) catchUp() bool {
 		_, d := c.rt.nextTick() // before asking, so that the answer is final if the next turn has begun
 		settled, err := c.settleTurn()
 		if err != nil {
-			c.logEntry().WithError(err).Error("failed to ask a peer about the last turn")
+			c.logEntry().WithError(err).Error("error while settling the last turn")
 		}
 		if !settled || c.rt.ctx.Err() != nil {
 			return false
@@ -867,7 +871,8 @@ func (c *Chain) fetchBlockByIndexKey(indexKey []byte) (b *types.Block, err error
 	return
 }
 
-// CheckAndPushNewBlock implements ChainRPCServer.CheckAndPushNewBlock.
+// CheckAndPushNewBlock checks a block of another peer, executes its writes and adds it to the chain. It
+// returns an ErrBlockNotAdded if this node does not refuse the block, but failed to add it.
 func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	height := c.rt.getHeightFromTime(block.Timestamp())
 	head := c.rt.getHead()
@@ -926,7 +931,7 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	var producer *proto.Node
 	if producer, err = kms.GetNodeInfo(block.Producer()); err != nil {
 		le.WithError(err).Error("failed to get the nonce of the block producer")
-		return
+		return fmt.Errorf("%w: %w", ErrBlockNotAdded, err)
 	}
 	if !kms.IsIDPubNonceValid(block.SignedHeader.Producer.ToRawNodeID(), &producer.Nonce, signee) {
 		err = ErrInvalidProducer
@@ -955,13 +960,16 @@ func (c *Chain) CheckAndPushNewBlock(block *types.Block) (err error) {
 	// 	...
 	// }
 
-	// Replicate local state from the new block
+	// Replicate local state from the new block. If that fails, the block can be at fault as well as this
+	// node, but its producer has signed it, so the other peers may have it.
 	if err = c.st.ReplayBlock(block); err != nil {
 		le.WithError(err).Error("failed to replay new block")
-		return
+		return fmt.Errorf("%w: %w", ErrBlockNotAdded, err)
 	}
-
-	return c.pushBlock(block)
+	if err = c.pushBlock(block); err != nil {
+		return fmt.Errorf("%w: %w", ErrBlockNotAdded, err)
+	}
+	return
 }
 
 // VerifyAndPushAckedQuery verifies a acknowledged and signed query, and pushed it if valid.

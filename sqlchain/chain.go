@@ -403,8 +403,9 @@ func (c *Chain) writesForBlock() (writes []*types.QueryAsTx, err error) {
 	case next < seq:
 		err = fmt.Errorf("the write at offset %d is lost and in no block, the next one gets %d. Stop the miner, "+
 			"move the storage.db3 files of the database away, but keep them, because they may have the only copy of "+
-			"the write, and start the miner again: it builds the database from the blocks and the Kayak logs",
-			next, end)
+			"the write, and start the miner again: it builds the database from the blocks and the Kayak logs. If it "+
+			"then logs a next offset below %d, the Kayak logs lack writes too. Followers that have those skip the new "+
+			"ones with their offsets, so their data differ from then on", next, end, end)
 	case next < end:
 		err = fmt.Errorf("the write at offset %d is lost, but this node has a later one. Another miner can still have "+
 			"it in a block that this node has made: start the miner again when it can reach all others. If none has "+
@@ -722,6 +723,7 @@ func (c *Chain) mainCycle(ctx context.Context, caughtUp func()) {
 					c.logEntry().WithError(err).Error("cannot serve this database")
 				} else {
 					c.caughtUp.Store(true)
+					c.logEntry().WithField("next_offset", c.st.Seq()).Info("caught up")
 					caughtUp()
 				}
 			}

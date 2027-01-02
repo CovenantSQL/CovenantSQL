@@ -551,7 +551,9 @@ func TestChain(t *testing.T) {
 				So(rows.Err(), ShouldBeNil)
 				for _, n := range chain.headBranch.head.fetchNodeList(1) {
 					expected = append(expected, n.hash.String())
-					for _, tx := range n.load().Transactions {
+					block, _, err := chain.fetchBlockByCount(n.count)
+					So(err, ShouldBeNil)
+					for _, tx := range block.Transactions {
 						expected = append(expected, n.hash.String()+tx.Hash().String())
 					}
 				}

@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
@@ -493,8 +494,7 @@ func loadBlocks(
 		rows *sql.Rows
 
 		index      = make(map[hash.Hash]*blockNode)
-		headsIndex = make(map[hash.Hash]*blockNode)
-		nodes      []*blockNode
+		headsIndex = make(map[hash.Hash]uint32) // To the rowid
 
 		// Scan buffer
 		id           uint32
@@ -544,8 +544,7 @@ func loadBlocks(
 			}
 			bn = newNonCacheBlockNode(0, dec, nil)
 			index[bh] = bn
-			headsIndex[bh] = bn
-			nodes = append(nodes, bn)
+			headsIndex[bh] = id
 			log.WithFields(log.Fields{
 				"rowid":  id,
 				"height": height,
@@ -564,8 +563,7 @@ func loadBlocks(
 		if _, ok = headsIndex[ph]; ok {
 			delete(headsIndex, ph)
 		}
-		headsIndex[bh] = bn
-		nodes = append(nodes, bn)
+		headsIndex[bh] = id
 	}
 	if err = rows.Err(); err != nil {
 		return
@@ -576,13 +574,14 @@ func loadBlocks(
 		return
 	}
 
+	for k := range headsIndex {
+		heads = append(heads, index[k])
+	}
 	// Of the longest branches, the head branch is the one that was stored first. Keep the order,
 	// so that it is still the head branch after a restart.
-	for _, v := range nodes {
-		if _, ok = headsIndex[v.hash]; ok {
-			heads = append(heads, v)
-		}
-	}
+	sort.Slice(heads, func(i, j int) bool {
+		return headsIndex[heads[i].hash] < headsIndex[heads[j].hash]
+	})
 
 	return
 }

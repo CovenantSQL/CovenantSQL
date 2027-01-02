@@ -25,18 +25,6 @@ func NewServer() *Server {
 	return NewServerWithServeFunc(ServeDirect)
 }
 
-// NewServerWithService returns a new Server and registers the Server.ServiceMap.
-func NewServerWithService(serviceMap ServiceMap) (server *Server, err error) {
-	server = NewServer()
-	for k, v := range serviceMap {
-		err = server.RegisterService(k, v)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return server, nil
-}
-
 // WithAcceptConnFunc resets the AcceptConn function of server.
 func (s *Server) WithAcceptConnFunc(f AcceptConn) *Server {
 	s.acceptConn = f
@@ -49,11 +37,6 @@ type PCaller interface {
 	Close()
 	Target() string
 	New() PCaller // returns new instance of current caller
-}
-
-// NewCaller returns a new RPCCaller.
-func NewCaller() *Caller {
-	return NewCallerWithPool(defaultPool)
 }
 
 // NewPersistentCaller returns a persistent RPCCaller.

@@ -319,6 +319,11 @@ func (s *metaState) transferAccountToken(transfer *types.Transfer) (err error) {
 		tokenType = transfer.TokenType
 	)
 
+	if !tokenType.Listed() {
+		err = ErrWrongTokenType
+		return
+	}
+
 	if sender == receiver || amount == 0 {
 		return
 	}
@@ -963,12 +968,20 @@ func (s *metaState) updateBilling(tx *types.UpdateBilling) (err error) {
 	}
 
 	for _, userCost := range tx.Users {
+		if userCost == nil {
+			err = ErrInvalidBilling
+			return
+		}
 		log.Debugf("update billing user cost: %s, cost: %d", userCost.User, userCost.Cost)
 		costMap[userCost.User] = userCost.Cost
 		if _, ok := userMap[userCost.User]; !ok {
 			userMap[userCost.User] = make(map[proto.AccountAddress]uint64)
 		}
 		for _, minerIncome := range userCost.Miners {
+			if minerIncome == nil {
+				err = ErrInvalidBilling
+				return
+			}
 			userMap[userCost.User][minerIncome.Miner] += minerIncome.Income
 		}
 	}

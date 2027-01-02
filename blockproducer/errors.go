@@ -91,4 +91,6 @@ var (
 	ErrNoAvailableBranch = errors.New("no available branch from state storage")
 	// ErrWrongTokenType indicates that token type in transfer is wrong.
 	ErrWrongTokenType = errors.New("wrong token type")
+	// ErrInvalidBilling indicates that a billing transaction has a nil user or miner entry.
+	ErrInvalidBilling = errors.New("invalid billing")
 )

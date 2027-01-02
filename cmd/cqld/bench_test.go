@@ -229,6 +229,20 @@ func TestStartBP_CallRPC(t *testing.T) {
 			}
 		}
 	}
+
+	// Only block producers may set nodes without the checks of Ping
+	changed := *nodePayload
+	changed.Addr = "changedAddr"
+	if err = RPCClient.Call(route.DHTGSetNode.String(), &GossipRequest{Node: &changed}, nil); err == nil {
+		t.Error("a client is permitted to call DHTG.SetNode")
+	}
+	respFN = new(proto.FindNodeResp)
+	if err = RPCClient.Call(route.DHTFindNode.String(), reqFN, respFN); err != nil {
+		t.Fatal(err)
+	}
+	if respFN.Node.Addr != "nodePayloadAddr" {
+		t.Errorf("a client changed the address of a node to %s", respFN.Node.Addr)
+	}
 }
 
 func BenchmarkKVServer_GetAllNodeInfo(b *testing.B) {

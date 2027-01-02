@@ -25,8 +25,6 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
-	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
-	"github.com/CovenantSQL/CovenantSQL/proto"
 )
 
 var meta client.ResourceMeta
@@ -107,13 +105,13 @@ func runCreate(cmd *Command, args []string) {
 	}
 
 	for _, miner := range targetMiners.Values {
-		targetMiner, err := hash.NewHashFromStr(miner)
+		targetMiner, err := parseAddress(miner)
 		if err != nil {
 			ConsoleLog.Error("create target-miners param has invalid node address: ", miner)
 			SetExitStatus(1)
 			return
 		}
-		meta.TargetMiners = append(meta.TargetMiners, proto.AccountAddress(*targetMiner))
+		meta.TargetMiners = append(meta.TargetMiners, targetMiner)
 	}
 
 	if node32 > math.MaxUint16 {

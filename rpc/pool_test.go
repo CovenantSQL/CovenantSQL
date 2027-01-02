@@ -113,13 +113,16 @@ func TestPoolBrokenConnections(t *testing.T) {
 			}
 		}
 		So(pool.Len(), ShouldEqual, closed+1)
-		<-conns
 
-		caller := NewPersistentCallerWithPool(pool, nodes[0].ID)
-		defer caller.Close()
-		So(caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}), ShouldBeNil)
+		client, err := pool.Get(nodes[0].ID)
+		So(err, ShouldBeNil)
+		defer func() { _ = client.Close() }()
+		So(client.(*pooledClient).Client, ShouldPointTo, clients[closed].Client)
+		So(client.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}), ShouldBeNil)
 		So(pool.Len(), ShouldEqual, 0)
-		So(conns, ShouldBeEmpty) // the connection that still works was used
+		for _, client := range clients[:closed] {
+			So(client.Client.Close(), ShouldEqual, rpc.ErrShutdown) // the pool has closed it
+		}
 	})
 }
 

@@ -508,6 +508,7 @@ func WaitTxConfirmation(
 		method = route.MCCQueryTxState
 		req    = &types.QueryTxStateReq{Hash: txHash}
 		resp   = &types.QueryTxStateResp{}
+		reason string
 		count  = 0
 	)
 	defer ticker.Stop()
@@ -521,10 +522,15 @@ func WaitTxConfirmation(
 		state = resp.State
 
 		count++
+		if resp.Reason != "" && resp.Reason != reason {
+			reason = resp.Reason
+			fmt.Printf("\rThe transaction cannot be applied now: %s\033[0K\n", reason)
+		}
 		fmt.Printf("\rWaiting blockproducers confirmation %vs, state: %v\033[0K", count, state)
 		log.WithFields(log.Fields{
 			"tx_hash":  txHash,
 			"tx_state": state,
+			"reason":   resp.Reason,
 		}).Debug("waiting for tx confirmation")
 
 		switch state {
@@ -543,6 +549,9 @@ func WaitTxConfirmation(
 		case <-ticker.C:
 		case <-ctx.Done():
 			err = ctx.Err()
+			if resp.Reason != "" {
+				err = fmt.Errorf("%w: transaction is %v: %s", err, state, resp.Reason)
+			}
 			return
 		}
 	}

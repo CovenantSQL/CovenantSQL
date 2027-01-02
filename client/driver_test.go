@@ -30,6 +30,7 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 
+	pi "github.com/CovenantSQL/CovenantSQL/blockproducer/interfaces"
 	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
@@ -400,6 +401,15 @@ func TestTransferToken(t *testing.T) {
 		ctx := context.Background()
 		_, err = WaitTxConfirmation(ctx, txHash)
 		So(err, ShouldBeNil)
+
+		// the error says why the transaction is still pending
+		stubTxState, stubTxReason = pi.TransactionStatePending, "insufficient balance"
+		defer func() { stubTxState, stubTxReason = pi.TransactionStateConfirmed, "" }()
+		ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		_, err = WaitTxConfirmation(ctx, txHash)
+		So(err, ShouldWrap, context.DeadlineExceeded)
+		So(err.Error(), ShouldContainSubstring, stubTxReason)
 	})
 }
 

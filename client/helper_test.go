@@ -57,6 +57,8 @@ var stubUsers []*types.SQLChainUser
 var (
 	rootHash                      = hash.Hash{}
 	stubNextNonce pi.AccountNonce = 1
+	stubTxState                   = pi.TransactionStateConfirmed
+	stubTxReason  string
 )
 
 // fake BPDB service.
@@ -98,7 +100,7 @@ func (s *stubBPService) AddTx(req *types.AddTxReq, resp *types.AddTxResp) (err e
 func (s *stubBPService) QueryTxState(
 	req *types.QueryTxStateReq, resp *types.QueryTxStateResp) (err error,
 ) {
-	resp.State = pi.TransactionStateConfirmed
+	resp.State, resp.Reason = stubTxState, stubTxReason
 	return
 }
 

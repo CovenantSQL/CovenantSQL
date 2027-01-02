@@ -1247,6 +1247,31 @@ func TestMetaState(t *testing.T) {
 					profile, ok := ms.loadSQLChainObject(dbID)
 					So(ok, ShouldBeTrue)
 
+					// transfer account token with unlisted token type
+					nonce, err = ms.nextNonce(addr1)
+					So(err, ShouldBeNil)
+					unlistedReceiver := proto.AccountAddress{1}
+					for _, bad := range []types.TransferHeader{
+						{Sender: addr1, Receiver: unlistedReceiver, Amount: 1, TokenType: -1, Nonce: nonce},
+						{Sender: addr1, Receiver: unlistedReceiver, Amount: 1, TokenType: types.SupportTokenNumber, Nonce: nonce},
+						{Sender: addr1, Receiver: unlistedReceiver, Amount: 0, TokenType: -1, Nonce: nonce},
+						{Sender: addr1, Receiver: addr1, Amount: 1, TokenType: types.SupportTokenNumber, Nonce: nonce},
+					} {
+						badTrans := types.NewTransfer(&bad)
+						err = badTrans.Sign(privKey1)
+						So(err, ShouldBeNil)
+						err = ms.apply(badTrans, 0)
+						So(err, ShouldEqual, ErrWrongTokenType)
+					}
+					afterNonce, err := ms.nextNonce(addr1)
+					So(err, ShouldBeNil)
+					So(afterNonce, ShouldEqual, nonce)
+					_, loaded = ms.loadAccountObject(unlistedReceiver)
+					So(loaded, ShouldBeFalse)
+					addr1B3, ok := ms.loadAccountTokenBalance(addr1, types.Particle)
+					So(ok, ShouldBeTrue)
+					So(addr1B3, ShouldEqual, addr1B2)
+
 					// transfer to sqlchain
 					for _, user := range profile.Users {
 						if user.Address == addr3 {
@@ -1663,6 +1688,33 @@ func TestMetaState(t *testing.T) {
 					So(len(sqlchain.Miners), ShouldEqual, 1)
 					So(sqlchain.Miners[0].PendingIncome, ShouldEqual, 115)
 					So(sqlchain.Miners[0].ReceivedIncome, ShouldEqual, 115)
+					ms.commit()
+					for _, badUsers := range [][]*types.UserCost{
+						{nil},
+						{{User: addr1, Cost: 10}, nil},
+						{{User: addr1, Cost: 10, Miners: []*types.MinerIncome{nil}}},
+						{{User: addr1, Cost: 10, Miners: []*types.MinerIncome{{Miner: addr2, Income: 10}, nil}}},
+					} {
+						badUb := types.NewUpdateBilling(&types.UpdateBillingHeader{
+							Receiver: dbAccount,
+							Users:    badUsers,
+							Nonce:    4,
+							Range:    types.Range{From: 20, To: 30},
+						})
+						badUb.Version = int32(badUb.HSPDefaultVersion())
+						err = badUb.Sign(privKey2)
+						So(err, ShouldBeNil)
+						err = ms.apply(badUb, 0)
+						So(err, ShouldEqual, ErrInvalidBilling)
+					}
+					nonce, err = ms.nextNonce(addr2)
+					So(err, ShouldBeNil)
+					So(nonce, ShouldEqual, 4)
+					_, dirty := ms.dirty.databases[dbID]
+					So(dirty, ShouldBeFalse)
+					afterSQLChain, loaded := ms.loadSQLChainObject(dbID)
+					So(loaded, ShouldBeTrue)
+					So(afterSQLChain, ShouldResemble, sqlchain)
 				})
 			})
 		})

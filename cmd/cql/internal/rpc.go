@@ -167,7 +167,8 @@ func runRPC(cmd *Command, args []string) {
 	spewCfg.Dump(req)
 	if err := rpc.NewCaller().CallNode(proto.NodeID(rpcEndpoint), rpcName, req, resp); err != nil {
 		// send request failed
-		ConsoleLog.Infof("call rpc failed: %v\n", err)
+		ConsoleLog.WithError(err).Error("call rpc failed")
+		SetExitStatus(1)
 		return
 	}
 

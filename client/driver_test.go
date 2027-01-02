@@ -324,6 +324,8 @@ func TestWaitDBCreation(t *testing.T) {
 			{testDSN, &types.UserPermission{Role: types.Void, Patterns: []string{"SELECT 1"}}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.Admin}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.Read}, types.Normal, false},
+			// the check returns no rows, which the user would pay for
+			{dsn, &types.UserPermission{Role: types.Read, Patterns: []string{"SELECT 1 LIMIT 0"}}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
 		} {
 			cfg, err := ParseDSN(c.dsn)

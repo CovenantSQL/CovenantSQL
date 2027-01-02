@@ -231,7 +231,7 @@ func Create(meta ResourceMeta) (txHash hash.Hash, dsn string, err error) {
 	return
 }
 
-// WaitDBCreation waits for database creation complete.
+// WaitDBCreation waits until the miner serves the database to this account. See WaitBPDatabaseCreation.
 func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	dsnCfg, err := ParseDSN(dsn)
 	if err != nil {
@@ -260,7 +260,7 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 	if err != nil {
 		return
 	}
-	// unless the database uses eventual consistency, a write shows that its followers are ready too
+	// unless the database uses eventual consistency, a write also needs all of its followers
 	query, write := "SHOW TABLES", true
 	for _, u := range profile.Users {
 		if u.Address != addr {
@@ -272,7 +272,7 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 		}
 		_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}})
 		if disallowed && u.Status.EnableQuery() && (write || u.Permission.HasReadPermission()) {
-			return nil
+			return ctx.Err()
 		}
 		break
 	}
@@ -287,7 +287,9 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 	return rows.Close()
 }
 
-// WaitBPDatabaseCreation waits for database creation complete.
+// WaitBPDatabaseCreation waits until the block producers know the database and, unless db is nil, its
+// miner serves it to this account. If the patterns in the permission of the account do not allow the
+// query that checks this, it does not wait for the miner.
 func WaitBPDatabaseCreation(
 	ctx context.Context,
 	dbID proto.DatabaseID,
@@ -322,7 +324,6 @@ func WaitBPDatabaseCreation(
 					return
 				}
 				if err = checkDatabase(ctx, db, &resp.Profile); err == nil {
-					// err == nil (connect to Miner OK)
 					return
 				}
 			}

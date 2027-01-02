@@ -79,13 +79,12 @@ func runGrant(cmd *Command, args []string) {
 		Exit()
 	}
 
-	if !strings.HasPrefix(toDSN, client.DBScheme) && !strings.HasPrefix(toDSN, client.DBSchemeAlias) {
+	dbID, ok := trimDSNScheme(toDSN)
+	if !ok {
 		ConsoleLog.Error("grant permission failed: invalid dsn provided, use address start with 'covenantsql://'")
 		SetExitStatus(1)
 		return
 	}
-	toDSN = strings.TrimLeft(toDSN, client.DBScheme+"://")
-	toDSN = strings.TrimLeft(toDSN, client.DBSchemeAlias+"://")
 
 	targetUserHash, err := hash.NewHashFromStr(toUser)
 	if err != nil {
@@ -95,7 +94,7 @@ func runGrant(cmd *Command, args []string) {
 	}
 	targetUser := proto.AccountAddress(*targetUserHash)
 
-	targetChainHash, err := hash.NewHashFromStr(toDSN)
+	targetChainHash, err := hash.NewHashFromStr(dbID)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target dsn address is not valid")
 		SetExitStatus(1)

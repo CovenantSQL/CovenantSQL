@@ -359,7 +359,7 @@ func TestChain(t *testing.T) {
 				So(chain.storeTx(tx), ShouldBeNil)
 			}
 			pending := func() (reasons []string) {
-				for _, tx := range chain.headBranch.sortUnpackedTxs() {
+				for _, tx := range chain.headBranch.sortUnpackedTxs(nil) {
 					resp := &types.QueryTxStateResp{}
 					So((&ChainRPCService{chain: chain}).QueryTxState(
 						&types.QueryTxStateReq{Hash: tx.Hash()}, resp), ShouldBeNil)
@@ -383,6 +383,10 @@ func TestChain(t *testing.T) {
 			So(pending(), ShouldResemble, []string{"", "", ErrInsufficientBalance.Error()})
 			add(3, 1)
 			So(next(), ShouldEqual, 4)
+			sorted := chain.headBranch.sortUnpackedTxs(nil)
+			for i := 0; i < 20; i++ {
+				So(chain.headBranch.sortUnpackedTxs(nil), ShouldResemble, sorted)
+			}
 
 			So(chain.produceBlock(begin.Add(chain.period).UTC()), ShouldBeNil)
 			So(next(), ShouldEqual, 4)

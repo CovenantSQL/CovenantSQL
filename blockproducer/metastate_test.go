@@ -1330,6 +1330,11 @@ func TestMetaState(t *testing.T) {
 									},
 								},
 							},
+							{
+								User:   addr4,
+								Cost:   10,
+								Miners: []*types.MinerIncome{{Miner: addr2, Income: 10}},
+							},
 						},
 						Range: types.Range{
 							From: 0,
@@ -1424,6 +1429,27 @@ func TestMetaState(t *testing.T) {
 					}
 
 					// transfer enough token
+					funds := func() (arrears, paid, income uint64, owed map[proto.AccountAddress]uint64) {
+						for _, user := range profile.Users {
+							if user.Address == addr3 {
+								arrears, paid = user.Arrears, user.Deposit+user.AdvancePayment
+							}
+						}
+						owed = make(map[proto.AccountAddress]uint64)
+						for _, miner := range profile.Miners {
+							income += miner.PendingIncome
+							for _, ua := range miner.UserArrears {
+								owed[ua.User] += ua.Arrears
+							}
+						}
+						return
+					}
+					arrears, paid, income, owed := funds()
+					So(arrears, ShouldBeGreaterThan, 0)
+					So(owed[addr3], ShouldEqual, arrears)
+					So(owed[addr4], ShouldBeGreaterThan, 0)
+					balance, ok := ms.loadAccountTokenBalance(addr3, types.Particle)
+					So(ok, ShouldBeTrue)
 					trans4 := types.NewTransfer(&types.TransferHeader{
 						Sender:    addr3,
 						Receiver:  dbAccount,
@@ -1436,6 +1462,7 @@ func TestMetaState(t *testing.T) {
 					err = trans4.Sign(privKey3)
 					So(err, ShouldBeNil)
 					err = ms.apply(trans4, 0)
+					So(err, ShouldBeNil)
 					ms.commit()
 					profile, ok = ms.loadSQLChainObject(dbID)
 					So(ok, ShouldBeTrue)
@@ -1445,6 +1472,16 @@ func TestMetaState(t *testing.T) {
 							break
 						}
 					}
+					// The transfer pays the arrears to the miner and the rest to the user's account
+					arrears2, paid2, income2, owed2 := funds()
+					So(arrears2, ShouldEqual, 0)
+					So(owed2, ShouldResemble, map[proto.AccountAddress]uint64{addr4: owed[addr4]})
+					So(income2-income, ShouldEqual, arrears)
+					So(paid2-paid, ShouldEqual, 4000000-arrears)
+					balance2, ok := ms.loadAccountTokenBalance(addr3, types.Particle)
+					So(ok, ShouldBeTrue)
+					So(balance-balance2, ShouldEqual, 4000000)
+					So(trans4.Amount, ShouldEqual, 4000000)
 				})
 				Convey("update key", func() {
 					invalidIk1 := &types.IssueKeys{}

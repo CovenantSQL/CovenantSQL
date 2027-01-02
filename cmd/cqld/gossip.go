@@ -16,7 +16,12 @@
 
 package main
 
-import "github.com/CovenantSQL/CovenantSQL/proto"
+import (
+	"fmt"
+
+	"github.com/CovenantSQL/CovenantSQL/proto"
+	"github.com/CovenantSQL/CovenantSQL/route"
+)
 
 // GossipRequest defines the gossip request payload.
 type GossipRequest struct {
@@ -37,7 +42,11 @@ func NewGossipService(s *KVServer) *GossipService {
 	}
 }
 
-// SetNode update current node info and broadcast node update request.
+// SetNode update current node info and broadcast node update request. Only block producers may call
+// it, because it does not check the node like DHTService.Ping.
 func (s *GossipService) SetNode(req *GossipRequest, resp *interface{}) (err error) {
+	if !route.IsPermitted(&req.Envelope, route.DHTGSetNode) {
+		return fmt.Errorf("calling from node %s is not permitted", req.GetNodeID())
+	}
 	return s.s.SetNodeEx(req.Node, req.TTL, req.GetNodeID().ToNodeID())
 }

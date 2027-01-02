@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -164,7 +165,7 @@ func TestStartBP_CallRPC(t *testing.T) {
 	leaderNodeID := kms.BP.NodeID
 	var RPCClient rpc.Client
 	if RPCClient, err = rpc.DialToNodeWithPool(mux.GetSessionPoolInstance(), leaderNodeID, false); err != nil {
-		return
+		t.Fatal(err)
 	}
 
 	nodePayload := proto.NewNode()
@@ -228,6 +229,21 @@ func TestStartBP_CallRPC(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+
+	// Only block producers may set nodes without the checks of Ping
+	changed := *nodePayload
+	changed.Addr = "changedAddr"
+	err = RPCClient.Call(route.DHTGSetNode.String(), &GossipRequest{Node: &changed}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Errorf("a client calls DHTG.SetNode: %v", err)
+	}
+	respFN = new(proto.FindNodeResp)
+	if err = RPCClient.Call(route.DHTFindNode.String(), reqFN, respFN); err != nil {
+		t.Fatal(err)
+	}
+	if respFN.Node.Addr != "nodePayloadAddr" {
+		t.Errorf("a client changed the address of a node to %s", respFN.Node.Addr)
 	}
 }
 

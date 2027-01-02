@@ -161,5 +161,10 @@ func TestRawCallerReset(t *testing.T) {
 		So(c.Call("Test.Test", 4, &resp), ShouldBeNil)
 		So(resp, ShouldEqual, 5)
 		So(atomic.LoadInt32(&service.slow), ShouldEqual, 2)
+
+		// a request that cannot be encoded may leave a part of it in the connection
+		So(c.Call("Test.Test", complex(1, 2), &resp), ShouldNotBeNil)
+		So(c.Call("Test.Test", 5, &resp), ShouldBeNil)
+		So(resp, ShouldEqual, 6)
 	})
 }

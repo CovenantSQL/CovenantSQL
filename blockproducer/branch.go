@@ -230,6 +230,21 @@ func (b *branch) produceBlock(
 	return
 }
 
+// nextNonce returns the nonce of an account after its pending transactions. Like a new block, it
+// skips those that cannot be applied, so that one of them does not hold up the account.
+func (b *branch) nextNonce(addr proto.AccountAddress) (pi.AccountNonce, error) {
+	var state = &metaState{
+		dirty:    newMetaIndex(),
+		readonly: b.preview.readonly,
+	}
+	for _, v := range b.sortUnpackedTxs() {
+		if v.GetAccountAddress() == addr {
+			_ = state.apply(v, b.head.height+1)
+		}
+	}
+	return state.nextNonce(addr)
+}
+
 func (b *branch) clearPackedTxs(txs []pi.Transaction) {
 	for _, v := range txs {
 		delete(b.packed, v.Hash())

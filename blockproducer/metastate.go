@@ -1213,7 +1213,7 @@ func (s *metaState) apply(t pi.Transaction, height uint32) (err error) {
 		"hash":  t.Hash(),
 		"addr":  addr,
 		"nonce": nonce,
-	}).Infof("apply tx")
+	}).Debug("apply tx")
 	// Check account nonce
 	var nextNonce pi.AccountNonce
 	if nextNonce, err = s.nextNonce(addr); err != nil {

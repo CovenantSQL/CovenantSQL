@@ -352,6 +352,34 @@ func TestChain(t *testing.T) {
 			})
 		})
 
+		Convey("The next nonce should follow the pending transactions that can be applied", func() {
+			add := func(nonce pi.AccountNonce, amount uint64) {
+				tx, err := newTransfer(nonce, priv1, addr1, addr2, amount)
+				So(err, ShouldBeNil)
+				So(chain.storeTx(tx), ShouldBeNil)
+			}
+			next := func() pi.AccountNonce {
+				n, err := chain.nextNonce(addr1)
+				So(err, ShouldBeNil)
+				return n
+			}
+			add(1, 1)
+			So(next(), ShouldEqual, 2)
+			add(2, 1)
+			So(next(), ShouldEqual, 3)
+			// More than the balance, so another transaction can still take the nonce
+			add(3, 2000000)
+			So(next(), ShouldEqual, 3)
+			add(3, 1)
+			So(next(), ShouldEqual, 4)
+
+			So(chain.produceBlock(begin.Add(chain.period).UTC()), ShouldBeNil)
+			So(next(), ShouldEqual, 4)
+			balance, ok := chain.headBranch.preview.loadAccountTokenBalance(addr2, types.Particle)
+			So(ok, ShouldBeTrue)
+			So(balance, ShouldEqual, 3)
+		})
+
 		Convey("Multiple provide service", func() {
 			var (
 				nonce            pi.AccountNonce

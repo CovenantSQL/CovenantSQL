@@ -29,12 +29,14 @@ func TestParsePermission(t *testing.T) {
 		for s, expected := range map[string]userPermPayload{
 			"Read":            {Role: types.Read},
 			"Read, Write":     {Role: types.ReadWrite},
+			"Admin":           {Role: types.Admin},
 			"void":            {Role: types.Void},
 			`{"role":"Read"}`: {Role: types.Read},
 			` {"Role":"Read,Write","patterns":["SELECT 1","SELECT 2"]} `: {
 				Role:     types.ReadWrite,
 				Patterns: []string{"SELECT 1", "SELECT 2"},
 			},
+			`{"patterns":["SELECT 1"]}`: {Role: types.Void, Patterns: []string{"SELECT 1"}},
 		} {
 			p, err := parsePermission(s)
 			So(err, ShouldBeNil)
@@ -45,6 +47,7 @@ func TestParsePermission(t *testing.T) {
 		for _, s := range []string{
 			"null",
 			"Read,Wrte",
+			`{"role":"","patterns":["SELECT 1"]}`,
 			`{"role":"read","patterns":["SELECT 1"]}`,
 			`[{"role":"Read","patterns":["SELECT Id, Read, Title FROM Books"]}]`,
 			`"role":"Read","patterns":["SELECT Id, Read, Title FROM Books"]}`,

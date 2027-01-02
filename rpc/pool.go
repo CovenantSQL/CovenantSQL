@@ -136,7 +136,7 @@ func (l *freelist) len() int {
 }
 
 func (l *freelist) newClient() (*rpc.Client, error) {
-	conn, err := DialDirect(l.target)
+	conn, err := DialDirect(l.target, false)
 	if err != nil {
 		return nil, fmt.Errorf("dialing new connection failed: %w", err)
 	}
@@ -172,7 +172,7 @@ func (p *ClientPool) Get(id proto.NodeID) (cli Client, err error) {
 // otherwise returns existing freelist with Get.
 func (p *ClientPool) GetEx(id proto.NodeID, isAnonymous bool) (cli Client, err error) {
 	if isAnonymous {
-		conn, err := DialEx(id, true)
+		conn, err := DialDirect(id, true)
 		if err != nil {
 			return nil, err
 		}

@@ -168,26 +168,15 @@ func Dial(remote proto.NodeID) (conn net.Conn, err error) {
 
 // DialEx connects to the node with remote node id.
 func DialEx(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
-	return dial(remote, isAnonymous, defaultResolver.Resolve)
+	return dial(remote, isAnonymous, false)
 }
 
 // DialDirect connects to the address at which the node serves RPC without multiplexing.
-func DialDirect(remote proto.NodeID) (conn net.Conn, err error) {
-	return dial(remote, false, func(id *proto.RawNodeID) (string, error) {
-		node, err := defaultResolver.ResolveEx(id)
-		if err != nil {
-			return "", err
-		}
-		if node.DirectAddr == "" {
-			return "", errors.New("the node has no direct address")
-		}
-		return node.DirectAddr, nil
-	})
+func DialDirect(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
+	return dial(remote, isAnonymous, true)
 }
 
-func dial(
-	remote proto.NodeID, isAnonymous bool, resolve func(*proto.RawNodeID) (string, error),
-) (conn net.Conn, err error) {
+func dial(remote proto.NodeID, isAnonymous, isDirect bool) (conn net.Conn, err error) {
 	var rawNodeID = remote.ToRawNodeID()
 	if rawNodeID == nil {
 		return nil, fmt.Errorf("invalid node id %q", remote)
@@ -212,6 +201,10 @@ func dial(
 		return
 	}
 
+	resolve := defaultResolver.Resolve
+	if isDirect {
+		resolve = defaultResolver.ResolveDirect
+	}
 	nodeAddr, err := resolve(rawNodeID)
 	if err != nil {
 		err = fmt.Errorf("resolve %s failed: %w", rawNodeID.String(), err)

@@ -47,12 +47,7 @@ var FJ = filepath.Join
 // withTCPDialer overwrites the node-oriented dialer of rpc package, skips the naconn resolver
 // and implies a default resolving method: addr := string(remote node ID).
 func withTCPDialer() func() {
-	dial := rpc.Dial
 	dialEx := rpc.DialEx
-
-	rpc.Dial = func(remote proto.NodeID) (net.Conn, error) {
-		return net.Dial("tcp", string(remote))
-	}
 
 	rpc.DialEx = func(remote proto.NodeID, isAnonymous bool) (net.Conn, error) {
 		return net.Dial("tcp", string(remote))
@@ -60,7 +55,6 @@ func withTCPDialer() func() {
 
 	// recover func
 	return func() {
-		rpc.Dial = dial
 		rpc.DialEx = dialEx
 	}
 }

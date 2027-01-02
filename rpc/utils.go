@@ -26,7 +26,6 @@ import (
 //
 // TODO(leventeliu): allow to config other node-oriented connection dialer/accepter.
 var (
-	Dial       = naconn.Dial
 	DialEx     = naconn.DialEx
 	DialDirect = naconn.DialDirect
 	Accept     = naconn.Accept

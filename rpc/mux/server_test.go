@@ -249,7 +249,7 @@ func TestETLSBug(t *testing.T) {
 	kms.SetLocalNodeIDNonce(nonce.Hash.CloneBytes(), &nonce.Nonce)
 	_ = route.SetNodeAddrCache(&proto.RawNodeID{Hash: nonce.Hash}, server.Listener.Addr().String())
 
-	cryptoConn, err := rpc.Dial(serverNodeID)
+	cryptoConn, err := rpc.DialEx(serverNodeID, false)
 	if err != nil {
 		log.Fatal(err)
 	}

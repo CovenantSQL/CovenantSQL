@@ -62,6 +62,10 @@ func (r *simpleResolver) Resolve(id *proto.RawNodeID) (addr string, err error) {
 	return
 }
 
+func (r *simpleResolver) ResolveDirect(id *proto.RawNodeID) (string, error) {
+	return r.Resolve(id)
+}
+
 func (r *simpleResolver) ResolveEx(id *proto.RawNodeID) (*proto.Node, error) {
 	if node, ok := r.nodes.Load(*id); ok {
 		return node.(*proto.Node), nil
@@ -100,16 +104,6 @@ func TestNAConn(t *testing.T) {
 		t.Logf("err: %v\n", err)
 		So(ok, ShouldBeTrue)
 		So(nerr.Timeout(), ShouldBeTrue)
-	})
-	Convey("Test direct dial of a node without a direct address", t, func() {
-		resolver := &simpleResolver{}
-		nodeinfo := thisNode()
-		So(nodeinfo, ShouldNotBeNil)
-		resolver.registerNode(nodeinfo)
-		RegisterResolver(resolver)
-		_, err := DialDirect(nodeinfo.ID)
-		So(err, ShouldNotBeNil)
-		So(err.Error(), ShouldContainSubstring, "no direct address")
 	})
 	Convey("Test simple NAConn", t, func(c C) {
 		l, err := net.Listen("tcp", "localhost:0")

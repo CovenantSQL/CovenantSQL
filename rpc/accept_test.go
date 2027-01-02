@@ -85,7 +85,7 @@ func TestAcceptFunc(t *testing.T) {
 		So(err, ShouldBeNil)
 		defer stop()
 
-		conn, err := Dial(nodes[0].ID)
+		conn, err := DialDirect(nodes[0].ID, false)
 		So(err, ShouldBeNil)
 		cli := NewClient(conn)
 		defer func() { _ = cli.Close() }()

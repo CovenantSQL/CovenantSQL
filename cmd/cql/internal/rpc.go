@@ -133,6 +133,12 @@ func runRPC(cmd *Command, args []string) {
 				}
 			}
 
+			if tx == nil {
+				ConsoleLog.Error("the AddTx request carries no transaction")
+				SetExitStatus(1)
+				return
+			}
+
 			// unwrapped tx, find account nonce field and set
 			if err := fillTxNonce(tx); err != nil {
 				ConsoleLog.WithError(err).Error("fill block producer transaction nonce failed")

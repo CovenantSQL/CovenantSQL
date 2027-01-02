@@ -54,6 +54,11 @@ func init() {
 	expvar.Publish(mwKeyTxConfirmed, mw.NewCounter("5m1m"))
 }
 
+type pendingAddTxReq struct {
+	req  *types.AddTxReq
+	done chan struct{}
+}
+
 // Chain defines the main chain.
 type Chain struct {
 	// Routine controlling components
@@ -73,7 +78,7 @@ type Chain struct {
 
 	// Channels for incoming blocks and transactions
 	pendingBlocks    chan *types.BPBlock
-	pendingAddTxReqs chan *types.AddTxReq
+	pendingAddTxReqs chan pendingAddTxReq
 
 	// The following fields are read-only in runtime
 	address     proto.AccountAddress
@@ -282,7 +287,7 @@ func NewChainWithContext(ctx context.Context, cfg *Config) (c *Chain, err error)
 		blockCache: cache,
 
 		pendingBlocks:    make(chan *types.BPBlock),
-		pendingAddTxReqs: make(chan *types.AddTxReq),
+		pendingAddTxReqs: make(chan pendingAddTxReq),
 
 		address:     addr,
 		mode:        cfg.Mode,
@@ -494,8 +499,15 @@ func (c *Chain) processBlocks(ctx context.Context) {
 }
 
 func (c *Chain) addTx(req *types.AddTxReq) {
+	done := make(chan struct{})
 	select {
-	case c.pendingAddTxReqs <- req:
+	case c.pendingAddTxReqs <- pendingAddTxReq{req: req, done: done}:
+	case <-c.ctx.Done():
+		log.WithError(c.ctx.Err()).Warn("add transaction aborted")
+		return
+	}
+	select {
+	case <-done:
 	case <-c.ctx.Done():
 		log.WithError(c.ctx.Err()).Warn("add transaction aborted")
 	}
@@ -576,7 +588,8 @@ func (c *Chain) processTxs(ctx context.Context) {
 	for {
 		select {
 		case addTxReq := <-c.pendingAddTxReqs:
-			c.processAddTxReq(addTxReq)
+			c.processAddTxReq(addTxReq.req)
+			close(addTxReq.done)
 		case <-ctx.Done():
 			log.WithError(c.ctx.Err()).Info("abort transaction processing")
 			return

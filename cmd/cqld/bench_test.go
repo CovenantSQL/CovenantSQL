@@ -164,7 +164,7 @@ func TestStartBP_CallRPC(t *testing.T) {
 	leaderNodeID := kms.BP.NodeID
 	var RPCClient rpc.Client
 	if RPCClient, err = rpc.DialToNodeWithPool(mux.GetSessionPoolInstance(), leaderNodeID, false); err != nil {
-		return
+		t.Fatal(err)
 	}
 
 	nodePayload := proto.NewNode()

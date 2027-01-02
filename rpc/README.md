@@ -32,6 +32,7 @@ route.InitKMS(PubKeyStoreFile)
 reqA := &proto.PingReq{
     Node: AliceNode,
 }
+reqA.Sign(AlicePrivateKey)
 respA := new(proto.PingResp)
 rpc.NewCaller().CallNode(Tracker.NodeID, "DHT.Ping", reqA, respA)
 

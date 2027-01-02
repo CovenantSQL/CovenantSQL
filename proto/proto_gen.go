@@ -186,8 +186,13 @@ func (z *FindNodeResp) Msgsize() (s int) {
 func (z *PingReq) MarshalHash() (o []byte, err error) {
 	var b []byte
 	o = hsp.Require(b, z.Msgsize())
-	// map header, size 2
-	o = append(o, 0x82)
+	// map header, size 3
+	o = append(o, 0x83)
+	if oTemp, err := z.DefaultHashSignVerifierImpl.MarshalHash(); err != nil {
+		return nil, err
+	} else {
+		o = hsp.AppendBytes(o, oTemp)
+	}
 	if oTemp, err := z.Envelope.MarshalHash(); err != nil {
 		return nil, err
 	} else {
@@ -203,7 +208,7 @@ func (z *PingReq) MarshalHash() (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *PingReq) Msgsize() (s int) {
-	s = 1 + 9 + z.Envelope.Msgsize() + 5 + z.Node.Msgsize()
+	s = 1 + 28 + z.DefaultHashSignVerifierImpl.Msgsize() + 9 + z.Envelope.Msgsize() + 5 + z.Node.Msgsize()
 	return
 }
 

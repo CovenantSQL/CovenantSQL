@@ -169,12 +169,15 @@ func TestStartBP_CallRPC(t *testing.T) {
 	}
 
 	nodePayload := proto.NewNode()
-	nodePayload.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer, _ := nodePayload.InitNodeCryptoInfo(100 * time.Millisecond)
 	nodePayload.Addr = "nodePayloadAddr"
 
 	var reqType = "Ping"
 	reqPing := &proto.PingReq{
 		Node: *nodePayload,
+	}
+	if err = reqPing.Sign(signer); err != nil {
+		t.Fatal(err)
 	}
 	respPing := new(proto.PingResp)
 	err = RPCClient.Call("DHT."+reqType, reqPing, respPing)
@@ -200,6 +203,9 @@ func TestStartBP_CallRPC(t *testing.T) {
 	reqType = "Ping"
 	reqPing = &proto.PingReq{
 		Node: *nodePayload,
+	}
+	if err = reqPing.Sign(signer); err != nil {
+		t.Fatal(err)
 	}
 	respPing = new(proto.PingResp)
 	err = RPCClient.Call("DHT."+reqType, reqPing, respPing)
@@ -312,7 +318,7 @@ func BenchmarkKVServer_GetAllNodeInfo(b *testing.B) {
 
 	var reqType = "FindNeighbor"
 	nodePayload := proto.NewNode()
-	nodePayload.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer, _ := nodePayload.InitNodeCryptoInfo(100 * time.Millisecond)
 	nodePayload.Addr = "nodePayloadAddr"
 
 	reqFindNeighbor := &proto.FindNeighborReq{
@@ -335,6 +341,9 @@ func BenchmarkKVServer_GetAllNodeInfo(b *testing.B) {
 	reqType = "Ping"
 	reqPing := &proto.PingReq{
 		Node: *nodePayload,
+	}
+	if err = reqPing.Sign(signer); err != nil {
+		b.Fatal(err)
 	}
 	respPing := new(proto.PingResp)
 	b.Run("benchmark "+reqType, func(b *testing.B) {

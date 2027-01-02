@@ -83,11 +83,14 @@ func TestCaller_CallNode(t *testing.T) {
 
 	client := NewCaller()
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 
 	respA := new(proto.PingResp)
@@ -118,10 +121,9 @@ func TestCaller_CallNode(t *testing.T) {
 		log.Debugf("\nnode1 %##v \nnode2 %##v", node1, node2)
 	})
 
-	err = PingBP(node1, conf.GConf.BP.NodeID)
-	//err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
-	if err != nil {
-		t.Fatal(err)
+	// PingBP signs with the local key, which is not the one of node1
+	if err = PingBP(node1, conf.GConf.BP.NodeID); err == nil {
+		t.Fatal("the local node registered another one")
 	}
 	//log.Debugf("respA2: %v", respA)
 
@@ -220,11 +222,14 @@ func TestNewPersistentCaller(t *testing.T) {
 
 	client := NewPersistentCaller(conf.GConf.BP.NodeID)
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 
 	if client.TargetID != conf.GConf.BP.NodeID {
@@ -431,11 +436,14 @@ func BenchmarkPersistentCaller_Call(b *testing.B) {
 
 	client := NewPersistentCaller(conf.GConf.BP.NodeID)
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		b.Fatal(err)
 	}
 
 	respA := new(proto.PingResp)

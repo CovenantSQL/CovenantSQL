@@ -75,25 +75,11 @@ func TestSessionPool_SessionBroken(t *testing.T) {
 	var reqType string
 	caller := NewCaller()
 
-	reqType = "Ping"
-	reqPing := &proto.PingReq{
-		Node: *thisClient,
-	}
-	respPing := new(proto.PingResp)
-	err = caller.CallNode(leaderNodeID, "DHT."+reqType, reqPing, respPing)
-	log.Debugf("respPing %s: %##v", reqType, respPing)
-	if err != nil {
+	if err = PingBP(thisClient, leaderNodeID); err != nil {
 		t.Error(err)
 	}
 
-	reqType = "Ping"
-	reqPing = &proto.PingReq{
-		Node: *thisClient,
-	}
-	respPing = new(proto.PingResp)
-	err = caller.CallNode(leaderNodeID, "DHT."+reqType, reqPing, respPing)
-	log.Debugf("respPing %s: %##v", reqType, respPing)
-	if err != nil {
+	if err = PingBP(thisClient, leaderNodeID); err != nil {
 		t.Error(err)
 	}
 

@@ -321,8 +321,10 @@ func TestWaitDBCreation(t *testing.T) {
 			{testDSN, other, types.Normal, true},
 			{testDSN, other, types.UnknownStatus, false},
 			{testDSN, &types.UserPermission{Role: types.Void}, types.Normal, false},
+			{testDSN, &types.UserPermission{Role: types.Void, Patterns: []string{"SELECT 1"}}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.Admin}, types.Normal, false},
-			{dsn, &types.UserPermission{Role: types.Read, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.Read}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
 		} {
 			cfg, err := ParseDSN(c.dsn)
 			So(err, ShouldBeNil)

@@ -252,8 +252,6 @@ func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 // checkDatabase runs a query on the miner to see whether it serves the database to this account. If
 // the account may only run other queries, it does not ask the miner.
 func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfile) (err error) {
-	const query = "SHOW TABLES"
-
 	pubKey, err := kms.GetLocalPublicKey()
 	if err != nil {
 		return
@@ -262,25 +260,31 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 	if err != nil {
 		return
 	}
+	// unless the database uses eventual consistency, a write shows that its followers are ready too
+	query, write := "SHOW TABLES", true
 	for _, u := range profile.Users {
 		if u.Address != addr {
 			continue
 		}
+		if write = u.Permission.HasWritePermission(); !write {
+			// the user pays for every row that a read returns
+			query = "SELECT 1 LIMIT 0"
+		}
 		_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}})
-		if disallowed && u.Status.EnableQuery() {
+		if disallowed && u.Status.EnableQuery() && (write || u.Permission.HasReadPermission()) {
 			return nil
 		}
-		if !u.Permission.HasWritePermission() {
-			var rows *sql.Rows
-			if rows, err = db.QueryContext(ctx, query); err == nil {
-				err = rows.Close()
-			}
-			return
-		}
+		break
 	}
-	// unless the database uses eventual consistency, a write shows that its followers are ready too
-	_, err = db.ExecContext(ctx, query)
-	return
+	if write {
+		_, err = db.ExecContext(ctx, query)
+		return
+	}
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return
+	}
+	return rows.Close()
 }
 
 // WaitBPDatabaseCreation waits for database creation complete.

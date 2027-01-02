@@ -150,6 +150,7 @@ func TestConf(t *testing.T) {
 		So(configNew.BP.NodeID, ShouldResemble, config.BP.NodeID)
 		So(configNew.BP.Nonce, ShouldResemble, config.BP.Nonce)
 		So(configNew.BP.PublicKey.Serialize(), ShouldResemble, config.BP.PublicKey.Serialize())
+		So(configNew.SQLChainPeriod, ShouldEqual, time.Minute)
 
 		configNew, err = LoadConfig("notExistFile")
 		So(err, ShouldNotBeNil)

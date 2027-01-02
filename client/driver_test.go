@@ -18,6 +18,7 @@ package client
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -299,10 +300,62 @@ func TestWaitDBCreation(t *testing.T) {
 		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
 
+		// the miner has the database of testDSN, but not the one that is created here
 		_, dsn, err = Create(ResourceMeta{})
 		So(err, ShouldBeNil)
-		err = WaitDBCreation(ctx, dsn)
-		So(err, ShouldNotBeNil)
+		_, pubKey, err := getKeys()
+		So(err, ShouldBeNil)
+		addr, err := crypto.PubKeyHash(pubKey)
+		So(err, ShouldBeNil)
+		defer func() { stubUsers = nil }()
+		other := &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}
+		for _, c := range []struct {
+			dsn    string
+			perm   *types.UserPermission
+			status types.Status
+			ready  bool
+		}{
+			{testDSN, &types.UserPermission{Role: types.Admin}, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Write}, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Read}, types.Normal, true},
+			{testDSN, other, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Read, Patterns: []string{"SELECT 1"}}, types.Normal, true},
+			{testDSN, other, types.UnknownStatus, false},
+			{testDSN, &types.UserPermission{Role: types.Void}, types.Normal, false},
+			{testDSN, &types.UserPermission{Role: types.Void, Patterns: []string{"SELECT 1"}}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.Admin}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.Read}, types.Normal, false},
+			// this is the query of the check, which must return no rows, because the user would pay for them
+			{dsn, &types.UserPermission{Role: types.Read, Patterns: []string{"SELECT 1 LIMIT 0"}}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
+		} {
+			cfg, err := ParseDSN(c.dsn)
+			So(err, ShouldBeNil)
+			dbID := proto.DatabaseID(cfg.DatabaseID)
+			stubUsers = []*types.SQLChainUser{
+				{Address: proto.AccountAddress{1}, Permission: other, Status: types.Normal},
+				{Address: addr, Permission: c.perm, Status: c.status},
+			}
+			if c.dsn == testDSN {
+				err = testDBMS.UpdatePermission(dbID, addr, &types.PermStat{Permission: c.perm, Status: c.status})
+				So(err, ShouldBeNil)
+			}
+			db, err := sql.Open("covenantsql", c.dsn)
+			So(err, ShouldBeNil)
+			timeout := time.Second
+			if c.ready {
+				timeout = 10 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			err = WaitBPDatabaseCreation(ctx, dbID, db, 100*time.Millisecond)
+			cancel()
+			_ = db.Close()
+			if c.ready {
+				So(err, ShouldBeNil)
+			} else {
+				So(err, ShouldWrap, context.DeadlineExceeded)
+			}
+		}
 	})
 }
 

@@ -231,7 +231,7 @@ func Create(meta ResourceMeta) (txHash hash.Hash, dsn string, err error) {
 	return
 }
 
-// WaitDBCreation waits for database creation complete.
+// WaitDBCreation waits until the miner serves the database to this account. See WaitBPDatabaseCreation.
 func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	dsnCfg, err := ParseDSN(dsn)
 	if err != nil {
@@ -249,7 +249,47 @@ func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	return
 }
 
-// WaitBPDatabaseCreation waits for database creation complete.
+// checkDatabase runs a query on the miner to see whether it serves the database to this account. If
+// the account may only run other queries, it does not ask the miner.
+func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfile) (err error) {
+	pubKey, err := kms.GetLocalPublicKey()
+	if err != nil {
+		return
+	}
+	addr, err := crypto.PubKeyHash(pubKey)
+	if err != nil {
+		return
+	}
+	// unless the database uses eventual consistency, a write also needs all of its followers
+	query, write := "SHOW TABLES", true
+	for _, u := range profile.Users {
+		if u.Address != addr {
+			continue
+		}
+		if write = u.Permission.HasWritePermission(); !write {
+			// the user pays for every row that a read returns
+			query = "SELECT 1 LIMIT 0"
+		}
+		_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}})
+		if disallowed && u.Status.EnableQuery() && (write || u.Permission.HasReadPermission()) {
+			return ctx.Err()
+		}
+		break
+	}
+	if write {
+		_, err = db.ExecContext(ctx, query)
+		return
+	}
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return
+	}
+	return rows.Close()
+}
+
+// WaitBPDatabaseCreation waits until the block producers know the database and, unless db is nil, its
+// miner serves it to this account. If the account may query, but its patterns do not allow the query
+// that checks this, it does not ask the miner.
 func WaitBPDatabaseCreation(
 	ctx context.Context,
 	dbID proto.DatabaseID,
@@ -270,8 +310,9 @@ func WaitBPDatabaseCreation(
 		case <-ticker.C:
 			count++
 
+			resp := new(types.QuerySQLChainProfileResp)
 			if err = rpc.RequestBP(
-				route.MCCQuerySQLChainProfile.String(), req, nil,
+				route.MCCQuerySQLChainProfile.String(), req, resp,
 			); err != nil {
 				if !strings.Contains(err.Error(), bp.ErrDatabaseNotFound.Error()) {
 					// err != nil && err != ErrDatabaseNotFound (unexpected error)
@@ -282,8 +323,7 @@ func WaitBPDatabaseCreation(
 				if db == nil {
 					return
 				}
-				if _, err = db.ExecContext(ctx, "SHOW TABLES"); err == nil {
-					// err == nil (connect to Miner OK)
+				if err = checkDatabase(ctx, db, &resp.Profile); err == nil {
 					return
 				}
 			}

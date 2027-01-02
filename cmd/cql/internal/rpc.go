@@ -183,6 +183,7 @@ func runRPC(cmd *Command, args []string) {
 			ticker = time.NewTicker(1 * time.Second)
 			req    = &types.QueryTxStateReq{Hash: tx.Hash()}
 			resp   = &types.QueryTxStateResp{}
+			reason string
 		)
 		defer ticker.Stop()
 		for {
@@ -197,6 +198,10 @@ func runRPC(cmd *Command, args []string) {
 			}
 			switch resp.State {
 			case pi.TransactionStatePending:
+				if resp.Reason != "" && resp.Reason != reason {
+					reason = resp.Reason
+					ConsoleLog.Warnf("the transaction cannot be applied now: %s", reason)
+				}
 				fmt.Print(".")
 			case pi.TransactionStatePacked:
 				fmt.Print("+")

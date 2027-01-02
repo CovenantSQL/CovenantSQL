@@ -373,8 +373,7 @@ func TestChain(t *testing.T) {
 				So(add(nil), ShouldEqual, ErrNilTx)
 				So(chain.Stop(), ShouldBeNil)
 				So(add(tx), ShouldEqual, context.Canceled)
-				chain, err = NewChain(config)
-				So(err, ShouldBeNil)
+				chain = nil
 			})
 		})
 

@@ -556,7 +556,6 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) (err error) {
 		return
 	}
 	if nonce < base || nonce >= base+conf.MaxPendingTxsPerAccount {
-		// TODO(leventeliu): should persist to somewhere for tx query?
 		le.WithFields(log.Fields{
 			"base_nonce":    base,
 			"pending_limit": conf.MaxPendingTxsPerAccount,

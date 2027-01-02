@@ -128,7 +128,9 @@ func (s *ChainRPCService) QueryTxState(
 	}
 	resp.Hash = req.Hash
 	resp.State = state
-	resp.Reason = s.chain.pendingReason(req.Hash)
+	if state == pi.TransactionStatePending {
+		resp.Reason = s.chain.pendingReason(req.Hash)
+	}
 	return
 }
 

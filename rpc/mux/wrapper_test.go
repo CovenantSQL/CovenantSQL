@@ -122,6 +122,27 @@ func TestCaller_CallNode(t *testing.T) {
 		log.Debugf("\nnode1 %##v \nnode2 %##v", node1, node2)
 	})
 
+	_, err = new(Resolver).ResolveDirect(node1.ID.ToRawNodeID())
+	if err == nil || !strings.Contains(err.Error(), "no direct address") {
+		t.Fatalf("resolved a direct address that the node does not have: %v", err)
+	}
+	reqDirect := &proto.PingReq{Node: *node1}
+	reqDirect.Node.DirectAddr = "1.1.1.1:2"
+	if err = reqDirect.Sign(signer1); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqDirect, respA); err != nil {
+		t.Fatal(err)
+	}
+	// a client that knew the node before still has it without the direct address
+	if err = kms.SetNode(node1); err != nil {
+		t.Fatal(err)
+	}
+	directAddr, err := new(Resolver).ResolveDirect(node1.ID.ToRawNodeID())
+	if err != nil || directAddr != reqDirect.Node.DirectAddr {
+		t.Fatalf("wrong direct address %q: %v", directAddr, err)
+	}
+
 	// PingBP signs with the local key, which is not the one of node1
 	err = PingBP(node1, conf.GConf.BP.NodeID)
 	if err == nil || !strings.Contains(err.Error(), verifier.ErrSignatureNotMatch.Error()) {

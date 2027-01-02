@@ -21,6 +21,8 @@ import "github.com/CovenantSQL/CovenantSQL/proto"
 // Resolver defines the node ID resolver interface for node-oriented connection.
 type Resolver interface {
 	Resolve(id *proto.RawNodeID) (string, error)
+	// ResolveDirect returns the address at which the node serves RPC without multiplexing.
+	ResolveDirect(id *proto.RawNodeID) (string, error)
 	ResolveEx(id *proto.RawNodeID) (*proto.Node, error)
 }
 

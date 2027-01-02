@@ -42,35 +42,24 @@ var (
 )
 
 // Resolver implements the node ID resolver using BP network with mux-RPC protocol.
-type Resolver struct {
-	direct bool
-}
-
-// NewResolver returns a Resolver which resolves the mux-RPC server address of the
-// target node ID.
-func NewResolver() naconn.Resolver {
-	return &Resolver{}
-}
-
-// NewDirectResolver returns a Resolver which resolves the direct RPC server address of the
-// target node ID.
-func NewDirectResolver() naconn.Resolver {
-	return &Resolver{direct: true}
-}
+type Resolver struct{}
 
 // Resolve implements the node ID resolver using the BP network with mux-RPC protocol.
 func (r *Resolver) Resolve(id *proto.RawNodeID) (string, error) {
-	if r.direct {
-		node, err := GetNodeInfo(id)
-		if err != nil {
-			return "", err
-		}
-		if node.Role == proto.Miner {
-			return node.DirectAddr, nil
-		}
-		return node.Addr, nil
-	}
 	return GetNodeAddr(id)
+}
+
+// ResolveDirect implements the node ID resolver for RPC without multiplexing. It always asks a block
+// producer, because the key store keeps the address that the node had when the store learned its key.
+func (r *Resolver) ResolveDirect(id *proto.RawNodeID) (string, error) {
+	node, err := FindNodeInBP(id)
+	if err != nil {
+		return "", err
+	}
+	if node.DirectAddr == "" {
+		return "", errors.New("the node has no direct address")
+	}
+	return node.DirectAddr, nil
 }
 
 // ResolveEx implements the node ID resolver extended method using the BP network

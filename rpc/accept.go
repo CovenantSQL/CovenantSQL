@@ -52,7 +52,7 @@ func NewAcceptCryptoConnFunc(handler etls.CipherHandler) AcceptConn {
 // Default accept function of RPC server, and also the only accept function for
 // the connections from a NAConnPool.
 //
-// Corresponding dialer is naconn.Dial/naconn.DialEx.
+// Corresponding dialer is naconn.DialEx/naconn.DialDirect.
 func AcceptNAConn(ctx context.Context, conn net.Conn) (net.Conn, error) {
 	naconn, err := Accept(conn)
 	if err != nil {

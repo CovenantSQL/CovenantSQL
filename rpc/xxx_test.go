@@ -56,7 +56,12 @@ func (r *simpleResolver) deleteNode(key proto.RawNodeID) {
 	r.nodes.Delete(key)
 }
 
-func (r *simpleResolver) Resolve(id *proto.RawNodeID) (addr string, err error) {
+// Resolve fails, because the servers of the tests do not multiplex.
+func (r *simpleResolver) Resolve(id *proto.RawNodeID) (string, error) {
+	return "", fmt.Errorf("not multiplexed")
+}
+
+func (r *simpleResolver) ResolveDirect(id *proto.RawNodeID) (addr string, err error) {
 	var node *proto.Node
 	if node, err = r.ResolveEx(id); err != nil {
 		return
@@ -81,7 +86,7 @@ func (p *nilPool) Get(id proto.NodeID) (Client, error) {
 }
 
 func (p *nilPool) GetEx(id proto.NodeID, isAnonymous bool) (Client, error) {
-	conn, err := Dial(id)
+	conn, err := DialDirect(id, isAnonymous)
 	if err != nil {
 		return nil, err
 	}

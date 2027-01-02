@@ -161,13 +161,17 @@ func Accept(conn net.Conn) (*NAConn, error) {
 	return naconn, nil
 }
 
-// Dial connects to the node with remote node id.
-func Dial(remote proto.NodeID) (conn net.Conn, err error) {
-	return DialEx(remote, false)
-}
-
 // DialEx connects to the node with remote node id.
 func DialEx(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
+	return dial(remote, isAnonymous, false)
+}
+
+// DialDirect connects to the address at which the node serves RPC without multiplexing.
+func DialDirect(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
+	return dial(remote, isAnonymous, true)
+}
+
+func dial(remote proto.NodeID, isAnonymous, isDirect bool) (conn net.Conn, err error) {
 	var rawNodeID = remote.ToRawNodeID()
 	if rawNodeID == nil {
 		return nil, fmt.Errorf("invalid node id %q", remote)
@@ -192,7 +196,11 @@ func DialEx(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
 		return
 	}
 
-	nodeAddr, err := defaultResolver.Resolve(rawNodeID)
+	resolve := defaultResolver.Resolve
+	if isDirect {
+		resolve = defaultResolver.ResolveDirect
+	}
+	nodeAddr, err := resolve(rawNodeID)
 	if err != nil {
 		err = fmt.Errorf("resolve %s failed: %w", rawNodeID.String(), err)
 		return

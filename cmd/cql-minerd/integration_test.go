@@ -44,7 +44,6 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
-	"github.com/CovenantSQL/CovenantSQL/naconn"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
@@ -86,14 +85,6 @@ func init() {
 		"Benchmark with with direct RPC protocol.")
 	flag.StringVar(&benchMinerConfigDir, "bench-miner-config-dir", "",
 		"Benchmark custome miner config directory.")
-}
-
-func TestMain(m *testing.M) {
-	flag.Parse()
-	if benchMinerDirectRPC {
-		naconn.RegisterResolver(rpc.NewDirectResolver())
-	}
-	os.Exit(m.Run())
 }
 
 func startNodes() {
@@ -636,6 +627,20 @@ func TestFullProcess(t *testing.T) {
 		_, err = dbFollower.Exec("INSERT INTO test VALUES(2)")
 		So(err, ShouldNotBeNil)
 
+		// test the direct RPC of the miners, the leader gets the write and a follower the read
+		dsnCfgDirect := dsnCfgMix
+		dsnCfgDirect.UseDirectRPC = true
+		dbDirect, err := sql.Open("covenantsql", dsnCfgDirect.FormatDSN())
+		So(err, ShouldBeNil)
+		defer dbDirect.Close()
+
+		_, err = dbDirect.Exec("INSERT INTO test VALUES(2)")
+		So(err, ShouldBeNil)
+
+		err = dbDirect.QueryRow("SELECT * FROM test LIMIT 1").Scan(&result)
+		So(err, ShouldBeNil)
+		So(result, ShouldEqual, 4)
+
 		// TODO(lambda): Drop database
 	})
 }
@@ -797,6 +802,17 @@ func benchDB(b *testing.B, db *sql.DB, createDB bool) {
 	}
 }
 
+// benchDSN returns the DSN with the protocol that the flags of the benchmark select.
+func benchDSN(dsn string) string {
+	if !benchMinerDirectRPC {
+		return dsn
+	}
+	dsnCfg, err := client.ParseDSN(dsn)
+	So(err, ShouldBeNil)
+	dsnCfg.UseDirectRPC = true
+	return dsnCfg.FormatDSN()
+}
+
 func benchMiner(b *testing.B, minerCount uint16) {
 	log.Warnf("benchmark for %d Miners, BypassSignature: %v", minerCount, benchBypassSignature)
 	asymmetric.BypassSignature = benchBypassSignature
@@ -858,13 +874,7 @@ func benchMiner(b *testing.B, minerCount uint16) {
 		dsn = os.Getenv("DSN")
 	}
 
-	if benchMinerDirectRPC {
-		dsnCfg, err := client.ParseDSN(dsn)
-		So(err, ShouldBeNil)
-		dsnCfg.UseDirectRPC = true
-		dsn = dsnCfg.FormatDSN()
-	}
-
+	dsn = benchDSN(dsn)
 	db, err := sql.Open("covenantsql", dsn)
 	So(err, ShouldBeNil)
 
@@ -984,7 +994,7 @@ func benchOutsideMinerWithTargetMinerList(
 		dsn = os.Getenv("DSN")
 	}
 
-	db, err := sql.Open("covenantsql", dsn)
+	db, err := sql.Open("covenantsql", benchDSN(dsn))
 	So(err, ShouldBeNil)
 
 	benchDB(b, db, minerCount > 0)

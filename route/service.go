@@ -105,8 +105,8 @@ func (DHT *DHTService) Ping(req *proto.PingReq, resp *proto.PingResp) (err error
 	}
 
 	// BP node is not permitted to set by RPC
-	if req.Node.Role == proto.Leader || req.Node.Role == proto.Follower {
-		err = fmt.Errorf("setting %s node is not permitted", req.Node.Role.String())
+	if req.Node.Role == proto.Leader || req.Node.Role == proto.Follower || IsBPNodeID(req.Node.ID.ToRawNodeID()) {
+		err = fmt.Errorf("setting block producer %s is not permitted", req.Node.ID)
 		log.Error(err)
 		return
 	}
@@ -121,6 +121,13 @@ func (DHT *DHTService) Ping(req *proto.PingReq, resp *proto.PingResp) (err error
 	// Checking MinNodeIDDifficulty
 	if req.Node.ID.Difficulty() < conf.GConf.MinNodeIDDifficulty {
 		err = fmt.Errorf("node: %s difficulty too low", req.Node.ID)
+		log.Error(err)
+		return
+	}
+
+	// Only the owner of a node may register it
+	if err = req.Verify(); err != nil {
+		err = fmt.Errorf("verify registration of node %s failed: %w", req.Node.ID, err)
 		log.Error(err)
 		return
 	}

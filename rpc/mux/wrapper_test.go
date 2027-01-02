@@ -31,6 +31,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	"github.com/CovenantSQL/CovenantSQL/utils"
@@ -83,11 +84,14 @@ func TestCaller_CallNode(t *testing.T) {
 
 	client := NewCaller()
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 
 	respA := new(proto.PingResp)
@@ -118,17 +122,17 @@ func TestCaller_CallNode(t *testing.T) {
 		log.Debugf("\nnode1 %##v \nnode2 %##v", node1, node2)
 	})
 
+	// PingBP signs with the local key, which is not the one of node1
 	err = PingBP(node1, conf.GConf.BP.NodeID)
-	//err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), verifier.ErrSignatureNotMatch.Error()) {
+		t.Fatalf("the local node registers another one: %v", err)
 	}
 	//log.Debugf("respA2: %v", respA)
 
-	// call with canceled context
+	// call with canceled context, its response can still arrive during the next call
 	ctx, contextCancel := context.WithCancel(context.Background())
 	contextCancel()
-	err = client.CallNodeWithContext(ctx, conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
+	err = client.CallNodeWithContext(ctx, conf.GConf.BP.NodeID, "DHT.Ping", reqA, new(proto.PingResp))
 	if err == nil {
 		t.Fatal("this call should failed, but actually not")
 	} else {
@@ -220,11 +224,14 @@ func TestNewPersistentCaller(t *testing.T) {
 
 	client := NewPersistentCaller(conf.GConf.BP.NodeID)
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 
 	if client.TargetID != conf.GConf.BP.NodeID {
@@ -431,11 +438,14 @@ func BenchmarkPersistentCaller_Call(b *testing.B) {
 
 	client := NewPersistentCaller(conf.GConf.BP.NodeID)
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "1.1.1.1:1"
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		b.Fatal(err)
 	}
 
 	respA := new(proto.PingResp)

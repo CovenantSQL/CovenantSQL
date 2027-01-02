@@ -160,12 +160,21 @@ func FindNodeInBP(id *proto.RawNodeID) (node *proto.Node, err error) {
 
 // PingBP Send DHT.Ping Request with Anonymous ETLS session.
 func PingBP(node *proto.Node, BPNodeID proto.NodeID) (err error) {
-	client := NewCaller()
+	privKey, err := kms.GetLocalPrivateKey()
+	if err != nil {
+		err = fmt.Errorf("get local private key failed: %w", err)
+		return
+	}
 
 	req := &proto.PingReq{
 		Node: *node,
 	}
+	if err = req.Sign(privKey); err != nil {
+		err = fmt.Errorf("sign DHT.Ping failed: %w", err)
+		return
+	}
 
+	client := NewCaller()
 	resp := new(proto.PingResp)
 	err = client.CallNode(BPNodeID, "DHT.Ping", req, resp)
 	if err != nil {

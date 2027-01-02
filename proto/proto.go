@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 )
 
 //go:generate hsp
@@ -52,10 +54,24 @@ type Envelope struct {
 	_ctx    context.Context
 }
 
-// PingReq is Ping RPC request.
+// PingReq is Ping RPC request. The owner of the node signs it, because the session is anonymous.
 type PingReq struct {
 	Node Node
+	verifier.DefaultHashSignVerifierImpl
 	Envelope
+}
+
+// Sign signs the node.
+func (r *PingReq) Sign(signer *asymmetric.PrivateKey) error {
+	return r.DefaultHashSignVerifierImpl.Sign(&r.Node, signer)
+}
+
+// Verify checks that the owner of the node has signed it.
+func (r *PingReq) Verify() error {
+	if r.Node.PublicKey == nil || r.Signee == nil || !r.Signee.IsEqual(r.Node.PublicKey) {
+		return verifier.ErrSignatureNotMatch
+	}
+	return r.DefaultHashSignVerifierImpl.Verify(&r.Node)
 }
 
 // PingResp is Ping RPC response, i.e. Pong.

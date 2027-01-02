@@ -29,7 +29,9 @@ import (
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
+	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	. "github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/utils"
@@ -97,12 +99,15 @@ func TestDHTService_FindNeighbor_FindNode(t *testing.T) {
 	})
 
 	node1 := NewNode()
-	node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 	node1.Addr = "node1 addr"
 	node1.Role = Miner
 
 	reqA := &PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 	respA := new(PingResp)
 	err = client.Call("DHT.Ping", reqA, respA)
@@ -129,10 +134,13 @@ func TestDHTService_FindNeighbor_FindNode(t *testing.T) {
 	})
 
 	node2 := NewNode()
-	node2.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer2, _ := node2.InitNodeCryptoInfo(100 * time.Millisecond)
 
 	reqB := &PingReq{
 		Node: *node2,
+	}
+	if err = reqB.Sign(signer2); err != nil {
+		t.Fatal(err)
 	}
 	respB := new(PingResp)
 	err = client.Call("DHT.Ping", reqB, respB)
@@ -233,10 +241,13 @@ func TestDHTService_Ping(t *testing.T) {
 
 	NewNodeIDDifficultyTimeout = 100 * time.Millisecond
 	node1 := NewNode()
-	node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 
 	reqA := &PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		t.Fatal(err)
 	}
 	respA := new(PingResp)
 	rc := rpc.NewClientWithCodec(utils.GetMsgPackClientCodec(client))
@@ -268,6 +279,64 @@ func TestDHTService_Ping(t *testing.T) {
 	}
 	log.Debugf("respA2: %v", respA2)
 	rc.Close()
+}
+
+func TestDHTService_PingOwner(t *testing.T) {
+	Convey("Only its owner should register a node, and nobody a block producer", t, func() {
+		defer utils.RemoveAll(DHTStorePath + "*")
+		var err error
+		conf.GConf, err = conf.LoadConfig("../test/node_0/config.yaml")
+		So(err, ShouldBeNil)
+		Once.Reset()
+		So(InitKMS(DHTStorePath+"2"), ShouldBeNil)
+		dht, err := NewDHTService(DHTStorePath+"3", new(consistent.KMSStorage), true)
+		So(err, ShouldBeNil)
+
+		ping := func(node Node, addr string, signer *asymmetric.PrivateKey) error {
+			req := &PingReq{Node: node}
+			if signer != nil {
+				So(req.Sign(signer), ShouldBeNil)
+			}
+			req.Node.Addr = addr
+			return dht.Ping(req, new(PingResp))
+		}
+		addrOf := func(id NodeID) string {
+			node, err := dht.Consistent.GetNode(string(id))
+			So(err, ShouldBeNil)
+			return node.Addr
+		}
+
+		node := NewNode()
+		owner, err := node.InitNodeCryptoInfo(100 * time.Millisecond)
+		So(err, ShouldBeNil)
+		stranger, err := NewNode().InitNodeCryptoInfo(100 * time.Millisecond)
+		So(err, ShouldBeNil)
+		for _, addr := range []string{"first", "second"} {
+			node.Addr = addr
+			So(ping(*node, addr, owner), ShouldBeNil)
+			So(addrOf(node.ID), ShouldEqual, addr)
+		}
+		So(ping(*node, "other", nil), ShouldWrap, verifier.ErrSignatureNotMatch)
+		So(ping(*node, "other", owner), ShouldWrap, verifier.ErrHashValueNotMatch)
+		node.Addr = "other"
+		So(ping(*node, "other", stranger), ShouldWrap, verifier.ErrSignatureNotMatch)
+		forged := &PingReq{Node: *node}
+		So(forged.Sign(stranger), ShouldBeNil)
+		forged.Signee = node.PublicKey
+		So(dht.Ping(forged, new(PingResp)), ShouldWrap, verifier.ErrSignatureNotMatch)
+		node.Role = Leader
+		So(ping(*node, "other", owner).Error(), ShouldContainSubstring, "not permitted")
+		So(addrOf(node.ID), ShouldEqual, "second")
+
+		// Another role in the request does not help, and neither does the right key
+		bp := conf.GConf.SeedBPNodes[0]
+		bpKey, err := kms.LoadPrivateKey("../test/node_0/private.key", nil)
+		So(err, ShouldBeNil)
+		bpAddr := bp.Addr
+		bp.Role, bp.Addr = Miner, "other"
+		So(ping(bp, "other", bpKey).Error(), ShouldContainSubstring, "not permitted")
+		So(addrOf(bp.ID), ShouldEqual, bpAddr)
+	})
 }
 
 func TestPermitCheckFunc(t *testing.T) {

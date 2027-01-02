@@ -32,6 +32,7 @@ route.InitKMS(PubKeyStoreFile)
 reqA := &proto.PingReq{
     Node: AliceNode,
 }
+reqA.Sign(AlicePrivateKey)
 respA := new(proto.PingResp)
 rpc.NewCaller().CallNode(Tracker.NodeID, "DHT.Ping", reqA, respA)
 
@@ -187,6 +188,7 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	"github.com/CovenantSQL/CovenantSQL/rpc"
@@ -232,19 +234,28 @@ func main() {
 	// Start Node RPC server
 	go server.Serve()
 
-	// Register Node public key, addr to Tracker(BP)
-	for _, n := range conf.GConf.KnownNodes {
-		client := rpc.NewCaller()
-		reqA := &proto.PingReq{
-			Node: n,
-		}
-		respA := new(proto.PingResp)
-		err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Debugf("respA: %v", respA)
+	// Register the public key and the addr of this node to Tracker(BP)
+	thisNode, err := kms.GetNodeInfo(conf.GConf.ThisNodeID)
+	if err != nil {
+		log.Fatal(err)
 	}
+	signer, err := kms.GetLocalPrivateKey()
+	if err != nil {
+		log.Fatal(err)
+	}
+	reqA := &proto.PingReq{
+		Node: *thisNode,
+	}
+	if err = reqA.Sign(signer); err != nil {
+		log.Fatal(err)
+	}
+	client := rpc.NewCaller()
+	respA := new(proto.PingResp)
+	err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Debugf("respA: %v", respA)
 
 	// Read target node and connect to it
 	scanner := bufio.NewScanner(os.Stdin)

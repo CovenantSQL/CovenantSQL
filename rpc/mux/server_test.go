@@ -299,10 +299,13 @@ func TestEncPingFindNeighbor(t *testing.T) {
 	}
 
 	node1 := proto.NewNode()
-	_ = node1.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer1, _ := node1.InitNodeCryptoInfo(100 * time.Millisecond)
 
 	reqA := &proto.PingReq{
 		Node: *node1,
+	}
+	if err = reqA.Sign(signer1); err != nil {
+		log.Fatal(err)
 	}
 
 	respA := new(proto.PingResp)
@@ -313,10 +316,13 @@ func TestEncPingFindNeighbor(t *testing.T) {
 	log.Debugf("respA: %v", respA)
 
 	node2 := proto.NewNode()
-	_ = node2.InitNodeCryptoInfo(100 * time.Millisecond)
+	signer2, _ := node2.InitNodeCryptoInfo(100 * time.Millisecond)
 
 	reqB := &proto.PingReq{
 		Node: *node2,
+	}
+	if err = reqB.Sign(signer2); err != nil {
+		log.Fatal(err)
 	}
 
 	respB := new(proto.PingResp)

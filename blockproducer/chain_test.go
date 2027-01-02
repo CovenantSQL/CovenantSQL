@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sort"
 	"testing"
 	"time"
 
@@ -544,6 +545,54 @@ func TestChain(t *testing.T) {
 					So(chain, ShouldNotBeNil)
 					chain.stat()
 				})
+			})
+
+			Convey("The index should follow a switch of the head branch", func() {
+				// Only fork #1 holds this transaction. It takes two blocks to become the head.
+				t5, err := newTransfer(nonce+2, priv1, addr1, addr2, 1)
+				So(err, ShouldBeNil)
+				head := chain.headBranch.head
+				So(len(chain.branches), ShouldEqual, 2)
+				for i := uint32(8); i <= 9; i++ {
+					fork := chain.branches[1-chain.headIndex].makeArena()
+					fork.addTx(t5)
+					_, bl, err = fork.produceBlock(
+						i, begin.Add(time.Duration(i)*chain.period).UTC(), addr1, priv1)
+					So(err, ShouldBeNil)
+					So(chain.pushBlock(bl), ShouldBeNil)
+				}
+				So(chain.headBranch.head.hasAncestor(head), ShouldBeFalse)
+
+				var indexed, expected []string
+				rows, err := chain.storage.Reader().Query(`SELECT "hash" FROM "indexed_blocks"
+	UNION ALL SELECT "block_hash" || "hash" FROM "indexed_transactions"`)
+				So(err, ShouldBeNil)
+				defer rows.Close()
+				for rows.Next() {
+					var v string
+					So(rows.Scan(&v), ShouldBeNil)
+					indexed = append(indexed, v)
+				}
+				So(rows.Err(), ShouldBeNil)
+				for _, n := range chain.headBranch.head.fetchNodeList(1) {
+					expected = append(expected, n.hash.String())
+					block, _, err := chain.fetchBlockByCount(n.count)
+					So(err, ShouldBeNil)
+					for _, tx := range block.Transactions {
+						expected = append(expected, n.hash.String()+tx.Hash().String())
+					}
+				}
+				sort.Strings(indexed)
+				sort.Strings(expected)
+				So(indexed, ShouldResemble, expected)
+
+				for i := uint32(10); i < 20; i++ {
+					err = chain.produceBlock(begin.Add(time.Duration(i) * chain.period).UTC())
+					So(err, ShouldBeNil)
+				}
+				state, err := chain.queryTxState(t5.Hash())
+				So(err, ShouldBeNil)
+				So(state, ShouldEqual, pi.TransactionStateConfirmed)
 			})
 
 			Convey("The chain head should switch to fork #1 if it grows to count 7", func() {

@@ -54,7 +54,7 @@ func TestCreateJSON(t *testing.T) {
 		out.Reset()
 		meta = client.ResourceMeta{}
 		runCreate(CmdCreate, []string{`{"EncryptionKey":"key","encrypt-key":"","EVENTUAL-CONSISTENCY":true,
-			"space":4,"memory":5,"GasPrice":2}`})
+			"node":0,"space":4,"memory":5,"GasPrice":2}`})
 		So(out.String(), ShouldContainSubstring, "request node count") // all keys were accepted
 		So(meta, ShouldResemble, client.ResourceMeta{
 			Space:                  4,
@@ -68,7 +68,7 @@ func TestCreateJSON(t *testing.T) {
 		out.Reset()
 		meta = client.ResourceMeta{}
 		miner := proto.AccountAddress{1}
-		runCreate(CmdCreate, []string{`{"TargetMiners":["` + miner.String() + `"],"Space":4,"Memory":5,"LoadAvgPerCPU":1.5,
+		runCreate(CmdCreate, []string{`{"TargetMiners":["` + miner.String() + `"],"Node":0,"Space":4,"Memory":5,"LoadAvgPerCPU":1.5,
 			"EncryptionKey":"key","UseEventualConsistency":true,"ConsistencyLevel":0.5,"IsolationLevel":1,
 			"GasPrice":2,"AdvancePayment":3}`})
 		So(out.String(), ShouldContainSubstring, "request node count") // all keys were accepted

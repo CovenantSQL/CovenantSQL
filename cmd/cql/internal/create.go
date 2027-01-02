@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 )
 
 var meta client.ResourceMeta
@@ -105,7 +106,7 @@ func runCreate(cmd *Command, args []string) {
 	}
 
 	for _, miner := range targetMiners.Values {
-		targetMiner, err := parseAddress(miner)
+		targetMiner, err := proto.ParseAccountAddress(miner)
 		if err != nil {
 			ConsoleLog.Error("create target-miners param has invalid node address: ", miner)
 			SetExitStatus(1)
@@ -124,7 +125,7 @@ func runCreate(cmd *Command, args []string) {
 	if len(args) == 1 && args[0] != "" {
 		// fill the meta with params
 		if err := json.Unmarshal([]byte(args[0]), &meta); err != nil {
-			ConsoleLog.Error("create node json param is not valid")
+			ConsoleLog.WithError(err).Error("create node json param is not valid")
 			SetExitStatus(1)
 			return
 		}

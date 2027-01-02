@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
 
@@ -84,14 +85,14 @@ func runGrant(cmd *Command, args []string) {
 		return
 	}
 
-	targetUser, err := parseAddress(toUser)
+	targetUser, err := proto.ParseAccountAddress(toUser)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target user address is not valid")
 		SetExitStatus(1)
 		return
 	}
 
-	targetChain, err := parseAddress(dbID)
+	targetChain, err := proto.ParseAccountAddress(dbID)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target dsn address is not valid")
 		SetExitStatus(1)

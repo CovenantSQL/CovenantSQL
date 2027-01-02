@@ -19,16 +19,38 @@ package rpc
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/rpc"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 )
 
-type pooledClient struct {
+// physicalClient is a client that knows whether its connection is broken.
+type physicalClient struct {
 	*rpc.Client
+	conn *pooledConn
+}
+
+// pooledConn records that reading failed. The rpc.Client, which always reads, sends nothing after
+// that, but it only tells so to the next call.
+type pooledConn struct {
+	net.Conn
+	broken atomic.Bool
+}
+
+func (c *pooledConn) Read(b []byte) (n int, err error) {
+	if n, err = c.Conn.Read(b); err != nil {
+		c.broken.Store(true)
+	}
+	return
+}
+
+type pooledClient struct {
+	*physicalClient
 
 	// Fields for pooling
 	sync.Mutex
@@ -59,7 +81,7 @@ func (c *pooledClient) Call(serviceMethod string, args interface{}, reply interf
 func (c *pooledClient) Close() error {
 	c.Lock()
 	if c.freelist != nil && c.lastErr == nil {
-		err := c.freelist.put(c.Client) // unwrap
+		err := c.freelist.put(c.physicalClient) // unwrap
 		c.freelist = nil
 		c.Unlock()
 		return err
@@ -71,7 +93,7 @@ func (c *pooledClient) Close() error {
 type freelist struct {
 	sync.RWMutex
 	target proto.NodeID
-	freeCh chan *rpc.Client
+	freeCh chan *physicalClient
 }
 
 func (l *freelist) close() error {
@@ -91,7 +113,7 @@ func (l *freelist) close() error {
 	return nil
 }
 
-func (l *freelist) put(cli *rpc.Client) (err error) {
+func (l *freelist) put(cli *physicalClient) (err error) {
 	l.RLock() // note that this is read op on the freelist aspect
 	defer l.RUnlock()
 	select {
@@ -102,19 +124,26 @@ func (l *freelist) put(cli *rpc.Client) (err error) {
 	return
 }
 
-func (l *freelist) getFree() (cli *rpc.Client, ok bool) {
+// getFree returns an idle client, and closes those whose connection broke while they were idle.
+func (l *freelist) getFree() (cli *physicalClient, ok bool) {
 	l.RLock()
 	defer l.RUnlock()
-	select {
-	case cli, ok = <-l.freeCh:
-	default:
+	for {
+		select {
+		case cli = <-l.freeCh:
+			if !cli.conn.broken.Load() {
+				return cli, true
+			}
+			_ = cli.Close()
+		default:
+			return nil, false
+		}
 	}
-	return
 }
 
 func (l *freelist) get() (cli Client, err error) {
 	var (
-		raw *rpc.Client
+		raw *physicalClient
 		ok  bool
 	)
 	if raw, ok = l.getFree(); !ok {
@@ -123,8 +152,8 @@ func (l *freelist) get() (cli Client, err error) {
 		}
 	}
 	return &pooledClient{
-		Client:   raw, // wrap
-		freelist: l,
+		physicalClient: raw, // wrap
+		freelist:       l,
 	}, nil
 }
 
@@ -135,12 +164,13 @@ func (l *freelist) len() int {
 	return len(l.freeCh)
 }
 
-func (l *freelist) newClient() (*rpc.Client, error) {
+func (l *freelist) newClient() (*physicalClient, error) {
 	conn, err := DialDirect(l.target, false)
 	if err != nil {
 		return nil, fmt.Errorf("dialing new connection failed: %w", err)
 	}
-	return NewClient(conn), err
+	pooled := &pooledConn{Conn: conn}
+	return &physicalClient{Client: NewClient(pooled), conn: pooled}, nil
 }
 
 // ClientPool is the struct type of connection pool.
@@ -156,7 +186,7 @@ func (p *ClientPool) loadFreeList(id proto.NodeID) (list *freelist, ok bool) {
 	}
 	v, ok = p.nodeFreeLists.LoadOrStore(id, &freelist{
 		target: id,
-		freeCh: make(chan *rpc.Client, conf.MaxRPCPoolPhysicalConnection),
+		freeCh: make(chan *physicalClient, conf.MaxRPCPoolPhysicalConnection),
 	})
 	list = v.(*freelist)
 	return

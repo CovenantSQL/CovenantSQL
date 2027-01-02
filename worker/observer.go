@@ -28,16 +28,15 @@ import (
 // ObserverFetchBlock handles observer fetch block logic.
 func (rpc *DBMSRPCService) ObserverFetchBlock(req *ObserverFetchBlockReq, resp *ObserverFetchBlockResp) (err error) {
 	subscriberID := req.GetNodeID().ToNodeID()
-	resp.Block, resp.Count, err = rpc.dbms.observerFetchBlock(req.DatabaseID, subscriberID, req.Count)
+	resp.Block, resp.Count, resp.Height, err = rpc.dbms.observerFetchBlock(req.DatabaseID, subscriberID, req.Count)
 	return
 }
 
 func (dbms *DBMS) observerFetchBlock(dbID proto.DatabaseID, nodeID proto.NodeID, count int32) (
-	block *types.Block, realCount int32, err error) {
+	block *types.Block, realCount int32, height int32, err error) {
 	var (
 		pubKey *asymmetric.PublicKey
 		addr   proto.AccountAddress
-		height int32
 	)
 
 	// node parameters

@@ -104,7 +104,7 @@ func (w *subscribeWorker) pull(count int32) (err error) {
 		return
 	}
 
-	if err = w.s.addBlock(w.dbID, count, resp.Block); err != nil {
+	if err = w.s.addBlock(w.dbID, count, resp.Height, resp.Block); err != nil {
 		return
 	}
 

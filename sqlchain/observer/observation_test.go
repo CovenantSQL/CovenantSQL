@@ -481,7 +481,7 @@ func TestFullProcess(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// remove previous observation result
-		_ = os.Remove(FJ(testWorkingDir, "./observation/node_observer/observer.db"))
+		utils.RemoveAll(FJ(testWorkingDir, "./observation/node_observer", dbFileName+"*"))
 
 		var observerCmd *utils.CMD
 		observerCmd, err = utils.RunCommandNB(
@@ -517,12 +517,17 @@ func TestFullProcess(t *testing.T) {
 		So(ensureSuccess(res.Interface("block")), ShouldNotBeNil)
 		So(ensureSuccess(res.Int("block", "height")), ShouldEqual, 0)
 		genesisHash := ensureSuccess(res.String("block", "hash")).(string)
+		genesisTime := ensureSuccess(res.Float("block", "timestamp")).(float64)
 
 		res, err = getJSON("v1/head/%v", dbID)
 		So(err, ShouldBeNil)
 		So(ensureSuccess(res.Interface("block")), ShouldNotBeNil)
 		maxHeight := ensureSuccess(res.Int("block", "height")).(int)
 		So(maxHeight, ShouldBeGreaterThan, 0)
+
+		// the height is the one in the chain, although the observer is configured with another period
+		headTime := ensureSuccess(res.Float("block", "timestamp")).(float64)
+		So(maxHeight, ShouldEqual, int((headTime-genesisTime)/float64(conf.GConf.SQLChainPeriod.Milliseconds())))
 
 		// test get first containable block
 		var (

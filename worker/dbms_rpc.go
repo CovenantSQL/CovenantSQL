@@ -35,8 +35,9 @@ type ObserverFetchBlockReq struct {
 
 // ObserverFetchBlockResp defines the response for observer to fetch block.
 type ObserverFetchBlockResp struct {
-	Count int32 // sqlchain block serial number since genesis block (0)
-	Block *types.Block
+	Count  int32 // sqlchain block serial number since genesis block (0)
+	Height int32 // height of the block in the sqlchain
+	Block  *types.Block
 }
 
 // DBMSRPCService is the rpc endpoint of database management.

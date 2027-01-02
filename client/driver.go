@@ -286,6 +286,10 @@ func WaitBPDatabaseCreation(
 					// err == nil (connect to Miner OK)
 					return
 				}
+				if strings.Contains(err.Error(), "cannot write") || strings.Contains(err.Error(), "disallowed query") {
+					// The miner knows the database, and waiting does not change what the user may run.
+					return nil
+				}
 			}
 			fmt.Printf("\rQuerying SQLChain Profile %vs", count*int(period.Seconds()))
 		case <-ctx.Done():

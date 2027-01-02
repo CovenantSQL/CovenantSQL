@@ -48,6 +48,9 @@ const (
 // because all chains share a LevelDB that outlives a test.
 var testDSN string
 
+// testDBMS is the DBMS of the miner that startTestService starts.
+var testDBMS *worker.DBMS
+
 var (
 	rootHash                      = hash.Hash{}
 	stubNextNonce pi.AccountNonce = 1
@@ -117,6 +120,8 @@ func startTestService() (stopTestService func(), tempDir string, err error) {
 	if dbms, err = worker.NewDBMS(cfg); err != nil {
 		return
 	}
+
+	testDBMS = dbms
 
 	stopTestService = func() {
 		if dbms != nil {

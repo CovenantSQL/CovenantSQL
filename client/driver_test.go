@@ -294,10 +294,28 @@ func TestWaitDBCreation(t *testing.T) {
 		defer stopTestService()
 		defer stopPeersUpdater()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
+
+		// a user who cannot run the query of the check does not have to wait
+		cfg, err := ParseDSN(testDSN)
+		So(err, ShouldBeNil)
+		_, pubKey, err := getKeys()
+		So(err, ShouldBeNil)
+		addr, err := crypto.PubKeyHash(pubKey)
+		So(err, ShouldBeNil)
+		for _, perm := range []*types.UserPermission{
+			{Role: types.Read},
+			{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}},
+		} {
+			err = testDBMS.UpdatePermission(proto.DatabaseID(cfg.DatabaseID), addr,
+				&types.PermStat{Permission: perm, Status: types.Normal})
+			So(err, ShouldBeNil)
+			err = WaitDBCreation(ctx, testDSN)
+			So(err, ShouldBeNil)
+		}
 
 		_, dsn, err = Create(ResourceMeta{})
 		So(err, ShouldBeNil)

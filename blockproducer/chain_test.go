@@ -336,6 +336,20 @@ func TestChain(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(resp.State, ShouldEqual, pi.TransactionStateConfirmed)
 			})
+
+			Convey("QueryTxState sees a transaction right after AddTx returns", func() {
+				chain.goFunc(chain.processTxs)
+				for nonce := pi.AccountNonce(1); nonce <= 5; nonce++ {
+					tx, err := newTransfer(nonce, priv1, addr1, addr2, 1)
+					So(err, ShouldBeNil)
+					err = rpcService.AddTx(&types.AddTxReq{Tx: tx}, &types.AddTxResp{})
+					So(err, ShouldBeNil)
+					resp := &types.QueryTxStateResp{}
+					err = rpcService.QueryTxState(&types.QueryTxStateReq{Hash: tx.Hash()}, resp)
+					So(err, ShouldBeNil)
+					So(resp.State, ShouldEqual, pi.TransactionStatePending)
+				}
+			})
 		})
 
 		Convey("Multiple provide service", func() {

@@ -277,7 +277,7 @@ func BenchmarkKVServer_GetAllNodeInfo(b *testing.B) {
 
 	// init nodes
 	log.Info("init peers")
-	_, _, _, err = initNodePeers(nodeID, pubKeyStorePath)
+	_, err = initNodePeers(nodeID, pubKeyStorePath)
 	if err != nil {
 		return
 	}

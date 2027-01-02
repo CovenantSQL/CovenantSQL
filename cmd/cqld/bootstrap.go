@@ -64,7 +64,7 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 
 	// init nodes
 	log.WithField("node", nodeID).Info("init peers")
-	_, peers, thisNode, err := initNodePeers(nodeID, conf.GConf.PubKeyStoreFile)
+	peers, err := initNodePeers(nodeID, conf.GConf.PubKeyStoreFile)
 	if err != nil {
 		log.WithError(err).Error("init nodes and peers failed")
 		return
@@ -80,6 +80,9 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 			log.WithError(err).Fatal("register node to BP")
 			return
 		}
+	} else if _, found := peers.Find(nodeID); !found {
+		// Check the local node before the databases store the block producers and the genesis block
+		return bp.ErrLocalNodeNotFound
 	}
 
 	var server *rpc.Server
@@ -112,7 +115,7 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 
 		// init dht node server
 		log.Info("init consistent runtime")
-		kvServer := NewKVServer(thisNode.ID, peers, st, dhtGossipTimeout)
+		kvServer := NewKVServer(nodeID, peers, st, dhtGossipTimeout)
 		dht, err := route.NewDHTService(conf.GConf.DHTFileName, kvServer, true)
 		if err != nil {
 			log.WithError(err).Error("init consistent hash failed")

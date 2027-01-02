@@ -136,7 +136,11 @@ func runCreate(cmd *Command, args []string) {
 			for k, v := range tempMeta {
 				switch strings.ToLower(k) {
 				case "targetminers":
-					_ = json.Unmarshal(v, &meta.TargetMiners)
+					if err := json.Unmarshal(v, &meta.TargetMiners); err != nil {
+						ConsoleLog.WithError(err).Error("create node json param is not valid")
+						SetExitStatus(1)
+						return
+					}
 				case "loadavgpercpu":
 					_ = json.Unmarshal(v, &meta.LoadAvgPerCPU)
 				case "encryptionkey":

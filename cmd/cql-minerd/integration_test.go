@@ -87,11 +87,6 @@ func init() {
 		"Benchmark custome miner config directory.")
 }
 
-func TestMain(m *testing.M) {
-	flag.Parse()
-	os.Exit(m.Run())
-}
-
 func startNodes() {
 	ctx := context.Background()
 
@@ -807,6 +802,18 @@ func benchDB(b *testing.B, db *sql.DB, createDB bool) {
 	}
 }
 
+func openBenchDB(dsn string) *sql.DB {
+	if benchMinerDirectRPC {
+		dsnCfg, err := client.ParseDSN(dsn)
+		So(err, ShouldBeNil)
+		dsnCfg.UseDirectRPC = true
+		dsn = dsnCfg.FormatDSN()
+	}
+	db, err := sql.Open("covenantsql", dsn)
+	So(err, ShouldBeNil)
+	return db
+}
+
 func benchMiner(b *testing.B, minerCount uint16) {
 	log.Warnf("benchmark for %d Miners, BypassSignature: %v", minerCount, benchBypassSignature)
 	asymmetric.BypassSignature = benchBypassSignature
@@ -868,15 +875,7 @@ func benchMiner(b *testing.B, minerCount uint16) {
 		dsn = os.Getenv("DSN")
 	}
 
-	if benchMinerDirectRPC {
-		dsnCfg, err := client.ParseDSN(dsn)
-		So(err, ShouldBeNil)
-		dsnCfg.UseDirectRPC = true
-		dsn = dsnCfg.FormatDSN()
-	}
-
-	db, err := sql.Open("covenantsql", dsn)
-	So(err, ShouldBeNil)
+	db := openBenchDB(dsn)
 
 	// wait for creation
 	var ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
@@ -994,10 +993,7 @@ func benchOutsideMinerWithTargetMinerList(
 		dsn = os.Getenv("DSN")
 	}
 
-	db, err := sql.Open("covenantsql", dsn)
-	So(err, ShouldBeNil)
-
-	benchDB(b, db, minerCount > 0)
+	benchDB(b, openBenchDB(dsn), minerCount > 0)
 }
 
 func BenchmarkClientOnly(b *testing.B) {

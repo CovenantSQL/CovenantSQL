@@ -249,7 +249,8 @@ func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	return
 }
 
-// checkDatabase runs a query on the miner to see whether it serves the database to this account.
+// checkDatabase runs a query on the miner to see whether it serves the database to this account. If
+// the account may only run other queries, it does not ask the miner.
 func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfile) (err error) {
 	const query = "SHOW TABLES"
 
@@ -265,8 +266,8 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 		if u.Address != addr {
 			continue
 		}
-		if _, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}}); disallowed {
-			// the miner would refuse the query forever
+		_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}})
+		if disallowed && u.Status.EnableQuery() {
 			return nil
 		}
 		if !u.Permission.HasWritePermission() {

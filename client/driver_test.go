@@ -308,32 +308,40 @@ func TestWaitDBCreation(t *testing.T) {
 		addr, err := crypto.PubKeyHash(pubKey)
 		So(err, ShouldBeNil)
 		defer func() { stubUsers = nil }()
+		other := &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}
 		for _, c := range []struct {
-			dsn   string
-			perm  *types.UserPermission
-			ready bool
+			dsn    string
+			perm   *types.UserPermission
+			status types.Status
+			ready  bool
 		}{
-			{testDSN, &types.UserPermission{Role: types.Admin}, true},
-			{testDSN, &types.UserPermission{Role: types.Read}, true},
-			{testDSN, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}, true},
-			{testDSN, &types.UserPermission{Role: types.Void}, false},
-			{dsn, &types.UserPermission{Role: types.Admin}, false},
-			{dsn, &types.UserPermission{Role: types.Read}, false},
+			{testDSN, &types.UserPermission{Role: types.Admin}, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Write}, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Read}, types.Normal, true},
+			{testDSN, other, types.Normal, true},
+			{testDSN, other, types.UnknownStatus, false},
+			{testDSN, &types.UserPermission{Role: types.Void}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.Admin}, types.Normal, false},
+			{dsn, &types.UserPermission{Role: types.Read, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
 		} {
 			cfg, err := ParseDSN(c.dsn)
 			So(err, ShouldBeNil)
 			dbID := proto.DatabaseID(cfg.DatabaseID)
 			stubUsers = []*types.SQLChainUser{
-				{Address: proto.AccountAddress{1}, Permission: &types.UserPermission{Role: types.Write}},
-				{Address: addr, Permission: c.perm},
+				{Address: proto.AccountAddress{1}, Permission: other, Status: types.Normal},
+				{Address: addr, Permission: c.perm, Status: c.status},
 			}
 			if c.dsn == testDSN {
-				err = testDBMS.UpdatePermission(dbID, addr, &types.PermStat{Permission: c.perm, Status: types.Normal})
+				err = testDBMS.UpdatePermission(dbID, addr, &types.PermStat{Permission: c.perm, Status: c.status})
 				So(err, ShouldBeNil)
 			}
 			db, err := sql.Open("covenantsql", c.dsn)
 			So(err, ShouldBeNil)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			timeout := time.Second
+			if c.ready {
+				timeout = 10 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			err = WaitBPDatabaseCreation(ctx, dbID, db, 100*time.Millisecond)
 			cancel()
 			_ = db.Close()

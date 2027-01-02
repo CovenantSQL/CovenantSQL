@@ -25,7 +25,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/utils/log"
 )
 
-func initNodePeers(nodeID proto.NodeID, publicKeystorePath string) (nodes *[]proto.Node, peers *proto.Peers, thisNode *proto.Node, err error) {
+func initNodePeers(nodeID proto.NodeID, publicKeystorePath string) (nodes *[]proto.Node, peers *proto.Peers, err error) {
 	privateKey, err := kms.GetLocalPrivateKey()
 	if err != nil {
 		log.WithError(err).Fatal("get local private key failed")
@@ -53,7 +53,7 @@ func initNodePeers(nodeID proto.NodeID, publicKeystorePath string) (nodes *[]pro
 	err = peers.Sign(privateKey)
 	if err != nil {
 		log.WithError(err).Error("sign peers failed")
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	log.Debugf("peers:\n %#v\n", peers)
 
@@ -62,11 +62,11 @@ func initNodePeers(nodeID proto.NodeID, publicKeystorePath string) (nodes *[]pro
 
 	// set p route and public keystore
 	if conf.GConf.KnownNodes != nil {
-		for i, p := range conf.GConf.KnownNodes {
+		for _, p := range conf.GConf.KnownNodes {
 			rawNodeIDHash, err := hash.NewHashFromStr(string(p.ID))
 			if err != nil {
 				log.WithError(err).Error("load hash from node id failed")
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			log.WithFields(log.Fields{
 				"node": rawNodeIDHash.String(),
@@ -88,7 +88,6 @@ func initNodePeers(nodeID proto.NodeID, publicKeystorePath string) (nodes *[]pro
 			}
 			if p.ID == nodeID {
 				kms.SetLocalNodeIDNonce(rawNodeID.CloneBytes(), &p.Nonce)
-				thisNode = &conf.GConf.KnownNodes[i]
 			}
 		}
 	}

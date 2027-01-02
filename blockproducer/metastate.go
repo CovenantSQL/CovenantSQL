@@ -1095,26 +1095,25 @@ func (s *metaState) transferSQLChainTokenBalance(transfer *types.Transfer) (err 
 
 	for _, user := range sqlchain.Users {
 		if user.Address == transfer.Sender {
+			// What is left of the transfer after the arrears are paid
+			amount := transfer.Amount
 			// process arrears
 			if user.Arrears > 0 {
-				if user.Arrears <= transfer.Amount {
+				if user.Arrears <= amount {
 					for _, miner := range sqlchain.Miners {
-						newUserArrears := make([]*types.UserArrears, len(miner.UserArrears))
-						i := 0
+						var others []*types.UserArrears
 						for _, ua := range miner.UserArrears {
 							if ua.User == user.Address {
-								miner.PendingIncome += miner.UserArrears[i].Arrears
+								miner.PendingIncome += ua.Arrears
 							} else {
-								newUserArrears[i] = ua
-								i++
+								others = append(others, ua)
 							}
 						}
+						miner.UserArrears = others
 					}
+					amount -= user.Arrears
 					user.Arrears = 0
 					user.Status = types.Normal
-
-					transfer.Amount -= user.Arrears
-					account.TokenBalance[transfer.TokenType] -= user.Arrears
 				} else {
 					err = ErrInsufficientTransfer
 					log.WithFields(log.Fields{
@@ -1128,15 +1127,15 @@ func (s *metaState) transferSQLChainTokenBalance(transfer *types.Transfer) (err 
 			minDep := minDeposit(sqlchain.GasPrice, uint64(len(sqlchain.Miners)))
 			if user.Deposit < minDep {
 				diff := minDep - user.Deposit
-				if diff >= transfer.Amount {
-					user.Deposit += transfer.Amount
+				if diff >= amount {
+					user.Deposit += amount
 				} else {
 					user.Deposit = minDep
-					diff2 := transfer.Amount - diff
+					diff2 := amount - diff
 					user.AdvancePayment += diff2
 				}
 			} else {
-				err = safeAdd(&user.AdvancePayment, &transfer.Amount)
+				err = safeAdd(&user.AdvancePayment, &amount)
 				if err != nil {
 					return
 				}

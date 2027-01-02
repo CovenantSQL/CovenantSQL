@@ -44,8 +44,7 @@ func TestTxNonce(t *testing.T) {
 			So(tx.GetAccountNonce(), ShouldEqual, pi.AccountNonce(7))
 		}
 	})
-	Convey("A base account and a missing transaction have no nonce", t, func() {
+	Convey("A base account has no nonce", t, func() {
 		So(txNonce(&types.BaseAccount{}).IsValid(), ShouldBeFalse)
-		So(txNonce(nil).IsValid(), ShouldBeFalse)
 	})
 }

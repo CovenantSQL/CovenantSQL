@@ -240,9 +240,6 @@ func checkAndSign(req interface{}) (err error) {
 
 // txNonce returns the nonce field of tx, or the zero Value if tx has none.
 func txNonce(tx pi.Transaction) reflect.Value {
-	if tx == nil {
-		return reflect.Value{}
-	}
 	return reflect.Indirect(reflect.ValueOf(tx)).FieldByName("Nonce")
 }
 

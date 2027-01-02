@@ -73,27 +73,26 @@ func main() {
 
 	pClient := rpc.NewPersistentCaller(conf.GConf.BP.NodeID)
 	// Register the public key and the addr of this node to Tracker(BP)
+	thisNode, err := kms.GetNodeInfo(conf.GConf.ThisNodeID)
+	if err != nil {
+		log.Fatal(err)
+	}
 	signer, err := kms.GetLocalPrivateKey()
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, n := range conf.GConf.KnownNodes {
-		if n.ID != conf.GConf.ThisNodeID {
-			continue
-		}
-		reqA := &proto.PingReq{
-			Node: n,
-		}
-		if err = reqA.Sign(signer); err != nil {
-			log.Fatal(err)
-		}
-		respA := new(proto.PingResp)
-		err = pClient.Call("DHT.Ping", reqA, respA)
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Debugf("respA: %v", respA)
+	reqA := &proto.PingReq{
+		Node: *thisNode,
 	}
+	if err = reqA.Sign(signer); err != nil {
+		log.Fatal(err)
+	}
+	respA := new(proto.PingResp)
+	err = pClient.Call("DHT.Ping", reqA, respA)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Debugf("respA: %v", respA)
 
 	// Read target node and connect to it
 	scanner := bufio.NewScanner(os.Stdin)

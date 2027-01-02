@@ -20,8 +20,7 @@ CovenantSQL is built on DH-RPC, including:
 
 ## Usage
 
-![](https://cdn.jsdelivr.net/gh/CovenantSQL/CovenantSQL@cc4aa933d80a5d31738081d13c7b1587ad47cffb/logo/dh-rpc.svg)
-
+`rpc` is the package [`rpc/mux`](mux) here. The tracker is a block producer, see [`cmd/cqld`](../cmd/cqld).
 
 Alice Client:
 ```go
@@ -70,8 +69,6 @@ server.InitRPCServer("0.0.0.0:2120", PrivateKeyFile, "")
 server.Serve()
 ```
 
-Tracker stuff can refer to the Example section below
-    
 ## Features
 
 - 100% compatible with Go [net/rpc](https://golang.org/pkg/net/rpc/) standard.

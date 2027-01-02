@@ -23,19 +23,38 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 )
 
-func TestCreateRefusesShortenedMiner(t *testing.T) {
+func TestCreateJSON(t *testing.T) {
 	// no config, so that a create that is not refused ends there
 	oldConfig, oldStatus := configFile, exitStatus
 	configFile = filepath.Join(t.TempDir(), "config.yaml")
 	defer func() { configFile, exitStatus, meta = oldConfig, oldStatus, client.ResourceMeta{} }()
 
-	Convey("A shortened miner address in the JSON argument is refused", t, func() {
-		for _, key := range []string{"target-miners", "TargetMiners"} {
+	Convey("A wrong value is refused under the old keys too", t, func() {
+		for _, s := range []string{`"target-miners":["e"]`, `"TargetMiners":["e"]`, `"encrypt-key":1`, `"EncryptionKey":1`} {
 			exitStatus, meta = 0, client.ResourceMeta{}
-			runCreate(CmdCreate, []string{`{"node":2,"` + key + `":["e"]}`})
+			runCreate(CmdCreate, []string{`{"node":2,` + s + `}`})
 			So(exitStatus, ShouldEqual, 1)
 		}
+	})
+	Convey("The old keys are read", t, func() {
+		meta = client.ResourceMeta{}
+		miner := proto.AccountAddress{1}
+		// refused only for the missing node count, after the keys are read
+		runCreate(CmdCreate, []string{`{"TargetMiners":["` + miner.String() + `"],"LoadAvgPerCPU":1.5,
+			"EncryptionKey":"key","UseEventualConsistency":true,"ConsistencyLevel":0.5,"IsolationLevel":1,
+			"GasPrice":2,"AdvancePayment":3}`})
+		So(meta, ShouldResemble, client.ResourceMeta{
+			TargetMiners:           []proto.AccountAddress{miner},
+			LoadAvgPerCPU:          1.5,
+			EncryptionKey:          "key",
+			UseEventualConsistency: true,
+			ConsistencyLevel:       0.5,
+			IsolationLevel:         1,
+			GasPrice:               2,
+			AdvancePayment:         3,
+		})
 	})
 }

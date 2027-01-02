@@ -30,6 +30,22 @@ import (
 
 var meta client.ResourceMeta
 
+// oldResourceMeta is client.ResourceMeta with the JSON keys of releases up to v0.5.0.
+type oldResourceMeta struct {
+	TargetMiners           []proto.AccountAddress
+	Node                   uint16
+	Space                  uint64
+	Memory                 uint64
+	LoadAvgPerCPU          float64
+	EncryptionKey          string
+	UseEventualConsistency bool
+	ConsistencyLevel       float64
+	IsolationLevel         int
+
+	GasPrice       uint64
+	AdvancePayment uint64
+}
+
 // CmdCreate is cql create command entity.
 var CmdCreate = &Command{
 	UsageLine: "cql create [common params] [-wait-tx-confirm] [db_meta_params]",
@@ -124,41 +140,12 @@ func runCreate(cmd *Command, args []string) {
 
 	if len(args) == 1 && args[0] != "" {
 		// fill the meta with params
-		if err := json.Unmarshal([]byte(args[0]), &meta); err != nil {
-			ConsoleLog.WithError(err).Error("create node json param is not valid")
-			SetExitStatus(1)
-			return
-		}
-
-		// 0.5.0 version forward compatibility
-		var tempMeta map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(args[0]), &tempMeta); err == nil {
-			for k, v := range tempMeta {
-				switch strings.ToLower(k) {
-				case "targetminers":
-					if err := json.Unmarshal(v, &meta.TargetMiners); err != nil {
-						ConsoleLog.WithError(err).Error("create node json param is not valid")
-						SetExitStatus(1)
-						return
-					}
-				case "loadavgpercpu":
-					_ = json.Unmarshal(v, &meta.LoadAvgPerCPU)
-				case "encryptionkey":
-					_ = json.Unmarshal(v, &meta.EncryptionKey)
-				case "useeventualconsistency":
-					_ = json.Unmarshal(v, &meta.UseEventualConsistency)
-				case "consistencylevel":
-					_ = json.Unmarshal(v, &meta.ConsistencyLevel)
-				case "isolationlevel":
-					_ = json.Unmarshal(v, &meta.IsolationLevel)
-				case "gasprice":
-					_ = json.Unmarshal(v, &meta.GasPrice)
-				case "advancepayment":
-					_ = json.Unmarshal(v, &meta.AdvancePayment)
-				}
+		for _, m := range []interface{}{&meta, (*oldResourceMeta)(&meta)} {
+			if err := json.Unmarshal([]byte(args[0]), m); err != nil {
+				ConsoleLog.WithError(err).Error("create node json param is not valid")
+				SetExitStatus(1)
+				return
 			}
-		} else {
-			err = nil
 		}
 	}
 

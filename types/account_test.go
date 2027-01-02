@@ -54,6 +54,12 @@ func TestUserPermissionFromRole(t *testing.T) {
 		r.FromString(trickyStr)
 		So(r, ShouldEqual, Write|Super)
 		So(r.String(), ShouldEqual, trickyStr)
+
+		// a role with unknown names is refused as a whole
+		for _, s := range []string{"", "read", "Read,Wrte", "Admin,Read", `["SELECT Id, Read, Title FROM Books"]`} {
+			So(r.FromString(s), ShouldNotBeNil)
+			So(r, ShouldEqual, Write|Super)
+		}
 	})
 }
 

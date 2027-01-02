@@ -18,6 +18,7 @@ package types
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -85,8 +86,7 @@ func (r *UserPermissionRole) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &s); err != nil {
 		return
 	}
-	r.FromString(s)
-	return
+	return r.FromString(s)
 }
 
 // MarshalJSON implements the json.Marshaler interface.
@@ -117,8 +117,8 @@ func (r UserPermissionRole) String() string {
 }
 
 // FromString converts string to UserPermissionRole.
-func (r *UserPermissionRole) FromString(perm string) {
-	if perm == "Void" {
+func (r *UserPermissionRole) FromString(perm string) (err error) {
+	if strings.EqualFold(perm, "Void") {
 		*r = Void
 		return
 	} else if perm == "Admin" {
@@ -126,19 +126,23 @@ func (r *UserPermissionRole) FromString(perm string) {
 		return
 	}
 
-	*r = Void
+	role := Void
 
 	for _, p := range strings.Split(perm, ",") {
 		p = strings.TrimSpace(p)
 		switch p {
 		case "Read":
-			*r |= Read
+			role |= Read
 		case "Write":
-			*r |= Write
+			role |= Write
 		case "Super":
-			*r |= Super
+			role |= Super
+		default:
+			return fmt.Errorf("unknown role %q", p)
 		}
 	}
+	*r = role
+	return
 }
 
 // UserPermissionFromRole construct a new user permission instance from primitive user permission role enum.

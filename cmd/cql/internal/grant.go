@@ -68,6 +68,22 @@ type userPermPayload struct {
 	Patterns []string `json:"patterns"`
 }
 
+// parsePermission parses a JSON object of userPermPayload or the names of roles, such as "Read,Write".
+func parsePermission(s string) (p userPermPayload, err error) {
+	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
+		err = p.Role.FromString(s)
+		return
+	}
+	// with a misspelled key for the patterns, all queries of the role would be permitted
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&p); err == nil {
+		// data after the object, where the decoder stops, is refused
+		err = json.Unmarshal([]byte(s), &p)
+	}
+	return
+}
+
 func runGrant(cmd *Command, args []string) {
 	commonFlagsInit(cmd)
 
@@ -99,17 +115,11 @@ func runGrant(cmd *Command, args []string) {
 		return
 	}
 
-	var permPayload userPermPayload
-
-	if err := json.Unmarshal([]byte(perm), &permPayload); err != nil {
-		// try again using role string representation
-		permPayload.Role.FromString(perm)
-		// invalid struct will set to void
-		if permPayload.Role == types.Void && !strings.EqualFold(perm, "Void") {
-			ConsoleLog.WithError(err).Errorf("update permission failed: invalid permission description")
-			SetExitStatus(1)
-			return
-		}
+	permPayload, err := parsePermission(perm)
+	if err != nil {
+		ConsoleLog.WithError(err).Errorf("update permission failed: invalid permission description")
+		SetExitStatus(1)
+		return
 	}
 
 	p := &types.UserPermission{

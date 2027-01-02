@@ -17,7 +17,6 @@
 package conf
 
 import (
-	"fmt"
 	"os"
 	"path"
 	"time"
@@ -209,12 +208,6 @@ func LoadConfig(configPath string) (config *Config, err error) {
 	}
 
 	if len(config.KnownNodes) > 0 {
-		for _, node := range config.KnownNodes {
-			if node.ID.ToRawNodeID() == nil {
-				err = fmt.Errorf("invalid node id %q in KnownNodes", node.ID)
-				return
-			}
-		}
 		for _, node := range config.KnownNodes {
 			if node.ID == config.ThisNodeID {
 				if config.WalletAddress == "" && node.PublicKey != nil {

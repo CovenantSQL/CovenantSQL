@@ -17,6 +17,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -55,6 +56,18 @@ func TestInit(t *testing.T) {
 		// already init ed
 		err = Init(filepath.Join(confDir, "config.yaml"), []byte(""))
 		So(err, ShouldNotBeNil)
+
+		// a known node with an invalid ID
+		atomic.StoreUint32(&driverInitialized, 0)
+		config, err := os.ReadFile(filepath.Join(confDir, "config.yaml"))
+		So(err, ShouldBeNil)
+		invalid := filepath.Join(confDir, "invalid.yaml")
+		err = os.WriteFile(invalid, bytes.Replace(config,
+			[]byte("KnownNodes:\n"), []byte("KnownNodes:\n- ID: zz\n"), 1), 0600)
+		So(err, ShouldBeNil)
+		err = Init(invalid, []byte(""))
+		So(err, ShouldNotBeNil)
+		So(err.Error(), ShouldContainSubstring, `"zz"`)
 
 		// fake driver not initialized
 		atomic.StoreUint32(&driverInitialized, 0)

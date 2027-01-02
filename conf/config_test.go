@@ -157,12 +157,5 @@ func TestConf(t *testing.T) {
 		os.WriteFile(testFile, []byte("xx:1"), 0600)
 		_, err = LoadConfig(testFile)
 		So(err, ShouldNotBeNil)
-
-		config.KnownNodes[3].ID = "zz"
-		sConfig, _ = yaml.Marshal(config)
-		os.WriteFile(testFile, sConfig, 0600)
-		_, err = LoadConfig(testFile)
-		So(err, ShouldNotBeNil)
-		So(err.Error(), ShouldContainSubstring, `"zz"`)
 	})
 }

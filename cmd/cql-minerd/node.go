@@ -61,7 +61,10 @@ func initNode() (server *mux.Server, direct *rpc.Server, err error) {
 	log.Info("init routes")
 
 	// init kms routing
-	route.InitKMS(conf.GConf.PubKeyStoreFile)
+	if err = route.InitKMS(conf.GConf.PubKeyStoreFile); err != nil {
+		log.WithError(err).Error("init kms failed")
+		return
+	}
 
 	err = mux.RegisterNodeToBP(30 * time.Second)
 	if err != nil {

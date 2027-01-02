@@ -183,12 +183,15 @@ func GetBPs() (bpAddrs []proto.NodeID) {
 }
 
 // InitKMS inits nasty stuff, only for testing.
-func InitKMS(PubKeyStoreFile string) {
+func InitKMS(PubKeyStoreFile string) error {
 	initResolver()
 	kms.InitPublicKeyStore(PubKeyStoreFile, nil)
 	if conf.GConf.KnownNodes != nil {
 		for _, n := range conf.GConf.KnownNodes {
 			rawNodeID := n.ID.ToRawNodeID()
+			if rawNodeID == nil {
+				return fmt.Errorf("invalid node id %q in KnownNodes", n.ID)
+			}
 
 			log.WithFields(log.Fields{
 				"node": rawNodeID.String(),
@@ -214,4 +217,5 @@ func InitKMS(PubKeyStoreFile string) {
 		}
 	}
 	log.Debugf("AllNodes:\n %#v\n", conf.GConf.KnownNodes)
+	return nil
 }

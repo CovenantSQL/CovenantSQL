@@ -565,6 +565,13 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) (err error) {
 			ErrInvalidAccountNonce, nonce, base, base+conf.MaxPendingTxsPerAccount-1)
 	}
 
+	// Add to tx pool
+	if err = c.storeTx(tx); err != nil {
+		le.WithError(err).Error("failed to add transaction")
+		return
+	}
+	expvar.Get(mwKeyTxPooled).(mw.Metric).Add(1)
+
 	// Broadcast to other block producers
 	if ttl > conf.MaxTxBroadcastTTL {
 		ttl = conf.MaxTxBroadcastTTL
@@ -572,13 +579,6 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) (err error) {
 	if ttl > 0 {
 		c.nonblockingBroadcastTx(ttl-1, tx)
 	}
-
-	// Add to tx pool
-	if err = c.storeTx(tx); err != nil {
-		le.WithError(err).Error("failed to add transaction")
-		return
-	}
-	expvar.Get(mwKeyTxPooled).(mw.Metric).Add(1)
 	return
 }
 

@@ -169,6 +169,19 @@ func TestRPCComponents(t *testing.T) {
 			So(err, ShouldNotBeNil)
 			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should be no err
 			So(err, ShouldBeNil)
+
+			// A call that fails late does not close the connection that replaced its own one
+			old := caller.client
+			So(caller.dropClient(old), ShouldBeTrue)
+			So(pool.Len(), ShouldEqual, 1)
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // takes the connection from the pool
+			So(err, ShouldBeNil)
+			So(pool.Len(), ShouldEqual, 0)
+			client := caller.client
+			So(caller.dropClient(old), ShouldBeFalse)
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{})
+			So(err, ShouldBeNil)
+			So(caller.client, ShouldPointTo, client)
 		})
 	})
 

@@ -60,14 +60,15 @@ func (c *PersistentCaller) getClient(isAnonymous bool) (client Client, err error
 	return c.client, nil
 }
 
-// dropClient closes client, and reports whether it was still the one that the next call would use.
-func (c *PersistentCaller) dropClient(client Client) (current bool) {
+// dropClient closes client if the next call would use it, and reports whether that was the case.
+// Otherwise it has been closed already, and may belong to another caller of the pool.
+func (c *PersistentCaller) dropClient(client Client) (dropped bool) {
 	c.Lock()
 	defer c.Unlock()
-	if current = c.client == client; current {
+	if dropped = c.client == client; dropped {
+		_ = client.Close()
 		c.client = nil
 	}
-	_ = client.Close()
 	return
 }
 
@@ -87,7 +88,7 @@ func (c *PersistentCaller) Call(method string, args interface{}, reply interface
 	err = client.Call(method, args, reply)
 	if err == rpc.ErrShutdown && c.dropClient(client) {
 		// The connection broke before this call, and net/rpc did not send the request. If another
-		// call or Close dropped the client, the request may have been sent: do not send it again.
+		// call or Close had closed the client, the request might have been sent.
 		if client, err = c.getClient(isAnonymous); err != nil {
 			err = fmt.Errorf("reconnect failed: %w", err)
 			return

@@ -151,5 +151,15 @@ func TestRawCallerReset(t *testing.T) {
 		So(c.Call("Test.Test", 3, &resp), ShouldBeNil)
 		So(resp, ShouldEqual, 4)
 		So(atomic.LoadInt32(&service.slow), ShouldEqual, 1)
+
+		// the same if the caller is closed during a call
+		go func() {
+			<-service.began
+			c.Close()
+		}()
+		So(c.Call("Test.TestSlow", 1, &resp), ShouldNotBeNil)
+		So(c.Call("Test.Test", 4, &resp), ShouldBeNil)
+		So(resp, ShouldEqual, 5)
+		So(atomic.LoadInt32(&service.slow), ShouldEqual, 2)
 	})
 }

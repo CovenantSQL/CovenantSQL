@@ -161,10 +161,12 @@ func (b *branch) applyBlock(n *blockNode) (br *branch, err error) {
 	return
 }
 
-func (b *branch) sortUnpackedTxs() (txs []pi.Transaction) {
-	txs = make([]pi.Transaction, 0, len(b.unpacked))
+// sortUnpackedTxs returns the pending transactions of an account, or of all accounts if addr is nil.
+func (b *branch) sortUnpackedTxs(addr *proto.AccountAddress) (txs []pi.Transaction) {
 	for _, v := range b.unpacked {
-		txs = append(txs, v)
+		if addr == nil || v.GetAccountAddress() == *addr {
+			txs = append(txs, v)
+		}
 	}
 	sort.Slice(txs, func(i, j int) bool {
 		if cmp := bytes.Compare(
@@ -173,7 +175,10 @@ func (b *branch) sortUnpackedTxs() (txs []pi.Transaction) {
 		); cmp != 0 {
 			return cmp < 0
 		}
-		return txs[i].GetAccountNonce() < txs[j].GetAccountNonce()
+		if ni, nj := txs[i].GetAccountNonce(), txs[j].GetAccountNonce(); ni != nj {
+			return ni < nj
+		}
+		return bytes.Compare(txs[i].Hash().AsBytes(), txs[j].Hash().AsBytes()) < 0
 	})
 	return
 }
@@ -185,7 +190,7 @@ func (b *branch) produceBlock(
 ) {
 	var (
 		cpy       = b.makeArena()
-		txs       = cpy.sortUnpackedTxs()
+		txs       = cpy.sortUnpackedTxs(nil)
 		ierr      error
 		packCount = conf.MaxTransactionsPerBlock
 	)
@@ -228,6 +233,19 @@ func (b *branch) produceBlock(
 	br = cpy
 	bl = block
 	return
+}
+
+// nextNonce returns the nonce of an account after its pending transactions. Like a new block, it
+// skips those that cannot be applied, so that one of them does not hold up the account.
+func (b *branch) nextNonce(addr proto.AccountAddress) (pi.AccountNonce, error) {
+	var state = &metaState{
+		dirty:    newMetaIndex(),
+		readonly: b.preview.readonly,
+	}
+	for _, v := range b.sortUnpackedTxs(&addr) {
+		_ = state.apply(v, b.head.height+1)
+	}
+	return state.nextNonce(addr)
 }
 
 func (b *branch) clearPackedTxs(txs []pi.Transaction) {

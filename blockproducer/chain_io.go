@@ -92,7 +92,7 @@ func (c *Chain) fetchBlockByCount(count uint32) (b *types.BPBlock, height uint32
 func (c *Chain) nextNonce(addr proto.AccountAddress) (n pi.AccountNonce, err error) {
 	c.RLock()
 	defer c.RUnlock()
-	n, err = c.headBranch.preview.nextNonce(addr)
+	n, err = c.headBranch.nextNonce(addr)
 	log.Debugf("nextNonce addr: %s, nonce %d", addr.String(), n)
 	return
 }

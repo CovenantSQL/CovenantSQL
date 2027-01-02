@@ -558,7 +558,7 @@ func (s *metaState) updateProviderList(tx *types.ProvideService, height uint32) 
 }
 
 func (s *metaState) matchProvidersWithUser(tx *types.CreateDatabase) (err error) {
-	log.Infof("create database: %s", tx.Hash())
+	log.Debugf("create database: %s", tx.Hash())
 	sender, err := crypto.PubKeyHash(tx.Signee)
 	if err != nil {
 		err = fmt.Errorf("matchProviders failed: %w", err)
@@ -699,7 +699,7 @@ func (s *metaState) matchProvidersWithUser(tx *types.CreateDatabase) (err error)
 	for _, miner := range miners {
 		s.deleteProviderObject(miner.Address)
 	}
-	log.Infof("success create sqlchain with database ID: %s", dbID)
+	log.Debugf("success create sqlchain with database ID: %s", dbID)
 	return
 }
 
@@ -1070,7 +1070,7 @@ func (s *metaState) transferSQLChainTokenBalance(transfer *types.Transfer) (err 
 		log.WithFields(log.Fields{
 			"dbid":   transfer.Receiver.DatabaseID(),
 			"sender": transfer.Sender,
-		}).WithError(err).Warning("database not exist in transferSQLChainTokenBalance")
+		}).WithError(err).Debug("database not exist in transferSQLChainTokenBalance")
 		return
 	}
 	if sqlchain.TokenType != transfer.TokenType {
@@ -1212,7 +1212,7 @@ func (s *metaState) apply(t pi.Transaction, height uint32) (err error) {
 		"hash":  t.Hash(),
 		"addr":  addr,
 		"nonce": nonce,
-	}).Infof("apply tx")
+	}).Debug("apply tx")
 	// Check account nonce
 	var nextNonce pi.AccountNonce
 	if nextNonce, err = s.nextNonce(addr); err != nil {

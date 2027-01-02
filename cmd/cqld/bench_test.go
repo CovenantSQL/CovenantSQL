@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -233,8 +234,9 @@ func TestStartBP_CallRPC(t *testing.T) {
 	// Only block producers may set nodes without the checks of Ping
 	changed := *nodePayload
 	changed.Addr = "changedAddr"
-	if err = RPCClient.Call(route.DHTGSetNode.String(), &GossipRequest{Node: &changed}, nil); err == nil {
-		t.Error("a client is permitted to call DHTG.SetNode")
+	err = RPCClient.Call(route.DHTGSetNode.String(), &GossipRequest{Node: &changed}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Errorf("a client calls DHTG.SetNode: %v", err)
 	}
 	respFN = new(proto.FindNodeResp)
 	if err = RPCClient.Call(route.DHTFindNode.String(), reqFN, respFN); err != nil {

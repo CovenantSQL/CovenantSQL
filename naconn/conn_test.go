@@ -76,7 +76,7 @@ func (r *simpleResolver) ResolveEx(id *proto.RawNodeID) (*proto.Node, error) {
 func TestDialInvalidNodeID(t *testing.T) {
 	Convey("Dial returns an error for an invalid node ID", t, func() {
 		RegisterResolver(&simpleResolver{})
-		_, err := Dial("zz")
+		_, err := DialEx("zz", false)
 		So(err, ShouldNotBeNil)
 		_, err = DialEx("zz", true)
 		So(err, ShouldNotBeNil)
@@ -98,7 +98,7 @@ func TestNAConn(t *testing.T) {
 		// Register resolver
 		RegisterResolver(resolver)
 		// Test dial timeout
-		_, err := Dial(nodeinfo.ID)
+		_, err := DialEx(nodeinfo.ID, false)
 		var nerr net.Error
 		ok := errors.As(err, &nerr)
 		t.Logf("err: %v\n", err)
@@ -155,7 +155,7 @@ func TestNAConn(t *testing.T) {
 					err  error
 				)
 				if rand.Int()%2 == 0 {
-					conn, err = Dial(nodeinfo.ID)
+					conn, err = DialEx(nodeinfo.ID, false)
 				} else {
 					conn, err = DialEx(nodeinfo.ID, true)
 				}

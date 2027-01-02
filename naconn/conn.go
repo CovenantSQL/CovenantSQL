@@ -161,11 +161,6 @@ func Accept(conn net.Conn) (*NAConn, error) {
 	return naconn, nil
 }
 
-// Dial connects to the node with remote node id.
-func Dial(remote proto.NodeID) (conn net.Conn, err error) {
-	return DialEx(remote, false)
-}
-
 // DialEx connects to the node with remote node id.
 func DialEx(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
 	return dial(remote, isAnonymous, false)

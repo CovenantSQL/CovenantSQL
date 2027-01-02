@@ -18,10 +18,8 @@ package mux
 
 import (
 	"fmt"
-	"io"
 	"net"
 	nrpc "net/rpc"
-	"strings"
 	"sync"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
@@ -84,17 +82,10 @@ func (c *RawCaller) Call(method string, args interface{}, reply interface{}) (er
 	c.RUnlock()
 
 	if err != nil {
-		if err == io.EOF ||
-			err == io.ErrUnexpectedEOF ||
-			err == io.ErrClosedPipe ||
-			err == nrpc.ErrShutdown ||
-			strings.Contains(strings.ToLower(err.Error()), "shut down") ||
-			strings.Contains(strings.ToLower(err.Error()), "broken pipe") {
-			// if got EOF, retry once
-			reconnectErr := c.resetClient()
-			if reconnectErr != nil {
-				err = fmt.Errorf("reconnect failed: %w", reconnectErr)
-			}
+		if _, ok := err.(nrpc.ServerError); !ok {
+			// The connection is broken: drop it, so that the next call dials again. Do not send
+			// this request again, because the node may have executed it.
+			c.Close()
 		}
 		err = fmt.Errorf("call %s failed: %w", method, err)
 	}

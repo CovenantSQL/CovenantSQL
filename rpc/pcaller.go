@@ -18,9 +18,7 @@ package rpc
 
 import (
 	"fmt"
-	"io"
 	"net/rpc"
-	"strings"
 	"sync"
 	"time"
 
@@ -77,21 +75,12 @@ func (c *PersistentCaller) Call(method string, args interface{}, reply interface
 	}
 	err = c.client.Call(method, args, reply)
 	if err != nil {
-		if err == io.EOF ||
-			err == io.ErrUnexpectedEOF ||
-			err == io.ErrClosedPipe ||
-			err == rpc.ErrShutdown ||
-			strings.Contains(strings.ToLower(err.Error()), "shut down") ||
-			strings.Contains(strings.ToLower(err.Error()), "broken pipe") {
-			// if got EOF, retry once
+		if _, ok := err.(rpc.ServerError); !ok {
+			// The connection is broken: drop it, so that the next call dials again. Do not send
+			// this request again, because the node may have executed it.
 			_ = c.ResetClient()
-			reconnectErr := c.initClient(isAnonymous)
-			if reconnectErr != nil {
-				err = fmt.Errorf("reconnect failed: %w", reconnectErr)
-			}
 		}
 		err = fmt.Errorf("call %s failed: %w", method, err)
-		return
 	}
 	return
 }

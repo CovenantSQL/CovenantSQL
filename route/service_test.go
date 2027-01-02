@@ -324,9 +324,11 @@ func TestDHTService_PingOwner(t *testing.T) {
 		So(forged.Sign(stranger), ShouldBeNil)
 		forged.Signee = node.PublicKey
 		So(dht.Ping(forged, new(PingResp)), ShouldWrap, verifier.ErrSignatureNotMatch)
+		node.Role = Leader
+		So(ping(*node, "other", owner).Error(), ShouldContainSubstring, "not permitted")
 		So(addrOf(node.ID), ShouldEqual, "second")
 
-		// The role in the request does not matter, and neither does the right key
+		// Another role in the request does not help, and neither does the right key
 		bp := conf.GConf.SeedBPNodes[0]
 		bpKey, err := kms.LoadPrivateKey("../test/node_0/private.key", nil)
 		So(err, ShouldBeNil)

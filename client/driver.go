@@ -137,7 +137,9 @@ func Init(configFile string, masterKey []byte) (err error) {
 		return
 	}
 
-	route.InitKMS(conf.GConf.PubKeyStoreFile)
+	if err = route.InitKMS(conf.GConf.PubKeyStoreFile); err != nil {
+		return
+	}
 	if err = kms.InitLocalKeyPair(conf.GConf.PrivateKeyFile, masterKey); err != nil {
 		return
 	}

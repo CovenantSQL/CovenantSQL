@@ -129,10 +129,10 @@ func TestCaller_CallNode(t *testing.T) {
 	}
 	//log.Debugf("respA2: %v", respA)
 
-	// call with canceled context
+	// call with canceled context, its response can still arrive during the next call
 	ctx, contextCancel := context.WithCancel(context.Background())
 	contextCancel()
-	err = client.CallNodeWithContext(ctx, conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)
+	err = client.CallNodeWithContext(ctx, conf.GConf.BP.NodeID, "DHT.Ping", reqA, new(proto.PingResp))
 	if err == nil {
 		t.Fatal("this call should failed, but actually not")
 	} else {

@@ -152,9 +152,8 @@ func createLocalNodes(diff int, num int) (nodes []*proto.Node, err error) {
 }
 
 func setupServer(node *proto.Node) (server *Server, err error) {
-	if server, err = NewServerWithService(
-		ServiceMap{"Count": &CountService{host: node.ID}},
-	); err != nil {
+	server = NewServer()
+	if err = server.RegisterService("Count", &CountService{host: node.ID}); err != nil {
 		return nil, err
 	}
 	if err = server.InitRPCServer(":0", privateKey, []byte{}); err != nil {

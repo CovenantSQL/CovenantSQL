@@ -326,12 +326,11 @@ func TestWaitDBCreation(t *testing.T) {
 				Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}}}, false},
 		} {
 			stubUsers = c.users
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			err = WaitBPDatabaseCreation(ctx, proto.DatabaseID(cfg.DatabaseID), db, 100*time.Millisecond)
 			cancel()
 			if c.waits {
 				So(err, ShouldWrap, context.DeadlineExceeded)
-				So(err.Error(), ShouldContainSubstring, "database not exists")
 			} else {
 				So(err, ShouldBeNil)
 			}

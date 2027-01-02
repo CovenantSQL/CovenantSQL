@@ -236,18 +236,18 @@ func (b *branch) produceBlock(
 }
 
 // applyUnpacked returns the state after the pending transactions of an account. Like a new block,
-// it skips those that cannot be applied, and it returns the error of the one with the hash k.
+// it skips those that cannot be applied. It stops at the one with the hash k and returns its error.
 func (b *branch) applyUnpacked(addr proto.AccountAddress, k hash.Hash) (state *metaState, err error) {
 	state = &metaState{
 		dirty:    newMetaIndex(),
 		readonly: b.preview.readonly,
 	}
 	for _, v := range b.sortUnpackedTxs(&addr) {
-		if ierr := state.apply(v, b.head.height+1); v.Hash() == k {
-			err = ierr
+		if err = state.apply(v, b.head.height+1); v.Hash() == k {
+			return
 		}
 	}
-	return
+	return state, nil
 }
 
 // nextNonce returns the nonce of an account after its pending transactions. One that cannot be

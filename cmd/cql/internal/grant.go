@@ -18,7 +18,6 @@ package internal
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"strings"
 
@@ -72,14 +71,10 @@ type userPermPayload struct {
 // parsePermission parses a JSON object of userPermPayload or the names of roles, such as "Read,Write".
 func parsePermission(s string) (p userPermPayload, err error) {
 	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
-		p.Role.FromString(s)
-		// without the name of a role, it is void
-		if p.Role == types.Void && !strings.EqualFold(s, "Void") {
-			err = errors.New("unknown role")
-		}
+		err = p.Role.FromString(s)
 		return
 	}
-	// with a misspelled key for the patterns, all queries would be permitted
+	// with a misspelled key for the patterns, all queries of the role would be permitted
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&p); err == nil {

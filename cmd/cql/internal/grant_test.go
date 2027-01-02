@@ -43,7 +43,11 @@ func TestParsePermission(t *testing.T) {
 	})
 	Convey("Anything else is refused, even with the name of a role between commas", t, func() {
 		for _, s := range []string{
-			"reader",
+			"null",
+			"Read,Wrte",
+			`{"role":"read","patterns":["SELECT 1"]}`,
+			`[{"role":"Read","patterns":["SELECT Id, Read, Title FROM Books"]}]`,
+			`"role":"Read","patterns":["SELECT Id, Read, Title FROM Books"]}`,
 			`{"role":"Read","pattern":["SELECT 1"]}`,
 			`{"role":"Read","pattern":["SELECT Id, Read, Title FROM Books"]}`,
 			`{"role":"Read","patterns":["SELECT Id, Read, Title FROM Books"]`,

@@ -320,6 +320,10 @@ func TestDHTService_PingOwner(t *testing.T) {
 		So(ping(*node, "other", owner), ShouldWrap, verifier.ErrHashValueNotMatch)
 		node.Addr = "other"
 		So(ping(*node, "other", stranger), ShouldWrap, verifier.ErrSignatureNotMatch)
+		forged := &PingReq{Node: *node}
+		So(forged.Sign(stranger), ShouldBeNil)
+		forged.Signee = node.PublicKey
+		So(dht.Ping(forged, new(PingResp)), ShouldWrap, verifier.ErrSignatureNotMatch)
 		So(addrOf(node.ID), ShouldEqual, "second")
 
 		// The role in the request does not matter, and neither does the right key

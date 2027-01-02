@@ -37,7 +37,7 @@ require (
 	github.com/smartystreets/goconvey v1.8.1
 	github.com/sourcegraph/jsonrpc2 v0.2.3
 	github.com/syndtr/goleveldb v1.0.1-0.20220721030215-126854af5e6d
-	github.com/ugorji/go v1.1.4
+	github.com/ugorji/go/codec v1.3.2
 	github.com/xo/dburl v0.25.1
 	github.com/xo/usql v0.21.6
 	github.com/xtaci/smux v1.5.58

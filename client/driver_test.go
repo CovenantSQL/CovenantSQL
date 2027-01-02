@@ -18,6 +18,7 @@ package client
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -294,33 +295,47 @@ func TestWaitDBCreation(t *testing.T) {
 		defer stopTestService()
 		defer stopPeersUpdater()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
 
-		// a user who cannot run the query of the check does not have to wait
-		cfg, err := ParseDSN(testDSN)
+		// the miner does not have this database, which only a user who may run the check can notice
+		_, dsn, err = Create(ResourceMeta{})
 		So(err, ShouldBeNil)
+		cfg, err := ParseDSN(dsn)
+		So(err, ShouldBeNil)
+		db, err := sql.Open("covenantsql", dsn)
+		So(err, ShouldBeNil)
+		defer db.Close()
 		_, pubKey, err := getKeys()
 		So(err, ShouldBeNil)
 		addr, err := crypto.PubKeyHash(pubKey)
 		So(err, ShouldBeNil)
-		for _, perm := range []*types.UserPermission{
-			{Role: types.Read},
-			{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}},
+		defer func() { stubUsers = nil }()
+		for _, c := range []struct {
+			users []*types.SQLChainUser
+			waits bool
+		}{
+			{nil, true},
+			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{Role: types.Admin}}}, true},
+			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{
+				Role: types.ReadWrite, Patterns: []string{"SELECT 1", "SHOW TABLES"}}}}, true},
+			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{Role: types.Read}}}, false},
+			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{
+				Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}}}, false},
 		} {
-			err = testDBMS.UpdatePermission(proto.DatabaseID(cfg.DatabaseID), addr,
-				&types.PermStat{Permission: perm, Status: types.Normal})
-			So(err, ShouldBeNil)
-			err = WaitDBCreation(ctx, testDSN)
-			So(err, ShouldBeNil)
+			stubUsers = c.users
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			err = WaitBPDatabaseCreation(ctx, proto.DatabaseID(cfg.DatabaseID), db, 100*time.Millisecond)
+			cancel()
+			if c.waits {
+				So(err, ShouldWrap, context.DeadlineExceeded)
+				So(err.Error(), ShouldContainSubstring, "database not exists")
+			} else {
+				So(err, ShouldBeNil)
+			}
 		}
-
-		_, dsn, err = Create(ResourceMeta{})
-		So(err, ShouldBeNil)
-		err = WaitDBCreation(ctx, dsn)
-		So(err, ShouldNotBeNil)
 	})
 }
 

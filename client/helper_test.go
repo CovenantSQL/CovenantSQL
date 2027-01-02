@@ -48,8 +48,8 @@ const (
 // because all chains share a LevelDB that outlives a test.
 var testDSN string
 
-// testDBMS is the DBMS of the miner that startTestService starts.
-var testDBMS *worker.DBMS
+// stubUsers are the users in the profiles that stubBPService returns.
+var stubUsers []*types.SQLChainUser
 
 var (
 	rootHash                      = hash.Hash{}
@@ -77,6 +77,7 @@ func (s *stubBPService) QuerySQLChainProfile(req *types.QuerySQLChainProfileReq,
 				NodeID: nodeID,
 			},
 		},
+		Users: stubUsers,
 	}
 	return
 }
@@ -120,8 +121,6 @@ func startTestService() (stopTestService func(), tempDir string, err error) {
 	if dbms, err = worker.NewDBMS(cfg); err != nil {
 		return
 	}
-
-	testDBMS = dbms
 
 	stopTestService = func() {
 		if dbms != nil {

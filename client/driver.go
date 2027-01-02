@@ -249,7 +249,30 @@ func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	return
 }
 
-// WaitBPDatabaseCreation waits for database creation complete.
+// databaseCheck runs as a write query, which also needs the followers of a new database.
+const databaseCheck = "SHOW TABLES"
+
+// canCheckDatabase returns whether the permission of the local account allows databaseCheck.
+func canCheckDatabase(profile *types.SQLChainProfile) bool {
+	pubKey, err := kms.GetLocalPublicKey()
+	if err != nil {
+		return true
+	}
+	addr, err := crypto.PubKeyHash(pubKey)
+	if err != nil {
+		return true
+	}
+	for _, u := range profile.Users {
+		if u.Address == addr {
+			_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: databaseCheck}})
+			return u.Permission.HasWritePermission() && !disallowed
+		}
+	}
+	return true
+}
+
+// WaitBPDatabaseCreation waits for database creation complete. It does not wait for the miners if
+// the local account has no permission to check them.
 func WaitBPDatabaseCreation(
 	ctx context.Context,
 	dbID proto.DatabaseID,
@@ -270,8 +293,9 @@ func WaitBPDatabaseCreation(
 		case <-ticker.C:
 			count++
 
+			resp := new(types.QuerySQLChainProfileResp)
 			if err = rpc.RequestBP(
-				route.MCCQuerySQLChainProfile.String(), req, nil,
+				route.MCCQuerySQLChainProfile.String(), req, resp,
 			); err != nil {
 				if !strings.Contains(err.Error(), bp.ErrDatabaseNotFound.Error()) {
 					// err != nil && err != ErrDatabaseNotFound (unexpected error)
@@ -279,16 +303,12 @@ func WaitBPDatabaseCreation(
 				}
 			} else {
 				// err == nil (creation done on BP): try to use database connection
-				if db == nil {
+				if db == nil || !canCheckDatabase(&resp.Profile) {
 					return
 				}
-				if _, err = db.ExecContext(ctx, "SHOW TABLES"); err == nil {
+				if _, err = db.ExecContext(ctx, databaseCheck); err == nil {
 					// err == nil (connect to Miner OK)
 					return
-				}
-				if strings.Contains(err.Error(), "cannot write") || strings.Contains(err.Error(), "disallowed query") {
-					// The miner knows the database, and waiting does not change what the user may run.
-					return nil
 				}
 			}
 			fmt.Printf("\rQuerying SQLChain Profile %vs", count*int(period.Seconds()))

@@ -65,6 +65,14 @@ func init() {
 	CmdTransfer.Flag.StringVar(&tokenType, "token", "", "Token type to transfer, e.g. Particle, Wave")
 }
 
+// trimDSNScheme returns what follows the scheme of a dsn, and whether the dsn has one.
+func trimDSNScheme(dsn string) (id string, ok bool) {
+	if id, ok = strings.CutPrefix(dsn, client.DBScheme+"://"); ok {
+		return
+	}
+	return strings.CutPrefix(dsn, client.DBSchemeAlias+"://")
+}
+
 func runTransfer(cmd *Command, args []string) {
 	commonFlagsInit(cmd)
 
@@ -88,17 +96,14 @@ func runTransfer(cmd *Command, args []string) {
 		return
 	}
 
-	var addr string
-	if toUser != "" {
-		addr = toUser
-	} else {
-		if !strings.HasPrefix(toDSN, client.DBScheme) && !strings.HasPrefix(toDSN, client.DBSchemeAlias) {
+	addr := toUser
+	if toDSN != "" {
+		var ok bool
+		if addr, ok = trimDSNScheme(toDSN); !ok {
 			ConsoleLog.Error("transfer token failed: invalid dsn provided, use address start with 'covenantsql://'")
 			SetExitStatus(1)
 			return
 		}
-		toDSN = strings.TrimLeft(toDSN, client.DBScheme+"://")
-		addr = strings.TrimLeft(toDSN, client.DBSchemeAlias+"://")
 	}
 
 	targetAccountHash, err := hash.NewHashFromStr(addr)

@@ -39,6 +39,19 @@ func TestCreateJSON(t *testing.T) {
 			So(exitStatus, ShouldEqual, 1)
 		}
 	})
+	Convey("An unknown key and data after the object are refused", t, func() {
+		for _, s := range []string{`{"node":2,"encryption-key":"key"}`, `{"node":2} {"encrypt-key":"key"}`, `{"node":2}}`} {
+			exitStatus, meta = 0, client.ResourceMeta{}
+			runCreate(CmdCreate, []string{s})
+			So(exitStatus, ShouldEqual, 1)
+		}
+	})
+	Convey("The keys of both types are read", t, func() {
+		meta = client.ResourceMeta{}
+		// refused only for the missing node count, after the keys are read
+		runCreate(CmdCreate, []string{`{"encrypt-key":"key","EVENTUAL-CONSISTENCY":true,"GasPrice":2}`})
+		So(meta, ShouldResemble, client.ResourceMeta{EncryptionKey: "key", UseEventualConsistency: true, GasPrice: 2})
+	})
 	Convey("The old keys are read", t, func() {
 		meta = client.ResourceMeta{}
 		miner := proto.AccountAddress{1}

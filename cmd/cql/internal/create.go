@@ -19,6 +19,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -139,13 +140,21 @@ func runCreate(cmd *Command, args []string) {
 	meta.Node = uint16(node32)
 
 	if len(args) == 1 && args[0] != "" {
-		// fill the meta with params
-		for _, m := range []interface{}{&meta, (*oldResourceMeta)(&meta)} {
-			if err := json.Unmarshal([]byte(args[0]), m); err != nil {
-				ConsoleLog.WithError(err).Error("create node json param is not valid")
-				SetExitStatus(1)
-				return
-			}
+		// fill the meta with params, under the keys of both types
+		dec := json.NewDecoder(strings.NewReader(args[0]))
+		dec.DisallowUnknownFields()
+		err := dec.Decode(&struct {
+			*client.ResourceMeta
+			*oldResourceMeta
+		}{&meta, (*oldResourceMeta)(&meta)})
+		if err == nil && !json.Valid([]byte(args[0])) {
+			// the decoder stops after the first value
+			err = errors.New("unexpected data after the JSON object")
+		}
+		if err != nil {
+			ConsoleLog.WithError(err).Error("create node json param is not valid")
+			SetExitStatus(1)
+			return
 		}
 	}
 

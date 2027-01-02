@@ -64,7 +64,7 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 
 	// init nodes
 	log.WithField("node", nodeID).Info("init peers")
-	_, peers, err := initNodePeers(nodeID, conf.GConf.PubKeyStoreFile)
+	peers, err := initNodePeers(nodeID, conf.GConf.PubKeyStoreFile)
 	if err != nil {
 		log.WithError(err).Error("init nodes and peers failed")
 		return

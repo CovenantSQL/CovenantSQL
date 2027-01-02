@@ -481,7 +481,7 @@ func TestFullProcess(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// remove previous observation result
-		_ = os.Remove(FJ(testWorkingDir, "./observation/node_observer/observer.db"))
+		utils.RemoveAll(FJ(testWorkingDir, "./observation/node_observer", dbFileName+"*"))
 
 		var observerCmd *utils.CMD
 		observerCmd, err = utils.RunCommandNB(

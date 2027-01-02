@@ -81,7 +81,7 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 			return
 		}
 	} else if _, found := peers.Find(nodeID); !found {
-		// Check it before the databases store the block producers and the genesis block
+		// Check the local node before the databases store the block producers and the genesis block
 		return bp.ErrLocalNodeNotFound
 	}
 

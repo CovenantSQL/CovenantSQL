@@ -138,13 +138,6 @@ func NewChainWithContext(ctx context.Context, cfg *Config) (c *Chain, err error)
 		return
 	}
 
-	// Setup peer list
-	if localBPInfo, bpInfos, err = buildBlockProducerInfos(
-		cfg.NodeID, cfg.Peers, cfg.Mode == APINodeMode,
-	); err != nil {
-		return
-	}
-
 	// Open storage
 	var existed bool
 	if fi, err := os.Stat(cfg.DataFile); err == nil && fi.Mode().IsRegular() {
@@ -261,13 +254,18 @@ func NewChainWithContext(ctx context.Context, cfg *Config) (c *Chain, err error)
 		return
 	}
 
-	// Setup the number of confirmations
+	// Setup peer list
 	var (
 		l = uint32(len(cfg.Peers.Servers))
 
 		threshold    float64
 		needConfirms uint32
 	)
+	if localBPInfo, bpInfos, err = buildBlockProducerInfos(
+		cfg.NodeID, cfg.Peers, cfg.Mode == APINodeMode,
+	); err != nil {
+		return
+	}
 	if threshold = cfg.ConfirmThreshold; threshold <= 0.0 {
 		threshold = conf.DefaultConfirmThreshold
 	}

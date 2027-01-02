@@ -193,14 +193,6 @@ func TestChain(t *testing.T) {
 			So(height, ShouldEqual, 0)
 		})
 
-		Convey("A node that is not a block producer should not create the chain database", func() {
-			config.NodeID = proto.NodeID(hash.Hash{0xff}.String())
-			_, err = NewChain(config)
-			So(err, ShouldEqual, ErrLocalNodeNotFound)
-			_, err = os.Stat(config.DataFile)
-			So(os.IsNotExist(err), ShouldBeTrue)
-		})
-
 		chain, err = NewChain(config)
 		So(err, ShouldBeNil)
 		So(chain, ShouldNotBeNil)

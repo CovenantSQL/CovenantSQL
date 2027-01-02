@@ -80,6 +80,9 @@ func runNode(nodeID proto.NodeID, listenAddr string) (err error) {
 			log.WithError(err).Fatal("register node to BP")
 			return
 		}
+	} else if _, found := peers.Find(nodeID); !found {
+		// Nothing is created yet that would stay with the configuration of another network
+		return bp.ErrLocalNodeNotFound
 	}
 
 	var server *rpc.Server

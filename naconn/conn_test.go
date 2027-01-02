@@ -69,6 +69,16 @@ func (r *simpleResolver) ResolveEx(id *proto.RawNodeID) (*proto.Node, error) {
 	return nil, fmt.Errorf("not found")
 }
 
+func TestDialInvalidNodeID(t *testing.T) {
+	Convey("Dial returns an error for an invalid node ID", t, func() {
+		RegisterResolver(&simpleResolver{})
+		_, err := Dial("zz")
+		So(err, ShouldNotBeNil)
+		_, err = DialEx("zz", true)
+		So(err, ShouldNotBeNil)
+	})
+}
+
 func TestNAConn(t *testing.T) {
 	Convey("Test dial timeout", t, func(c C) {
 		// Register node with invalid IP address

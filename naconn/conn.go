@@ -169,6 +169,9 @@ func Dial(remote proto.NodeID) (conn net.Conn, err error) {
 // DialEx connects to the node with remote node id.
 func DialEx(remote proto.NodeID, isAnonymous bool) (conn net.Conn, err error) {
 	var rawNodeID = remote.ToRawNodeID()
+	if rawNodeID == nil {
+		return nil, fmt.Errorf("invalid node id %q", remote)
+	}
 	/*
 		As a common practice of PKI, we should add some randomness to the ECDHed pre-master-key
 		we did that at the [ETLS](../crypto/etls) layer with a non-deterministic authenticated

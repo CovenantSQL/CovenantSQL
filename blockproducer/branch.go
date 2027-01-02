@@ -175,7 +175,10 @@ func (b *branch) sortUnpackedTxs(addr *proto.AccountAddress) (txs []pi.Transacti
 		); cmp != 0 {
 			return cmp < 0
 		}
-		return txs[i].GetAccountNonce() < txs[j].GetAccountNonce()
+		if ni, nj := txs[i].GetAccountNonce(), txs[j].GetAccountNonce(); ni != nj {
+			return ni < nj
+		}
+		return bytes.Compare(txs[i].Hash().AsBytes(), txs[j].Hash().AsBytes()) < 0
 	})
 	return
 }

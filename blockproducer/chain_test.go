@@ -372,6 +372,10 @@ func TestChain(t *testing.T) {
 			So(next(), ShouldEqual, 3)
 			add(3, 1)
 			So(next(), ShouldEqual, 4)
+			sorted := chain.headBranch.sortUnpackedTxs(nil)
+			for i := 0; i < 20; i++ {
+				So(chain.headBranch.sortUnpackedTxs(nil), ShouldResemble, sorted)
+			}
 
 			So(chain.produceBlock(begin.Add(chain.period).UTC()), ShouldBeNil)
 			So(next(), ShouldEqual, 4)

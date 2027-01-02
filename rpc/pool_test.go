@@ -17,6 +17,7 @@
 package rpc
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/rpc"
@@ -78,6 +79,47 @@ func TestPersistentCallerClosed(t *testing.T) {
 		client.caller = NewPersistentCallerWithPool(client, "")
 		So(client.caller.Call("Count.Add", nil, nil), ShouldWrap, rpc.ErrShutdown)
 		So(client.calls, ShouldEqual, 1)
+	})
+}
+
+func TestPoolBrokenConnections(t *testing.T) {
+	Convey("The pool does not give out connections that the server has closed", t, func() {
+		const closed = 4
+		conns := make(chan net.Conn, closed+1)
+		nodes, stop, err := setupEnvironment(1, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+			conns <- conn
+			return AcceptNAConn(ctx, conn)
+		})
+		So(err, ShouldBeNil)
+		defer stop()
+
+		pool := &ClientPool{}
+		defer func() { _ = pool.Close() }()
+		var clients []*pooledClient
+		for i := 0; i < closed+1; i++ {
+			client, err := pool.Get(nodes[0].ID)
+			So(err, ShouldBeNil)
+			So(client.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}), ShouldBeNil)
+			clients = append(clients, client.(*pooledClient))
+		}
+		for _, client := range clients {
+			So(client.Close(), ShouldBeNil)
+		}
+		for _, client := range clients[:closed] {
+			So((<-conns).Close(), ShouldBeNil)
+			// wait until the client knows
+			for client.Client.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) != rpc.ErrShutdown {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		So(pool.Len(), ShouldEqual, closed+1)
+		<-conns
+
+		caller := NewPersistentCallerWithPool(pool, nodes[0].ID)
+		defer caller.Close()
+		So(caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}), ShouldBeNil)
+		So(pool.Len(), ShouldEqual, 0)
+		So(conns, ShouldBeEmpty) // the connection that still works was used
 	})
 }
 

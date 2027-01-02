@@ -50,7 +50,9 @@ func main() {
 	log.Debugf("GConf: %#v", conf.GConf)
 
 	// Init Key Management System
-	route.InitKMS(conf.GConf.PubKeyStoreFile)
+	if err := route.InitKMS(conf.GConf.PubKeyStoreFile); err != nil {
+		log.Fatal(err)
+	}
 
 	// Register DHT service
 	server, err := rpc.NewServerWithService(rpc.ServiceMap{

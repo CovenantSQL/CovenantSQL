@@ -16,7 +16,9 @@ func main() {
 	log.Debugf("GConf: %#v", conf.GConf)
 
 	// Init Key Management System
-	route.InitKMS(conf.GConf.PubKeyStoreFile)
+	if err := route.InitKMS(conf.GConf.PubKeyStoreFile); err != nil {
+		log.Fatal(err)
+	}
 
 	// Creating DHT RPC with simple persistence layer
 	dht, err := route.NewDHTService(conf.GConf.DHTFileName, new(consistent.KMSStorage), true)

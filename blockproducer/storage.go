@@ -249,6 +249,22 @@ func buildBlockIndex(height uint32, b *types.BPBlock) storageProcedure {
 	}
 }
 
+// indexBranch indexes the blocks that follow base up to head, in place of any others after base.
+func indexBranch(base, head *blockNode) (sps []storageProcedure) {
+	sps = append(sps, func(tx *sql.Tx) (err error) {
+		if _, err = tx.Exec(
+			`DELETE FROM "indexed_blocks" WHERE "height" > ?`, base.height); err != nil {
+			return
+		}
+		_, err = tx.Exec(`DELETE FROM "indexed_transactions" WHERE "block_height" > ?`, base.height)
+		return
+	})
+	for _, n := range head.fetchNodeList(base.count + 1) {
+		sps = append(sps, buildBlockIndex(n.height, n.load()))
+	}
+	return
+}
+
 func updateIrreversible(h hash.Hash) storageProcedure {
 	return func(tx *sql.Tx) (err error) {
 		_, err = tx.Exec(`INSERT OR REPLACE INTO "irreversible" ("id", "hash")

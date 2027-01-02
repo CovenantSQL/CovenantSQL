@@ -245,6 +245,12 @@ func NewChainWithContext(ctx context.Context, cfg *Config) (c *Chain, err error)
 		}
 	}
 
+	// Of several branches of the same length, the head may be another one than before the restart
+	if ierr = store(st, indexBranch(lastIrre, headBranch.head), nil); ierr != nil {
+		err = fmt.Errorf("failed to index the head branch: %w", ierr)
+		return
+	}
+
 	// Get accountAddress
 	var pubKey *asymmetric.PublicKey
 	if pubKey, err = kms.GetLocalPublicKey(); err != nil {
@@ -718,6 +724,7 @@ func (c *Chain) replaceAndSwitchToBranch(
 		up       storageCallback
 		txCount  int
 		height   = c.heightOfTime(newBlock.Timestamp())
+		fork     = newBranch.head
 
 		resultTxPool = make(map[hash.Hash]pi.Transaction)
 		expiredTxs   []pi.Transaction
@@ -766,7 +773,11 @@ func (c *Chain) replaceAndSwitchToBranch(
 	// Prepare storage procedures to update immutable database
 	sps = c.immutable.compileChanges(sps)
 	sps = append(sps, addBlock(height, newBlock))
-	sps = append(sps, buildBlockIndex(height, newBlock))
+	// Blocks of the new branch may have been added while it was not the head
+	for !c.headBranch.head.hasAncestor(fork) {
+		fork = fork.parent
+	}
+	sps = append(sps, indexBranch(fork, newBranch.head)...)
 	for _, n := range newIrres {
 		sps = append(sps, deleteTxs(n.load().Transactions))
 	}

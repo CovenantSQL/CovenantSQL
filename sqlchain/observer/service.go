@@ -295,16 +295,7 @@ func (s *Service) addQueryTracker(dbID proto.DatabaseID, height int32, offset in
 	return
 }
 
-func (s *Service) addBlock(dbID proto.DatabaseID, count int32, b *types.Block) (err error) {
-	instance, err := s.getUpstream(dbID)
-	if err != nil {
-		return
-	}
-	if b == nil {
-		return
-	}
-
-	h := int32(b.Timestamp().Sub(instance.GenesisBlock.Timestamp()) / conf.GConf.SQLChainPeriod)
+func (s *Service) addBlock(dbID proto.DatabaseID, count int32, h int32, b *types.Block) (err error) {
 	blockBytes, err := utils.EncodeMsgPack(b)
 	if err != nil {
 		return
@@ -405,7 +396,6 @@ func (s *Service) getUpstream(dbID proto.DatabaseID) (instance *types.ServiceIns
 		profile = resp.Profile
 		nodeids = make([]proto.NodeID, len(profile.Miners))
 		peers   *proto.Peers
-		genesis = &types.Block{}
 	)
 	for i, v := range profile.Miners {
 		nodeids[i] = v.NodeID
@@ -419,14 +409,10 @@ func (s *Service) getUpstream(dbID proto.DatabaseID) (instance *types.ServiceIns
 	if err = peers.Sign(privateKey); err != nil {
 		return
 	}
-	if err = utils.DecodeMsgPack(profile.EncodedGenesis, genesis); err != nil {
-		return
-	}
 	instance = &types.ServiceInstance{
 		DatabaseID:   profile.ID,
 		Peers:        peers,
 		ResourceMeta: profile.Meta,
-		GenesisBlock: genesis,
 	}
 	s.upstreamServers.Store(dbID, instance)
 

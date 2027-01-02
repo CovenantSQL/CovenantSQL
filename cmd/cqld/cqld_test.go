@@ -20,13 +20,17 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 
+	bp "github.com/CovenantSQL/CovenantSQL/blockproducer"
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
@@ -56,6 +60,31 @@ func TestLoadGenesisCommitment(t *testing.T) {
 		So(second.VerifyHash(), ShouldBeNil)
 		So(first.Transactions[0].(*types.BaseAccount).TokenBalance,
 			ShouldResemble, [types.SupportTokenNumber]uint64{100, 200})
+	})
+}
+
+func TestRunNodeNotBlockProducer(t *testing.T) {
+	Convey("A node that is not a block producer should not create the databases of one", t, func() {
+		previous := conf.GConf
+		defer func() { conf.GConf = previous }()
+		var err error
+		conf.GConf, err = conf.LoadConfig(FJ(testWorkingDir, "./node_c/config.yaml"))
+		So(err, ShouldBeNil)
+		dir := t.TempDir()
+		conf.GConf.PubKeyStoreFile = filepath.Join(dir, "public.keystore")
+		conf.GConf.DHTFileName = filepath.Join(dir, "dht.db")
+		conf.GConf.BP.ChainFileName = filepath.Join(dir, "chain.db")
+		kms.InitBP()
+		defer kms.ClosePublicKeyStore()
+
+		client, unknown := conf.GConf.ThisNodeID, proto.NodeID(hash.Hash{0xff}.String())
+		for _, id := range []proto.NodeID{client, unknown} {
+			So(runNode(id, "127.0.0.1:0"), ShouldEqual, bp.ErrLocalNodeNotFound)
+			for _, file := range []string{conf.GConf.DHTFileName, conf.GConf.BP.ChainFileName} {
+				_, err = os.Stat(file)
+				So(os.IsNotExist(err), ShouldBeTrue)
+			}
+		}
 	})
 }
 

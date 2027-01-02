@@ -31,6 +31,7 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/conf"
 	"github.com/CovenantSQL/CovenantSQL/consistent"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
+	"github.com/CovenantSQL/CovenantSQL/crypto/verifier"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	"github.com/CovenantSQL/CovenantSQL/utils"
@@ -122,8 +123,9 @@ func TestCaller_CallNode(t *testing.T) {
 	})
 
 	// PingBP signs with the local key, which is not the one of node1
-	if err = PingBP(node1, conf.GConf.BP.NodeID); err == nil {
-		t.Fatal("the local node registered another one")
+	err = PingBP(node1, conf.GConf.BP.NodeID)
+	if err == nil || !strings.Contains(err.Error(), verifier.ErrSignatureNotMatch.Error()) {
+		t.Fatalf("the local node registers another one: %v", err)
 	}
 	//log.Debugf("respA2: %v", respA)
 

@@ -533,6 +533,7 @@ func TestChain(t *testing.T) {
 					for i := uint32(13); i <= 15; i++ {
 						err = chain.produceBlock(begin.Add(time.Duration(i) * chain.period).UTC())
 						So(err, ShouldBeNil)
+						So(chain.lastIrre.count, ShouldBeGreaterThanOrEqualTo, count)
 					}
 					So(chain.lastIrre.count, ShouldEqual, count+1)
 				})

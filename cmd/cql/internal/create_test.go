@@ -46,10 +46,10 @@ func TestCreateJSON(t *testing.T) {
 			So(exitStatus, ShouldEqual, 1)
 		}
 	})
-	Convey("The keys of both types are read", t, func() {
+	Convey("The keys of both types are read, and the old one wins", t, func() {
 		meta = client.ResourceMeta{}
 		// refused only for the missing node count, after the keys are read
-		runCreate(CmdCreate, []string{`{"encrypt-key":"key","EVENTUAL-CONSISTENCY":true,"GasPrice":2}`})
+		runCreate(CmdCreate, []string{`{"EncryptionKey":"key","encrypt-key":"","EVENTUAL-CONSISTENCY":true,"GasPrice":2}`})
 		So(meta, ShouldResemble, client.ResourceMeta{EncryptionKey: "key", UseEventualConsistency: true, GasPrice: 2})
 	})
 	Convey("The old keys are read", t, func() {

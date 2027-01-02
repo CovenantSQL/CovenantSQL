@@ -502,12 +502,7 @@ func (c *Chain) addTx(req *types.AddTxReq) {
 	done := make(chan struct{})
 	select {
 	case c.pendingAddTxReqs <- pendingAddTxReq{req: req, done: done}:
-	case <-c.ctx.Done():
-		log.WithError(c.ctx.Err()).Warn("add transaction aborted")
-		return
-	}
-	select {
-	case <-done:
+		<-done
 	case <-c.ctx.Done():
 		log.WithError(c.ctx.Err()).Warn("add transaction aborted")
 	}

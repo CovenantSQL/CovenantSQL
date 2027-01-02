@@ -46,7 +46,7 @@ func NewPersistentCallerWithPool(pool NOClientPool, target proto.NodeID) *Persis
 	}
 }
 
-func (c *PersistentCaller) initClient(isAnonymous bool) (err error) {
+func (c *PersistentCaller) getClient(isAnonymous bool) (client Client, err error) {
 	c.Lock()
 	defer c.Unlock()
 	if c.client == nil {
@@ -57,6 +57,17 @@ func (c *PersistentCaller) initClient(isAnonymous bool) (err error) {
 		}
 		//c.TargetAddr = conn.RemoteAddr().String()
 	}
+	return c.client, nil
+}
+
+// dropClient closes client, and reports whether it was still the one that the next call would use.
+func (c *PersistentCaller) dropClient(client Client) (current bool) {
+	c.Lock()
+	defer c.Unlock()
+	if current = c.client == client; current {
+		c.client = nil
+	}
+	_ = client.Close()
 	return
 }
 
@@ -68,17 +79,26 @@ func (c *PersistentCaller) Call(method string, args interface{}, reply interface
 	}()
 
 	isAnonymous := (method == route.DHTPing.String())
-	err = c.initClient(isAnonymous)
+	client, err := c.getClient(isAnonymous)
 	if err != nil {
 		err = fmt.Errorf("init PersistentCaller client failed: %w", err)
 		return
 	}
-	err = c.client.Call(method, args, reply)
+	err = client.Call(method, args, reply)
+	if err == rpc.ErrShutdown && c.dropClient(client) {
+		// The connection broke before this call, and net/rpc did not send the request. If another
+		// call or Close dropped the client, the request may have been sent: do not send it again.
+		if client, err = c.getClient(isAnonymous); err != nil {
+			err = fmt.Errorf("reconnect failed: %w", err)
+			return
+		}
+		err = client.Call(method, args, reply)
+	}
 	if err != nil {
 		if _, ok := err.(rpc.ServerError); !ok {
-			// The connection is broken: drop it, so that the next call dials again. Do not send
-			// this request again, because the node may have executed it.
-			_ = c.ResetClient()
+			// The client may not be usable any more, so the next call gets another one. The node may
+			// have executed this request: do not send it again.
+			c.dropClient(client)
 		}
 		err = fmt.Errorf("call %s failed: %w", method, err)
 	}
@@ -98,11 +118,7 @@ func (c *PersistentCaller) ResetClient() (err error) {
 
 // Close closes the stream and RPC client.
 func (c *PersistentCaller) Close() {
-	c.Lock()
-	defer c.Unlock()
-	if c.client != nil {
-		_ = c.client.Close()
-	}
+	_ = c.ResetClient()
 }
 
 // Target returns the request target for logging purpose.

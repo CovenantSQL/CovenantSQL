@@ -133,6 +133,13 @@ func TestRawCallerReset(t *testing.T) {
 		So(c.Call("Test.Test", 1, &resp), ShouldBeNil)
 		So(atomic.LoadInt32(&l.accepted), ShouldEqual, 1)
 
+		// a reset between two calls
+		l.reset()
+		time.Sleep(200 * time.Millisecond)
+		So(c.Call("Test.Test", 2, &resp), ShouldBeNil)
+		So(resp, ShouldEqual, 3)
+		So(atomic.LoadInt32(&l.accepted), ShouldEqual, 2)
+
 		// a reset during a call, whose request is not sent again
 		go func() {
 			<-service.began

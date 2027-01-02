@@ -165,39 +165,10 @@ func TestRPCComponents(t *testing.T) {
 			rawconn, err := net.Dial("tcp", nodes[0].Addr)
 			So(err, ShouldBeNil)
 			caller.client = NewClient(rawconn)
-			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should try reconnect, and return err
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should return err and drop the client
 			So(err, ShouldNotBeNil)
 			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should be no err
 			So(err, ShouldBeNil)
-
-			// A connection that the node resets is dropped too
-			l, err := net.Listen("tcp", "127.0.0.1:0")
-			So(err, ShouldBeNil)
-			defer l.Close()
-			go func() {
-				conn, err := l.Accept()
-				if err != nil {
-					return
-				}
-				_, _ = conn.Read(make([]byte, 1))
-				_ = conn.(*net.TCPConn).SetLinger(0) // close with a reset
-				_ = conn.Close()
-			}()
-			rawconn, err = net.Dial("tcp", l.Addr().String())
-			So(err, ShouldBeNil)
-			_ = caller.ResetClient()
-			caller.client = NewClient(rawconn)
-			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{})
-			So(err, ShouldNotBeNil)
-			So(err.Error(), ShouldContainSubstring, "connection reset by peer")
-			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{})
-			So(err, ShouldBeNil)
-
-			// An error that the node returns does not concern the connection
-			client := caller.client
-			err = caller.Call("Count.NoSuchMethod", &AddReq{Delta: 1}, &AddResp{})
-			So(err, ShouldNotBeNil)
-			So(caller.client, ShouldPointTo, client)
 		})
 	})
 

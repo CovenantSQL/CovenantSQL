@@ -17,6 +17,8 @@
 package proto
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -54,9 +56,29 @@ type NodeID string
 // AccountAddress is wallet address, will be generated from Hash(nodePublicKey).
 type AccountAddress hash.Hash
 
+// ParseAccountAddress parses the address of an account or a database. It refuses a shortened one,
+// which hash.Decode would pad with zeros.
+func ParseAccountAddress(s string) (addr AccountAddress, err error) {
+	if len(s) != hash.MaxHashStringSize {
+		err = fmt.Errorf("address %q does not have %d digits", s, hash.MaxHashStringSize)
+		return
+	}
+	err = hash.Decode((*hash.Hash)(&addr), s)
+	return
+}
+
 // UnmarshalJSON implements the json.Unmarshaler interface.
 func (z *AccountAddress) UnmarshalJSON(data []byte) error {
-	return ((*hash.Hash)(z)).UnmarshalJSON(data)
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	addr, err := ParseAccountAddress(s)
+	if err != nil {
+		return err
+	}
+	*z = addr
+	return nil
 }
 
 // MarshalJSON implements the json.Marshaler interface.

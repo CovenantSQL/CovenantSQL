@@ -41,18 +41,3 @@ func TestTrimDSNScheme(t *testing.T) {
 		}
 	})
 }
-
-func TestParseAddress(t *testing.T) {
-	Convey("A whole address is parsed", t, func() {
-		s := strings.Repeat("0123456789abcdef", 4)
-		addr, err := parseAddress(s)
-		So(err, ShouldBeNil)
-		So(addr.String(), ShouldEqual, s)
-	})
-	Convey("Anything else is refused", t, func() {
-		for _, s := range []string{"", "e", strings.Repeat("e", 63), strings.Repeat("e", 65), strings.Repeat("g", 64)} {
-			_, err := parseAddress(s)
-			So(err, ShouldNotBeNil)
-		}
-	})
-}

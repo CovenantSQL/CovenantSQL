@@ -17,6 +17,7 @@
 package proto
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,24 @@ func TestAccountAddress_DatabaseID(t *testing.T) {
 		}
 	})
 
+}
+
+func TestParseAccountAddress(t *testing.T) {
+	Convey("A whole address is parsed", t, func() {
+		s := strings.Repeat("0123456789abcdef", 4)
+		addr, err := ParseAccountAddress(s)
+		So(err, ShouldBeNil)
+		So(addr.String(), ShouldEqual, s)
+	})
+	Convey("Anything else is refused", t, func() {
+		for _, s := range []string{"", "e", strings.Repeat("e", 63), strings.Repeat("e", 65), strings.Repeat("g", 64)} {
+			_, err := ParseAccountAddress(s)
+			So(err, ShouldNotBeNil)
+			addr := AccountAddress{1}
+			So(json.Unmarshal([]byte(`"`+s+`"`), &addr), ShouldNotBeNil)
+			So(addr, ShouldResemble, AccountAddress{1})
+		}
+	})
 }
 
 func TestNode_InitNodeCryptoInfo(t *testing.T) {

@@ -65,7 +65,7 @@ func init() {
 	CmdTransfer.Flag.StringVar(&tokenType, "token", "", "Token type to transfer, e.g. Particle, Wave")
 }
 
-// trimDSNScheme returns what follows the scheme of a dsn, and whether the dsn has one.
+// trimDSNScheme returns what follows covenantsql:// or cql:// in a dsn, and whether the dsn starts so.
 func trimDSNScheme(dsn string) (id string, ok bool) {
 	if id, ok = strings.CutPrefix(dsn, client.DBScheme+"://"); ok {
 		return

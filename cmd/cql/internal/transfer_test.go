@@ -34,7 +34,7 @@ func TestTrimDSNScheme(t *testing.T) {
 			}
 		}
 	})
-	Convey("A dsn without a scheme is refused", t, func() {
+	Convey("A dsn that does not start with covenantsql:// or cql:// is refused", t, func() {
 		for _, dsn := range []string{"", strings.Repeat("e", 64), "covenantsql:" + strings.Repeat("e", 64)} {
 			_, ok := trimDSNScheme(dsn)
 			So(ok, ShouldBeFalse)

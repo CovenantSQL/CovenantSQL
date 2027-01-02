@@ -74,6 +74,8 @@ var (
 	ErrNilGenesis = errors.New("nil genesis block")
 	// ErrNilBlock indicates that an advised block is nil.
 	ErrNilBlock = errors.New("nil block")
+	// ErrNilTx indicates that a request to add a transaction carries none.
+	ErrNilTx = errors.New("nil transaction")
 	// ErrInvalidBlockSigner indicates that a block is not signed with the block producer key.
 	ErrInvalidBlockSigner = errors.New("block not signed with the block producer key")
 	// ErrMultipleGenesis indicates that there're multiple genesis blocks while loading.

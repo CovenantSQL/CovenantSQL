@@ -17,6 +17,7 @@
 package blockproducer
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -349,6 +350,30 @@ func TestChain(t *testing.T) {
 					So(err, ShouldBeNil)
 					So(resp.State, ShouldEqual, pi.TransactionStatePending)
 				}
+			})
+
+			Convey("AddTx returns why it refuses a transaction", func() {
+				chain.goFunc(chain.processTxs)
+				add := func(tx pi.Transaction) error {
+					return rpcService.AddTx(&types.AddTxReq{Tx: tx}, &types.AddTxResp{})
+				}
+				tx, err := newTransfer(1, priv1, addr1, addr2, 1)
+				So(err, ShouldBeNil)
+				So(add(tx), ShouldBeNil)
+				// Other block producers may have sent it before
+				So(add(tx), ShouldBeNil)
+
+				tx, err = newTransfer(1+conf.MaxPendingTxsPerAccount, priv1, addr1, addr2, 1)
+				So(err, ShouldBeNil)
+				So(add(tx), ShouldWrap, ErrInvalidAccountNonce)
+				tx, err = newTransfer(2, priv1, addr1, addr2, 1)
+				So(err, ShouldBeNil)
+				tx.Amount++
+				So(add(tx), ShouldWrap, verifier.ErrHashValueNotMatch)
+				So(add(nil), ShouldEqual, ErrNilTx)
+				So(chain.Stop(), ShouldBeNil)
+				So(add(tx), ShouldEqual, context.Canceled)
+				chain = nil
 			})
 		})
 

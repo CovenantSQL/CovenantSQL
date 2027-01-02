@@ -55,8 +55,8 @@ func init() {
 }
 
 type pendingAddTxReq struct {
-	req  *types.AddTxReq
-	done chan struct{}
+	req *types.AddTxReq
+	err chan error
 }
 
 // Chain defines the main chain.
@@ -498,21 +498,23 @@ func (c *Chain) processBlocks(ctx context.Context) {
 	}
 }
 
-func (c *Chain) addTx(req *types.AddTxReq) {
-	done := make(chan struct{})
+func (c *Chain) addTx(req *types.AddTxReq) (err error) {
+	pending := pendingAddTxReq{req: req, err: make(chan error)}
 	select {
-	case c.pendingAddTxReqs <- pendingAddTxReq{req: req, done: done}:
-		<-done
+	case c.pendingAddTxReqs <- pending:
+		return <-pending.err
 	case <-c.ctx.Done():
-		log.WithError(c.ctx.Err()).Warn("add transaction aborted")
+		err = c.ctx.Err()
+		log.WithError(err).Warn("add transaction aborted")
+		return
 	}
 }
 
-func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) {
+func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) (err error) {
 	// Nil check
 	if addTxReq == nil || addTxReq.Tx == nil {
 		log.Warn("empty add tx request")
-		return
+		return ErrNilTx
 	}
 
 	var (
@@ -531,7 +533,6 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) {
 		})
 
 		base pi.AccountNonce
-		err  error
 	)
 
 	// Existense check
@@ -555,20 +556,12 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) {
 		return
 	}
 	if nonce < base || nonce >= base+conf.MaxPendingTxsPerAccount {
-		// TODO(leventeliu): should persist to somewhere for tx query?
 		le.WithFields(log.Fields{
 			"base_nonce":    base,
 			"pending_limit": conf.MaxPendingTxsPerAccount,
 		}).Warn("invalid transaction nonce")
-		return
-	}
-
-	// Broadcast to other block producers
-	if ttl > conf.MaxTxBroadcastTTL {
-		ttl = conf.MaxTxBroadcastTTL
-	}
-	if ttl > 0 {
-		c.nonblockingBroadcastTx(ttl-1, tx)
+		return fmt.Errorf("%w: %d is not in the range from %d to %d",
+			ErrInvalidAccountNonce, nonce, base, base+conf.MaxPendingTxsPerAccount-1)
 	}
 
 	// Add to tx pool
@@ -577,14 +570,22 @@ func (c *Chain) processAddTxReq(addTxReq *types.AddTxReq) {
 		return
 	}
 	expvar.Get(mwKeyTxPooled).(mw.Metric).Add(1)
+
+	// Broadcast to other block producers
+	if ttl > conf.MaxTxBroadcastTTL {
+		ttl = conf.MaxTxBroadcastTTL
+	}
+	if ttl > 0 {
+		c.nonblockingBroadcastTx(ttl-1, tx)
+	}
+	return
 }
 
 func (c *Chain) processTxs(ctx context.Context) {
 	for {
 		select {
 		case addTxReq := <-c.pendingAddTxReqs:
-			c.processAddTxReq(addTxReq.req)
-			close(addTxReq.done)
+			addTxReq.err <- c.processAddTxReq(addTxReq.req)
 		case <-ctx.Done():
 			log.WithError(c.ctx.Err()).Info("abort transaction processing")
 			return

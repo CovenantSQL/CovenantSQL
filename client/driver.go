@@ -288,8 +288,8 @@ func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfi
 }
 
 // WaitBPDatabaseCreation waits until the block producers know the database and, unless db is nil, its
-// miner serves it to this account. If the patterns in the permission of the account do not allow the
-// query that checks this, it does not wait for the miner.
+// miner serves it to this account. If the account may query, but its patterns do not allow the query
+// that checks this, it does not ask the miner.
 func WaitBPDatabaseCreation(
 	ctx context.Context,
 	dbID proto.DatabaseID,

@@ -319,12 +319,13 @@ func TestWaitDBCreation(t *testing.T) {
 			{testDSN, &types.UserPermission{Role: types.Write}, types.Normal, true},
 			{testDSN, &types.UserPermission{Role: types.Read}, types.Normal, true},
 			{testDSN, other, types.Normal, true},
+			{testDSN, &types.UserPermission{Role: types.Read, Patterns: []string{"SELECT 1"}}, types.Normal, true},
 			{testDSN, other, types.UnknownStatus, false},
 			{testDSN, &types.UserPermission{Role: types.Void}, types.Normal, false},
 			{testDSN, &types.UserPermission{Role: types.Void, Patterns: []string{"SELECT 1"}}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.Admin}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.Read}, types.Normal, false},
-			// the check returns no rows, which the user would pay for
+			// this is the query of the check, which must return no rows, because the user would pay for them
 			{dsn, &types.UserPermission{Role: types.Read, Patterns: []string{"SELECT 1 LIMIT 0"}}, types.Normal, false},
 			{dsn, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SHOW TABLES"}}, types.Normal, false},
 		} {

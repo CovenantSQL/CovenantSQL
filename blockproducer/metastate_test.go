@@ -1118,8 +1118,61 @@ func TestMetaState(t *testing.T) {
 				So(err, ShouldBeNil)
 				err = ms.apply(&up, 0)
 				So(err, ShouldWrap, ErrAccountPermissionDeny)
+				// addr2 (not in database users) update permission fail
+				nonce2, err := ms.nextNonce(addr2)
+				So(err, ShouldBeNil)
+				nonMemberUp := types.UpdatePermission{
+					UpdatePermissionHeader: types.UpdatePermissionHeader{
+						TargetSQLChain: dbAccount,
+						TargetUser:     addr2,
+						Permission:     types.UserPermissionFromRole(types.Admin),
+						Nonce:          nonce2,
+					},
+				}
+				err = nonMemberUp.Sign(privKey2)
+				So(err, ShouldBeNil)
+				err = ms.apply(&nonMemberUp, 0)
+				So(err, ShouldEqual, ErrAccountPermissionDeny)
+				nextNonce2, err := ms.nextNonce(addr2)
+				So(err, ShouldBeNil)
+				So(nextNonce2, ShouldEqual, nonce2)
+				// addr3(admin) update addr4 with nil permission fail
+				nonce3, err := ms.nextNonce(addr3)
+				So(err, ShouldBeNil)
+				nilPermUp := types.UpdatePermission{
+					UpdatePermissionHeader: types.UpdatePermissionHeader{
+						TargetSQLChain: dbAccount,
+						TargetUser:     addr4,
+						Permission:     nil,
+						Nonce:          nonce3,
+					},
+				}
+				err = nilPermUp.Sign(privKey3)
+				So(err, ShouldBeNil)
+				err = ms.apply(&nilPermUp, 0)
+				So(err, ShouldEqual, ErrInvalidPermission)
+				// addr3(admin) update addr4 with invalid role fail
+				invalidPermUp := types.UpdatePermission{
+					UpdatePermissionHeader: types.UpdatePermissionHeader{
+						TargetSQLChain: dbAccount,
+						TargetUser:     addr4,
+						Permission:     types.UserPermissionFromRole(types.Invalid),
+						Nonce:          nonce3,
+					},
+				}
+				err = invalidPermUp.Sign(privKey3)
+				So(err, ShouldBeNil)
+				err = ms.apply(&invalidPermUp, 0)
+				So(err, ShouldEqual, ErrInvalidPermission)
+				nextNonce3, err := ms.nextNonce(addr3)
+				So(err, ShouldBeNil)
+				So(nextNonce3, ShouldEqual, nonce3)
 
 				co, loaded = ms.loadSQLChainObject(dbID)
+				So(loaded, ShouldBeTrue)
+				So(len(co.Users), ShouldEqual, 3)
+				_, dirty := ms.dirty.databases[dbID]
+				So(dirty, ShouldBeFalse)
 				for _, user := range co.Users {
 					if user.Address == addr1 {
 						So(user.Permission, ShouldNotBeNil)
@@ -1137,6 +1190,35 @@ func TestMetaState(t *testing.T) {
 						continue
 					}
 				}
+				Convey("revoke permission", func() {
+					nonce, err := ms.nextNonce(addr3)
+					So(err, ShouldBeNil)
+					revokeUp := types.UpdatePermission{
+						UpdatePermissionHeader: types.UpdatePermissionHeader{
+							TargetSQLChain: dbAccount,
+							TargetUser:     addr4,
+							Permission:     types.UserPermissionFromRole(types.Void),
+							Nonce:          nonce,
+						},
+					}
+					err = revokeUp.Sign(privKey3)
+					So(err, ShouldBeNil)
+					err = ms.apply(&revokeUp, 0)
+					So(err, ShouldBeNil)
+					ms.commit()
+					co, loaded = ms.loadSQLChainObject(dbID)
+					So(loaded, ShouldBeTrue)
+					var revoked *types.SQLChainUser
+					for _, user := range co.Users {
+						if user.Address == addr4 {
+							revoked = user
+							break
+						}
+					}
+					So(revoked, ShouldNotBeNil)
+					So(revoked.Permission, ShouldNotBeNil)
+					So(revoked.Permission.Role, ShouldEqual, types.Void)
+				})
 				Convey("transfer token", func() {
 					addr1B1, ok := ms.loadAccountTokenBalance(addr1, types.Particle)
 					So(ok, ShouldBeTrue)
@@ -1365,6 +1447,21 @@ func TestMetaState(t *testing.T) {
 					So(err, ShouldBeNil)
 					err = ms.apply(invalidIk3, 0)
 					So(err, ShouldEqual, ErrAccountPermissionDeny)
+					nonce, err := ms.nextNonce(addr2)
+					So(err, ShouldBeNil)
+					invalidIk4 := &types.IssueKeys{
+						IssueKeysHeader: types.IssueKeysHeader{
+							TargetSQLChain: dbAccount,
+							Nonce:          nonce,
+						},
+					}
+					err = invalidIk4.Sign(privKey2)
+					So(err, ShouldBeNil)
+					err = ms.apply(invalidIk4, 0)
+					So(err, ShouldEqual, ErrAccountPermissionDeny)
+					nextNonce, err := ms.nextNonce(addr2)
+					So(err, ShouldBeNil)
+					So(nextNonce, ShouldEqual, nonce)
 					ik1 := &types.IssueKeys{
 						IssueKeysHeader: types.IssueKeysHeader{
 							TargetSQLChain: dbAccount,

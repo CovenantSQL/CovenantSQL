@@ -249,20 +249,14 @@ func buildBlockIndex(height uint32, b *types.BPBlock) storageProcedure {
 	}
 }
 
-// indexBranch indexes the blocks that follow base up to head, in place of any others after base.
-func indexBranch(base, head *blockNode) (sps []storageProcedure) {
-	sps = append(sps, func(tx *sql.Tx) (err error) {
-		if _, err = tx.Exec(
-			`DELETE FROM "indexed_blocks" WHERE "height" > ?`, base.height); err != nil {
+func deleteBlockIndex(h hash.Hash) storageProcedure {
+	return func(tx *sql.Tx) (err error) {
+		if _, err = tx.Exec(`DELETE FROM "indexed_blocks" WHERE "hash"=?`, h.String()); err != nil {
 			return
 		}
-		_, err = tx.Exec(`DELETE FROM "indexed_transactions" WHERE "block_height" > ?`, base.height)
+		_, err = tx.Exec(`DELETE FROM "indexed_transactions" WHERE "block_hash"=?`, h.String())
 		return
-	})
-	for _, n := range head.fetchNodeList(base.count + 1) {
-		sps = append(sps, buildBlockIndex(n.height, n.load()))
 	}
-	return
 }
 
 func updateIrreversible(h hash.Hash) storageProcedure {
@@ -500,6 +494,7 @@ func loadBlocks(
 
 		index      = make(map[hash.Hash]*blockNode)
 		headsIndex = make(map[hash.Hash]*blockNode)
+		nodes      []*blockNode
 
 		// Scan buffer
 		id           uint32
@@ -550,6 +545,7 @@ func loadBlocks(
 			bn = newNonCacheBlockNode(0, dec, nil)
 			index[bh] = bn
 			headsIndex[bh] = bn
+			nodes = append(nodes, bn)
 			log.WithFields(log.Fields{
 				"rowid":  id,
 				"height": height,
@@ -569,6 +565,7 @@ func loadBlocks(
 			delete(headsIndex, ph)
 		}
 		headsIndex[bh] = bn
+		nodes = append(nodes, bn)
 	}
 	if err = rows.Err(); err != nil {
 		return
@@ -579,8 +576,12 @@ func loadBlocks(
 		return
 	}
 
-	for _, v := range headsIndex {
-		heads = append(heads, v)
+	// Of the longest branches, the head branch is the one that was stored first. Keep the order,
+	// so that it is still the head branch after a restart.
+	for _, v := range nodes {
+		if _, ok = headsIndex[v.hash]; ok {
+			heads = append(heads, v)
+		}
 	}
 
 	return

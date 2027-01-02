@@ -27,8 +27,42 @@ import (
 	sqlite3 "github.com/CovenantSQL/go-sqlite3-encrypt"
 	. "github.com/smartystreets/goconvey/convey"
 
+	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
+
+func TestLoadHeadsInOrder(t *testing.T) {
+	Convey("The heads should be loaded in the order of their storage", t, func() {
+		st, err := openStorage(filepath.Join(t.TempDir(), "chain.db"))
+		So(err, ShouldBeNil)
+		defer st.Close()
+
+		begin := time.Now().UTC()
+		genesis := &types.BPBlock{
+			SignedHeader: types.BPSignedHeader{BPHeader: types.BPHeader{Timestamp: begin}},
+		}
+		So(genesis.SetHash(), ShouldBeNil)
+		sps := []storageProcedure{addBlock(0, genesis)}
+		var stored, loaded []hash.Hash
+		for i := 1; i <= 20; i++ {
+			b := &types.BPBlock{SignedHeader: types.BPSignedHeader{BPHeader: types.BPHeader{
+				ParentHash: *genesis.BlockHash(),
+				Timestamp:  begin.Add(time.Duration(i) * time.Second),
+			}}}
+			So(b.SetHash(), ShouldBeNil)
+			sps = append(sps, addBlock(uint32(i), b))
+			stored = append(stored, *b.BlockHash())
+		}
+		So(store(st, sps, nil), ShouldBeNil)
+
+		_, heads, err := loadBlocks(st, *genesis.BlockHash())
+		So(err, ShouldBeNil)
+		for _, v := range heads {
+			loaded = append(loaded, v.hash)
+		}
+		So(loaded, ShouldResemble, stored)
+	})
+}
 
 func TestLoadDamagedDatabase(t *testing.T) {
 	Convey("Given the database of a block producer", t, func() {

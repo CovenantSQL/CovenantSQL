@@ -245,12 +245,6 @@ func NewChainWithContext(ctx context.Context, cfg *Config) (c *Chain, err error)
 		}
 	}
 
-	// Of several branches of the same length, the head may be another one than before the restart
-	if ierr = store(st, indexBranch(lastIrre, headBranch.head), nil); ierr != nil {
-		err = fmt.Errorf("failed to index the head branch: %w", ierr)
-		return
-	}
-
 	// Get accountAddress
 	var pubKey *asymmetric.PublicKey
 	if pubKey, err = kms.GetLocalPublicKey(); err != nil {
@@ -777,7 +771,12 @@ func (c *Chain) replaceAndSwitchToBranch(
 	for !c.headBranch.head.hasAncestor(fork) {
 		fork = fork.parent
 	}
-	sps = append(sps, indexBranch(fork, newBranch.head)...)
+	for _, n := range c.headBranch.head.fetchNodeList(fork.count + 1) {
+		sps = append(sps, deleteBlockIndex(n.hash))
+	}
+	for _, n := range newBranch.head.fetchNodeList(fork.count + 1) {
+		sps = append(sps, buildBlockIndex(n.height, n.load()))
+	}
 	for _, n := range newIrres {
 		sps = append(sps, deleteTxs(n.load().Transactions))
 	}

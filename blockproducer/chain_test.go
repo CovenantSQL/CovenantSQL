@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"sort"
 	"testing"
 	"time"
 
@@ -395,7 +396,6 @@ func TestChain(t *testing.T) {
 			var (
 				nonce          pi.AccountNonce
 				t1, t2, t3, t4 pi.Transaction
-				t5             pi.Transaction
 				f0, f1         *branch
 				bl, sibling    *types.BPBlock
 			)
@@ -411,8 +411,6 @@ func TestChain(t *testing.T) {
 			t3, err = newCreateDatabase(nonce+2, priv1, addr1)
 			So(err, ShouldBeNil)
 			t4, err = newProvideService(nonce+3, priv1, addr1)
-			So(err, ShouldBeNil)
-			t5, err = newTransfer(nonce+4, priv1, addr1, addr2, 1)
 			So(err, ShouldBeNil)
 
 			// Fork from #0
@@ -524,37 +522,50 @@ func TestChain(t *testing.T) {
 				})
 			})
 
-			indexed := func() (hashes []string) {
-				rows, err := chain.storage.Reader().Query(
-					`SELECT "hash" FROM "indexed_blocks" ORDER BY "height"`)
+			Convey("The index should follow a switch of the head branch", func() {
+				// Only fork #1 holds this transaction. It takes two blocks to become the head.
+				t5, err := newTransfer(nonce+2, priv1, addr1, addr2, 1)
+				So(err, ShouldBeNil)
+				head := chain.headBranch.head
+				So(len(chain.branches), ShouldEqual, 2)
+				for i := uint32(8); i <= 9; i++ {
+					fork := chain.branches[1-chain.headIndex].makeArena()
+					fork.addTx(t5)
+					_, bl, err = fork.produceBlock(
+						i, begin.Add(time.Duration(i)*chain.period).UTC(), addr1, priv1)
+					So(err, ShouldBeNil)
+					So(chain.pushBlock(bl), ShouldBeNil)
+				}
+				So(chain.headBranch.head.hasAncestor(head), ShouldBeFalse)
+
+				var indexed, expected []string
+				rows, err := chain.storage.Reader().Query(`SELECT "hash" FROM "indexed_blocks"
+	UNION ALL SELECT "block_hash" || "hash" FROM "indexed_transactions"`)
 				So(err, ShouldBeNil)
 				defer rows.Close()
 				for rows.Next() {
-					var h string
-					So(rows.Scan(&h), ShouldBeNil)
-					hashes = append(hashes, h)
+					var v string
+					So(rows.Scan(&v), ShouldBeNil)
+					indexed = append(indexed, v)
 				}
 				So(rows.Err(), ShouldBeNil)
-				return
-			}
-			inHeadBranch := func() (hashes []string) {
 				for _, n := range chain.headBranch.head.fetchNodeList(1) {
-					hashes = append(hashes, n.hash.String())
+					expected = append(expected, n.hash.String())
+					for _, tx := range n.load().Transactions {
+						expected = append(expected, n.hash.String()+tx.Hash().String())
+					}
 				}
-				return
-			}
+				sort.Strings(indexed)
+				sort.Strings(expected)
+				So(indexed, ShouldResemble, expected)
 
-			Convey("The index should follow the head branch over restarts", func() {
-				// Fork #1 becomes as long as the head branch, so a restart may choose either
-				_, bl, err = f1.produceBlock(7, begin.Add(8*chain.period).UTC(), addr1, priv1)
-				So(err, ShouldBeNil)
-				So(chain.pushBlock(bl), ShouldBeNil)
-				for i := 0; i < 8; i++ {
-					So(chain.Stop(), ShouldBeNil)
-					chain, err = NewChain(config)
+				for i := uint32(10); i < 20; i++ {
+					err = chain.produceBlock(begin.Add(time.Duration(i) * chain.period).UTC())
 					So(err, ShouldBeNil)
-					So(indexed(), ShouldResemble, inHeadBranch())
 				}
+				state, err := chain.queryTxState(t5.Hash())
+				So(err, ShouldBeNil)
+				So(state, ShouldEqual, pi.TransactionStateConfirmed)
 			})
 
 			Convey("The chain head should switch to fork #1 if it grows to count 7", func() {
@@ -563,7 +574,6 @@ func TestChain(t *testing.T) {
 				f1.addTx(t2)
 				f1.addTx(t3)
 				f1.addTx(t4)
-				f1.addTx(t5) // Only this fork holds it
 				f1, bl, err = f1.produceBlock(7, begin.Add(8*chain.period).UTC(), addr1, priv1)
 				So(err, ShouldBeNil)
 				So(bl, ShouldNotBeNil)
@@ -584,17 +594,6 @@ func TestChain(t *testing.T) {
 					So(err, ShouldBeNil)
 					So(chain, ShouldNotBeNil)
 					chain.stat()
-				})
-
-				Convey("The index should hold the blocks of fork #1 only", func() {
-					So(indexed(), ShouldResemble, inHeadBranch())
-					for i := uint32(10); chain.lastIrre.count < 6; i++ { // The count of the block with t5
-						err = chain.produceBlock(begin.Add(time.Duration(i) * chain.period).UTC())
-						So(err, ShouldBeNil)
-					}
-					state, err := chain.queryTxState(t5.Hash())
-					So(err, ShouldBeNil)
-					So(state, ShouldEqual, pi.TransactionStateConfirmed)
 				})
 
 				Convey("The chain should report error if genesis in config is cleared", func() {

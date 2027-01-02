@@ -167,10 +167,6 @@ func LoadConfig(configPath string) (config *Config, err error) {
 		config.BPPeriod = 10 * time.Second
 	}
 
-	if config.SQLChainPeriod == time.Duration(0) {
-		config.SQLChainPeriod = time.Minute
-	}
-
 	if config.WorkingRoot == "" {
 		config.WorkingRoot = "./"
 	}

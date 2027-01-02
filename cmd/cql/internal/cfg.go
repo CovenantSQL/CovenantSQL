@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/ssh/terminal"
@@ -105,6 +106,11 @@ func configInit() {
 	// enough informations from config to do that currently, so just use a fixed and long enough
 	// duration.
 	waitTxConfirmationMaxDuration = 20 * conf.GConf.BPPeriod
+
+	// The explorer and the mirror pause this long when a miner has no new block for them.
+	if conf.GConf.SQLChainPeriod == 0 {
+		conf.GConf.SQLChainPeriod = time.Minute
+	}
 }
 
 func addWaitFlag(cmd *Command) {

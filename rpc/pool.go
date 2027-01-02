@@ -136,7 +136,7 @@ func (l *freelist) len() int {
 }
 
 func (l *freelist) newClient() (*rpc.Client, error) {
-	conn, err := Dial(l.target)
+	conn, err := DialDirect(l.target)
 	if err != nil {
 		return nil, fmt.Errorf("dialing new connection failed: %w", err)
 	}

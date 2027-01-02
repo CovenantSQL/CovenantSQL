@@ -44,7 +44,6 @@ import (
 	"github.com/CovenantSQL/CovenantSQL/crypto"
 	"github.com/CovenantSQL/CovenantSQL/crypto/asymmetric"
 	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
-	"github.com/CovenantSQL/CovenantSQL/naconn"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	rpc "github.com/CovenantSQL/CovenantSQL/rpc/mux"
@@ -90,9 +89,6 @@ func init() {
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if benchMinerDirectRPC {
-		naconn.RegisterResolver(rpc.NewDirectResolver())
-	}
 	os.Exit(m.Run())
 }
 
@@ -635,6 +631,20 @@ func TestFullProcess(t *testing.T) {
 
 		_, err = dbFollower.Exec("INSERT INTO test VALUES(2)")
 		So(err, ShouldNotBeNil)
+
+		// test the direct RPC of the miners, the leader gets the write and a follower the read
+		dsnCfgDirect := dsnCfgMix
+		dsnCfgDirect.UseDirectRPC = true
+		dbDirect, err := sql.Open("covenantsql", dsnCfgDirect.FormatDSN())
+		So(err, ShouldBeNil)
+		defer dbDirect.Close()
+
+		_, err = dbDirect.Exec("INSERT INTO test VALUES(2)")
+		So(err, ShouldBeNil)
+
+		err = dbDirect.QueryRow("SELECT * FROM test LIMIT 1").Scan(&result)
+		So(err, ShouldBeNil)
+		So(result, ShouldEqual, 4)
 
 		// TODO(lambda): Drop database
 	})

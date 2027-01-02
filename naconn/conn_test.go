@@ -101,6 +101,16 @@ func TestNAConn(t *testing.T) {
 		So(ok, ShouldBeTrue)
 		So(nerr.Timeout(), ShouldBeTrue)
 	})
+	Convey("Test direct dial of a node without a direct address", t, func() {
+		resolver := &simpleResolver{}
+		nodeinfo := thisNode()
+		So(nodeinfo, ShouldNotBeNil)
+		resolver.registerNode(nodeinfo)
+		RegisterResolver(resolver)
+		_, err := DialDirect(nodeinfo.ID)
+		So(err, ShouldNotBeNil)
+		So(err.Error(), ShouldContainSubstring, "no direct address")
+	})
 	Convey("Test simple NAConn", t, func(c C) {
 		l, err := net.Listen("tcp", "localhost:0")
 		So(err, ShouldBeNil)

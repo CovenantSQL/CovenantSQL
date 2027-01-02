@@ -161,6 +161,7 @@ func setupServer(node *proto.Node) (server *Server, err error) {
 	}
 	// register to resolver
 	node.Addr = server.Listener.Addr().String()
+	node.DirectAddr = node.Addr
 	defaultResolver.registerNode(node)
 	return
 }

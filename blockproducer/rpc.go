@@ -93,8 +93,7 @@ func (s *ChainRPCService) NextAccountNonce(
 
 // AddTx is the RPC method to add a transaction.
 func (s *ChainRPCService) AddTx(req *types.AddTxReq, _ *types.AddTxResp) (err error) {
-	s.chain.addTx(req)
-	return
+	return s.chain.addTx(req)
 }
 
 // QueryAccountTokenBalance is the RPC method to query account token balance.

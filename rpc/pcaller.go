@@ -18,9 +18,7 @@ package rpc
 
 import (
 	"fmt"
-	"io"
 	"net/rpc"
-	"strings"
 	"sync"
 	"time"
 
@@ -48,7 +46,7 @@ func NewPersistentCallerWithPool(pool NOClientPool, target proto.NodeID) *Persis
 	}
 }
 
-func (c *PersistentCaller) initClient(isAnonymous bool) (err error) {
+func (c *PersistentCaller) getClient(isAnonymous bool) (client Client, err error) {
 	c.Lock()
 	defer c.Unlock()
 	if c.client == nil {
@@ -58,6 +56,18 @@ func (c *PersistentCaller) initClient(isAnonymous bool) (err error) {
 			return
 		}
 		//c.TargetAddr = conn.RemoteAddr().String()
+	}
+	return c.client, nil
+}
+
+// dropClient closes client if the next call would use it, and reports whether that was the case.
+// Otherwise it has been closed already, and may belong to another caller of the pool.
+func (c *PersistentCaller) dropClient(client Client) (dropped bool) {
+	c.Lock()
+	defer c.Unlock()
+	if dropped = c.client == client; dropped {
+		_ = client.Close()
+		c.client = nil
 	}
 	return
 }
@@ -70,28 +80,28 @@ func (c *PersistentCaller) Call(method string, args interface{}, reply interface
 	}()
 
 	isAnonymous := (method == route.DHTPing.String())
-	err = c.initClient(isAnonymous)
+	client, err := c.getClient(isAnonymous)
 	if err != nil {
 		err = fmt.Errorf("init PersistentCaller client failed: %w", err)
 		return
 	}
-	err = c.client.Call(method, args, reply)
+	err = client.Call(method, args, reply)
+	if err == rpc.ErrShutdown && c.dropClient(client) {
+		// The connection broke before this call, and net/rpc did not send the request. If another
+		// call or Close had closed the client, the request might have been sent.
+		if client, err = c.getClient(isAnonymous); err != nil {
+			err = fmt.Errorf("reconnect failed: %w", err)
+			return
+		}
+		err = client.Call(method, args, reply)
+	}
 	if err != nil {
-		if err == io.EOF ||
-			err == io.ErrUnexpectedEOF ||
-			err == io.ErrClosedPipe ||
-			err == rpc.ErrShutdown ||
-			strings.Contains(strings.ToLower(err.Error()), "shut down") ||
-			strings.Contains(strings.ToLower(err.Error()), "broken pipe") {
-			// if got EOF, retry once
-			_ = c.ResetClient()
-			reconnectErr := c.initClient(isAnonymous)
-			if reconnectErr != nil {
-				err = fmt.Errorf("reconnect failed: %w", reconnectErr)
-			}
+		if _, ok := err.(rpc.ServerError); !ok {
+			// The client may not be usable any more, so the next call gets another one. The node may
+			// have executed this request: do not send it again.
+			c.dropClient(client)
 		}
 		err = fmt.Errorf("call %s failed: %w", method, err)
-		return
 	}
 	return
 }
@@ -109,11 +119,7 @@ func (c *PersistentCaller) ResetClient() (err error) {
 
 // Close closes the stream and RPC client.
 func (c *PersistentCaller) Close() {
-	c.Lock()
-	defer c.Unlock()
-	if c.client != nil {
-		_ = c.client.Close()
-	}
+	_ = c.ResetClient()
 }
 
 // Target returns the request target for logging purpose.

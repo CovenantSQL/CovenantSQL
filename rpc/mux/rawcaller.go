@@ -18,105 +18,53 @@ package mux
 
 import (
 	"fmt"
-	"io"
 	"net"
-	nrpc "net/rpc"
-	"strings"
-	"sync"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/rpc"
 )
 
 // RawCaller defines a raw rpc caller without any encryption.
 type RawCaller struct {
-	targetAddr string
-	client     *nrpc.Client
-	sync.RWMutex
+	*rpc.PersistentCaller
 }
 
 // NewRawCaller creates the raw rpc caller to target node.
 func NewRawCaller(targetAddr string) *RawCaller {
 	return &RawCaller{
-		targetAddr: targetAddr,
+		PersistentCaller: rpc.NewPersistentCallerWithPool(rawDialer{}, proto.NodeID(targetAddr)),
 	}
-}
-
-func (c *RawCaller) isClientValid() bool {
-	c.RLock()
-	defer c.RUnlock()
-
-	return c.client != nil
-}
-
-func (c *RawCaller) resetClient() (err error) {
-	c.Lock()
-	defer c.Unlock()
-
-	if c.client != nil {
-		_ = c.client.Close()
-		c.client = nil
-	}
-
-	var conn net.Conn
-	if conn, err = net.DialTimeout("tcp", c.targetAddr, conf.TCPDialTimeout); err != nil {
-		err = fmt.Errorf("dial to target %s failed: %w", c.targetAddr, err)
-		return
-	}
-	stream, err := NewOneOffMuxConn(conn)
-	if err != nil {
-		return
-	}
-	c.client = rpc.NewClient(stream)
-	return
-}
-
-// Call issues client rpc call.
-func (c *RawCaller) Call(method string, args interface{}, reply interface{}) (err error) {
-	if !c.isClientValid() {
-		if err = c.resetClient(); err != nil {
-			return
-		}
-	}
-
-	c.RLock()
-	err = c.client.Call(method, args, reply)
-	c.RUnlock()
-
-	if err != nil {
-		if err == io.EOF ||
-			err == io.ErrUnexpectedEOF ||
-			err == io.ErrClosedPipe ||
-			err == nrpc.ErrShutdown ||
-			strings.Contains(strings.ToLower(err.Error()), "shut down") ||
-			strings.Contains(strings.ToLower(err.Error()), "broken pipe") {
-			// if got EOF, retry once
-			reconnectErr := c.resetClient()
-			if reconnectErr != nil {
-				err = fmt.Errorf("reconnect failed: %w", reconnectErr)
-			}
-		}
-		err = fmt.Errorf("call %s failed: %w", method, err)
-	}
-	return
-}
-
-// Close release underlying connection resources.
-func (c *RawCaller) Close() {
-	c.Lock()
-	defer c.Unlock()
-	if c.client != nil {
-		_ = c.client.Close()
-		c.client = nil
-	}
-}
-
-// Target returns the request target for logging purpose.
-func (c *RawCaller) Target() string {
-	return c.targetAddr
 }
 
 // New returns brand new caller.
 func (c *RawCaller) New() rpc.PCaller {
-	return NewRawCaller(c.targetAddr)
+	return NewRawCaller(c.Target())
+}
+
+// rawDialer implements rpc.NOClientPool with a new connection for each client. The node ID is the
+// address of the target.
+type rawDialer struct{}
+
+// Get dials the target.
+func (rawDialer) Get(target proto.NodeID) (rpc.Client, error) {
+	conn, err := net.DialTimeout("tcp", string(target), conf.TCPDialTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("dial to target %s failed: %w", target, err)
+	}
+	stream, err := NewOneOffMuxConn(conn)
+	if err != nil {
+		return nil, err
+	}
+	return rpc.NewClient(stream), nil
+}
+
+// GetEx dials the target.
+func (d rawDialer) GetEx(target proto.NodeID, _ bool) (rpc.Client, error) {
+	return d.Get(target)
+}
+
+// Close does nothing, because the clients own their connections.
+func (rawDialer) Close() error {
+	return nil
 }

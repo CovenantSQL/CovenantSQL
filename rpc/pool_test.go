@@ -19,6 +19,7 @@ package rpc
 import (
 	"fmt"
 	"net"
+	"net/rpc"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,32 @@ func benchPCaller(b *testing.B, caller *PersistentCaller) {
 				b.Error("call node failed: ", err)
 			}
 		}
+	})
+}
+
+// closedClient is a pool with one client, whose caller is closed while the request is running.
+type closedClient struct {
+	Client
+	caller *PersistentCaller
+	calls  int
+}
+
+func (c *closedClient) Get(proto.NodeID) (Client, error)         { return c, nil }
+func (c *closedClient) GetEx(proto.NodeID, bool) (Client, error) { return c, nil }
+func (c *closedClient) Close() error                             { return nil }
+
+func (c *closedClient) Call(string, interface{}, interface{}) error {
+	c.calls++
+	c.caller.Close()
+	return rpc.ErrShutdown
+}
+
+func TestPersistentCallerClosed(t *testing.T) {
+	Convey("A request that may have been sent is not sent again", t, func() {
+		client := &closedClient{}
+		client.caller = NewPersistentCallerWithPool(client, "")
+		So(client.caller.Call("Count.Add", nil, nil), ShouldWrap, rpc.ErrShutdown)
+		So(client.calls, ShouldEqual, 1)
 	})
 }
 
@@ -165,10 +192,23 @@ func TestRPCComponents(t *testing.T) {
 			rawconn, err := net.Dial("tcp", nodes[0].Addr)
 			So(err, ShouldBeNil)
 			caller.client = NewClient(rawconn)
-			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should try reconnect, and return err
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should return err and drop the client
 			So(err, ShouldNotBeNil)
 			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // should be no err
 			So(err, ShouldBeNil)
+
+			// A call that fails late does not close the connection that the pool gave out again
+			old := caller.client
+			So(caller.dropClient(old), ShouldBeTrue)
+			So(pool.Len(), ShouldEqual, 1)
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{}) // takes the connection from the pool
+			So(err, ShouldBeNil)
+			So(pool.Len(), ShouldEqual, 0)
+			client := caller.client
+			So(caller.dropClient(old), ShouldBeFalse)
+			err = caller.Call("Count.Add", &AddReq{Delta: 1}, &AddResp{})
+			So(err, ShouldBeNil)
+			So(caller.client, ShouldPointTo, client)
 		})
 	})
 

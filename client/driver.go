@@ -249,30 +249,40 @@ func WaitDBCreation(ctx context.Context, dsn string) (err error) {
 	return
 }
 
-// databaseCheck runs as a write query, which also needs the followers of a new database.
-const databaseCheck = "SHOW TABLES"
+// checkDatabase runs a query on the miner to see whether it serves the database to this account.
+func checkDatabase(ctx context.Context, db *sql.DB, profile *types.SQLChainProfile) (err error) {
+	const query = "SHOW TABLES"
 
-// canCheckDatabase returns whether the permission of the local account allows databaseCheck.
-func canCheckDatabase(profile *types.SQLChainProfile) bool {
 	pubKey, err := kms.GetLocalPublicKey()
 	if err != nil {
-		return true
+		return
 	}
 	addr, err := crypto.PubKeyHash(pubKey)
 	if err != nil {
-		return true
+		return
 	}
 	for _, u := range profile.Users {
-		if u.Address == addr {
-			_, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: databaseCheck}})
-			return u.Permission.HasWritePermission() && !disallowed
+		if u.Address != addr {
+			continue
+		}
+		if _, disallowed := u.Permission.HasDisallowedQueryPatterns([]types.Query{{Pattern: query}}); disallowed {
+			// the miner would refuse the query forever
+			return nil
+		}
+		if !u.Permission.HasWritePermission() {
+			var rows *sql.Rows
+			if rows, err = db.QueryContext(ctx, query); err == nil {
+				err = rows.Close()
+			}
+			return
 		}
 	}
-	return true
+	// unless the database uses eventual consistency, a write shows that its followers are ready too
+	_, err = db.ExecContext(ctx, query)
+	return
 }
 
-// WaitBPDatabaseCreation waits for database creation complete. It does not wait for the miners if
-// the local account has no permission to check them.
+// WaitBPDatabaseCreation waits for database creation complete.
 func WaitBPDatabaseCreation(
 	ctx context.Context,
 	dbID proto.DatabaseID,
@@ -303,10 +313,10 @@ func WaitBPDatabaseCreation(
 				}
 			} else {
 				// err == nil (creation done on BP): try to use database connection
-				if db == nil || !canCheckDatabase(&resp.Profile) {
+				if db == nil {
 					return
 				}
-				if _, err = db.ExecContext(ctx, databaseCheck); err == nil {
+				if err = checkDatabase(ctx, db, &resp.Profile); err == nil {
 					// err == nil (connect to Miner OK)
 					return
 				}

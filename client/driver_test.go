@@ -300,39 +300,47 @@ func TestWaitDBCreation(t *testing.T) {
 		err = WaitDBCreation(ctx, testDSN)
 		So(err, ShouldBeNil)
 
-		// the miner does not have this database, which only a user who may run the check can notice
+		// the miner has the database of testDSN, but not the one that is created here
 		_, dsn, err = Create(ResourceMeta{})
 		So(err, ShouldBeNil)
-		cfg, err := ParseDSN(dsn)
-		So(err, ShouldBeNil)
-		db, err := sql.Open("covenantsql", dsn)
-		So(err, ShouldBeNil)
-		defer db.Close()
 		_, pubKey, err := getKeys()
 		So(err, ShouldBeNil)
 		addr, err := crypto.PubKeyHash(pubKey)
 		So(err, ShouldBeNil)
 		defer func() { stubUsers = nil }()
 		for _, c := range []struct {
-			users []*types.SQLChainUser
-			waits bool
+			dsn   string
+			perm  *types.UserPermission
+			ready bool
 		}{
-			{nil, true},
-			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{Role: types.Admin}}}, true},
-			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{
-				Role: types.ReadWrite, Patterns: []string{"SELECT 1", "SHOW TABLES"}}}}, true},
-			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{Role: types.Read}}}, false},
-			{[]*types.SQLChainUser{{Address: addr, Permission: &types.UserPermission{
-				Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}}}, false},
+			{testDSN, &types.UserPermission{Role: types.Admin}, true},
+			{testDSN, &types.UserPermission{Role: types.Read}, true},
+			{testDSN, &types.UserPermission{Role: types.ReadWrite, Patterns: []string{"SELECT 1"}}, true},
+			{testDSN, &types.UserPermission{Role: types.Void}, false},
+			{dsn, &types.UserPermission{Role: types.Admin}, false},
+			{dsn, &types.UserPermission{Role: types.Read}, false},
 		} {
-			stubUsers = c.users
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			err = WaitBPDatabaseCreation(ctx, proto.DatabaseID(cfg.DatabaseID), db, 100*time.Millisecond)
-			cancel()
-			if c.waits {
-				So(err, ShouldWrap, context.DeadlineExceeded)
-			} else {
+			cfg, err := ParseDSN(c.dsn)
+			So(err, ShouldBeNil)
+			dbID := proto.DatabaseID(cfg.DatabaseID)
+			stubUsers = []*types.SQLChainUser{
+				{Address: proto.AccountAddress{1}, Permission: &types.UserPermission{Role: types.Write}},
+				{Address: addr, Permission: c.perm},
+			}
+			if c.dsn == testDSN {
+				err = testDBMS.UpdatePermission(dbID, addr, &types.PermStat{Permission: c.perm, Status: types.Normal})
 				So(err, ShouldBeNil)
+			}
+			db, err := sql.Open("covenantsql", c.dsn)
+			So(err, ShouldBeNil)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err = WaitBPDatabaseCreation(ctx, dbID, db, 100*time.Millisecond)
+			cancel()
+			_ = db.Close()
+			if c.ready {
+				So(err, ShouldBeNil)
+			} else {
+				So(err, ShouldWrap, context.DeadlineExceeded)
 			}
 		}
 	})

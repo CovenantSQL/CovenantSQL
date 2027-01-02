@@ -358,6 +358,16 @@ func TestChain(t *testing.T) {
 				So(err, ShouldBeNil)
 				So(chain.storeTx(tx), ShouldBeNil)
 			}
+			pending := func() (reasons []string) {
+				for _, tx := range chain.headBranch.sortUnpackedTxs() {
+					resp := &types.QueryTxStateResp{}
+					So((&ChainRPCService{chain: chain}).QueryTxState(
+						&types.QueryTxStateReq{Hash: tx.Hash()}, resp), ShouldBeNil)
+					So(resp.State, ShouldEqual, pi.TransactionStatePending)
+					reasons = append(reasons, resp.Reason)
+				}
+				return
+			}
 			next := func() pi.AccountNonce {
 				n, err := chain.nextNonce(addr1)
 				So(err, ShouldBeNil)
@@ -370,6 +380,7 @@ func TestChain(t *testing.T) {
 			// More than the balance, so another transaction can still take the nonce
 			add(3, 2000000)
 			So(next(), ShouldEqual, 3)
+			So(pending(), ShouldResemble, []string{"", "", ErrInsufficientBalance.Error()})
 			add(3, 1)
 			So(next(), ShouldEqual, 4)
 

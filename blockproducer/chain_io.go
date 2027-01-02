@@ -144,6 +144,18 @@ func (c *Chain) queryTxState(hash hash.Hash) (state pi.TransactionState, err err
 	return pi.TransactionStateNotFound, nil
 }
 
+// pendingReason returns why a pending transaction cannot be applied now.
+func (c *Chain) pendingReason(hash hash.Hash) (reason string) {
+	c.RLock()
+	defer c.RUnlock()
+	if tx, ok := c.headBranch.unpacked[hash]; ok {
+		if _, err := c.headBranch.applyUnpacked(tx.GetAccountAddress(), hash); err != nil {
+			reason = err.Error()
+		}
+	}
+	return
+}
+
 func (c *Chain) queryAccountSQLChainProfiles(account proto.AccountAddress) (profiles []*types.SQLChainProfile, err error) {
 	var dbs []proto.DatabaseID
 

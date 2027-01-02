@@ -230,18 +230,27 @@ func (b *branch) produceBlock(
 	return
 }
 
-// nextNonce returns the nonce of an account after its pending transactions. Like a new block, it
-// skips those that cannot be applied, so that one of them does not hold up the account.
-func (b *branch) nextNonce(addr proto.AccountAddress) (pi.AccountNonce, error) {
-	var state = &metaState{
+// applyUnpacked returns the state after the pending transactions of an account. Like a new block,
+// it skips those that cannot be applied, and it returns the error of the one with the hash k.
+func (b *branch) applyUnpacked(addr proto.AccountAddress, k hash.Hash) (state *metaState, err error) {
+	state = &metaState{
 		dirty:    newMetaIndex(),
 		readonly: b.preview.readonly,
 	}
 	for _, v := range b.sortUnpackedTxs() {
 		if v.GetAccountAddress() == addr {
-			_ = state.apply(v, b.head.height+1)
+			if ierr := state.apply(v, b.head.height+1); v.Hash() == k {
+				err = ierr
+			}
 		}
 	}
+	return
+}
+
+// nextNonce returns the nonce of an account after its pending transactions. One that cannot be
+// applied is not counted, so that it does not hold up the account.
+func (b *branch) nextNonce(addr proto.AccountAddress) (pi.AccountNonce, error) {
+	state, _ := b.applyUnpacked(addr, hash.Hash{})
 	return state.nextNonce(addr)
 }
 

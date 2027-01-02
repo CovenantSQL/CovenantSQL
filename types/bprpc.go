@@ -171,8 +171,9 @@ type QueryTxStateReq struct {
 // QueryTxStateResp defines a response of the QueryTxState RPC method.
 type QueryTxStateResp struct {
 	proto.Envelope
-	Hash  hash.Hash
-	State pi.TransactionState
+	Hash   hash.Hash
+	State  pi.TransactionState
+	Reason string // why a pending transaction cannot be applied now
 }
 
 // QueryAccountSQLChainProfilesReq defines a request of QueryAccountSQLChainProfiles RPC method.

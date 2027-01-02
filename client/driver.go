@@ -519,10 +519,15 @@ func WaitTxConfirmation(
 		state = resp.State
 
 		count++
-		fmt.Printf("\rWaiting blockproducers confirmation %vs, state: %v\033[0K", count, state)
+		fmt.Printf("\rWaiting blockproducers confirmation %vs, state: %v", count, state)
+		if resp.Reason != "" {
+			fmt.Printf(" (%s)", resp.Reason)
+		}
+		fmt.Print("\033[0K")
 		log.WithFields(log.Fields{
 			"tx_hash":  txHash,
 			"tx_state": state,
+			"reason":   resp.Reason,
 		}).Debug("waiting for tx confirmation")
 
 		switch state {
@@ -541,6 +546,9 @@ func WaitTxConfirmation(
 		case <-ticker.C:
 		case <-ctx.Done():
 			err = ctx.Err()
+			if resp.Reason != "" {
+				err = fmt.Errorf("%w: transaction is %v: %s", err, state, resp.Reason)
+			}
 			return
 		}
 	}

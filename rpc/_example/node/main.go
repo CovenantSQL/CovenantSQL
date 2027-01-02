@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/conf"
+	"github.com/CovenantSQL/CovenantSQL/crypto/kms"
 	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/route"
 	"github.com/CovenantSQL/CovenantSQL/rpc"
@@ -71,10 +72,20 @@ func main() {
 	go server.Serve()
 
 	pClient := rpc.NewPersistentCaller(conf.GConf.BP.NodeID)
-	// Register Node public key, addr to Tracker(BP)
+	// Register the public key and the addr of this node to Tracker(BP)
+	signer, err := kms.GetLocalPrivateKey()
+	if err != nil {
+		log.Fatal(err)
+	}
 	for _, n := range conf.GConf.KnownNodes {
+		if n.ID != conf.GConf.ThisNodeID {
+			continue
+		}
 		reqA := &proto.PingReq{
 			Node: n,
+		}
+		if err = reqA.Sign(signer); err != nil {
+			log.Fatal(err)
 		}
 		respA := new(proto.PingResp)
 		err = pClient.Call("DHT.Ping", reqA, respA)

@@ -51,7 +51,7 @@ ACLs:
    		ACL: Open to Registered Client
 
    	* -> BP, DHT.Ping():
-  		ACL: Open to world, add difficulty verification
+  		ACL: Open to world, signed by the owner of the node, add difficulty verification
 
    	* -> BP, DHT.FindNode(), DHT.FindNeighbor():
   		ACL: Open to world

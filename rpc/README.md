@@ -233,11 +233,21 @@ func main() {
 	// Start Node RPC server
 	go server.Serve()
 
-	// Register Node public key, addr to Tracker(BP)
+	// Register the public key and the addr of this node to Tracker(BP)
+	signer, err := kms.GetLocalPrivateKey()
+	if err != nil {
+		log.Fatal(err)
+	}
 	for _, n := range conf.GConf.KnownNodes {
+		if n.ID != conf.GConf.ThisNodeID {
+			continue
+		}
 		client := rpc.NewCaller()
 		reqA := &proto.PingReq{
 			Node: n,
+		}
+		if err = reqA.Sign(signer); err != nil {
+			log.Fatal(err)
 		}
 		respA := new(proto.PingResp)
 		err = client.CallNode(conf.GConf.BP.NodeID, "DHT.Ping", reqA, respA)

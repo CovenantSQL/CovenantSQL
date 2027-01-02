@@ -68,13 +68,17 @@ func ParseAccountAddress(s string) (addr AccountAddress, err error) {
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
-func (z *AccountAddress) UnmarshalJSON(data []byte) (err error) {
+func (z *AccountAddress) UnmarshalJSON(data []byte) error {
 	var s string
-	if err = json.Unmarshal(data, &s); err != nil {
-		return
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
 	}
-	*z, err = ParseAccountAddress(s)
-	return
+	addr, err := ParseAccountAddress(s)
+	if err != nil {
+		return err
+	}
+	*z = addr
+	return nil
 }
 
 // MarshalJSON implements the json.Marshaler interface.

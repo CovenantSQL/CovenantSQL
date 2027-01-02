@@ -71,7 +71,9 @@ func TestParseAccountAddress(t *testing.T) {
 		for _, s := range []string{"", "e", strings.Repeat("e", 63), strings.Repeat("e", 65), strings.Repeat("g", 64)} {
 			_, err := ParseAccountAddress(s)
 			So(err, ShouldNotBeNil)
-			So(json.Unmarshal([]byte(`"`+s+`"`), new(AccountAddress)), ShouldNotBeNil)
+			addr := AccountAddress{1}
+			So(json.Unmarshal([]byte(`"`+s+`"`), &addr), ShouldNotBeNil)
+			So(addr, ShouldResemble, AccountAddress{1})
 		}
 	})
 }

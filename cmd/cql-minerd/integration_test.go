@@ -802,16 +802,15 @@ func benchDB(b *testing.B, db *sql.DB, createDB bool) {
 	}
 }
 
-func openBenchDB(dsn string) *sql.DB {
-	if benchMinerDirectRPC {
-		dsnCfg, err := client.ParseDSN(dsn)
-		So(err, ShouldBeNil)
-		dsnCfg.UseDirectRPC = true
-		dsn = dsnCfg.FormatDSN()
+// benchDSN returns the DSN with the protocol that the flags of the benchmark select.
+func benchDSN(dsn string) string {
+	if !benchMinerDirectRPC {
+		return dsn
 	}
-	db, err := sql.Open("covenantsql", dsn)
+	dsnCfg, err := client.ParseDSN(dsn)
 	So(err, ShouldBeNil)
-	return db
+	dsnCfg.UseDirectRPC = true
+	return dsnCfg.FormatDSN()
 }
 
 func benchMiner(b *testing.B, minerCount uint16) {
@@ -875,7 +874,9 @@ func benchMiner(b *testing.B, minerCount uint16) {
 		dsn = os.Getenv("DSN")
 	}
 
-	db := openBenchDB(dsn)
+	dsn = benchDSN(dsn)
+	db, err := sql.Open("covenantsql", dsn)
+	So(err, ShouldBeNil)
 
 	// wait for creation
 	var ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
@@ -993,7 +994,10 @@ func benchOutsideMinerWithTargetMinerList(
 		dsn = os.Getenv("DSN")
 	}
 
-	benchDB(b, openBenchDB(dsn), minerCount > 0)
+	db, err := sql.Open("covenantsql", benchDSN(dsn))
+	So(err, ShouldBeNil)
+
+	benchDB(b, db, minerCount > 0)
 }
 
 func BenchmarkClientOnly(b *testing.B) {

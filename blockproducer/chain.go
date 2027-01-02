@@ -728,7 +728,9 @@ func (c *Chain) replaceAndSwitchToBranch(
 	// NOTE(leventeliu):
 	// May have multiple new irreversible blocks here if peer list shrinks. May also have
 	// no new irreversible block at all if peer list expands.
-	lastIrre = newBranch.head.lastIrreversible(c.confirms)
+	if lastIrre = newBranch.head.lastIrreversible(c.confirms); lastIrre.count < c.lastIrre.count {
+		lastIrre = c.lastIrre
+	}
 	newIrres = lastIrre.fetchNodeList(c.lastIrre.count + 1)
 
 	// Apply irreversible blocks to create dirty map on immutable cache

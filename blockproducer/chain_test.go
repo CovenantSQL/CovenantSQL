@@ -519,6 +519,23 @@ func TestChain(t *testing.T) {
 					So(chain, ShouldNotBeNil)
 					chain.stat()
 				})
+				Convey("The irreversible blocks should stay after adding block producers", func() {
+					confirms, count := chain.confirms, chain.lastIrre.count
+					err = chain.Stop()
+					So(err, ShouldBeNil)
+					for i := byte(6); i <= 9; i++ {
+						id := proto.RawNodeID{Hash: hash.Hash{0x0, 0x0, 0x0, i}}
+						config.Peers.Servers = append(config.Peers.Servers, id.ToNodeID())
+					}
+					chain, err = NewChain(config)
+					So(err, ShouldBeNil)
+					So(chain.confirms, ShouldEqual, confirms+2)
+					for i := uint32(13); i <= 15; i++ {
+						err = chain.produceBlock(begin.Add(time.Duration(i) * chain.period).UTC())
+						So(err, ShouldBeNil)
+					}
+					So(chain.lastIrre.count, ShouldEqual, count+1)
+				})
 			})
 
 			Convey("The chain head should switch to fork #1 if it grows to count 7", func() {

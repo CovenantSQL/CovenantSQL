@@ -75,17 +75,14 @@ func trimDSNScheme(dsn string) (id string, ok bool) {
 }
 
 // parseAddress parses the address of an account or a database. It refuses a shortened one, which
-// hash.NewHashFromStr would pad with zeros to another address.
+// hash.Decode would pad with zeros.
 func parseAddress(s string) (addr proto.AccountAddress, err error) {
 	if len(s) != hash.MaxHashStringSize {
-		err = fmt.Errorf("address %q has %d digits instead of %d", s, len(s), hash.MaxHashStringSize)
+		err = fmt.Errorf("address %q does not have %d digits", s, hash.MaxHashStringSize)
 		return
 	}
-	h, err := hash.NewHashFromStr(s)
-	if err != nil {
-		return
-	}
-	return proto.AccountAddress(*h), nil
+	err = hash.Decode((*hash.Hash)(&addr), s)
+	return
 }
 
 func runTransfer(cmd *Command, args []string) {

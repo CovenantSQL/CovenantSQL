@@ -22,8 +22,6 @@ import (
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
-	"github.com/CovenantSQL/CovenantSQL/crypto/hash"
-	"github.com/CovenantSQL/CovenantSQL/proto"
 	"github.com/CovenantSQL/CovenantSQL/types"
 )
 
@@ -86,21 +84,19 @@ func runGrant(cmd *Command, args []string) {
 		return
 	}
 
-	targetUserHash, err := hash.NewHashFromStr(toUser)
+	targetUser, err := parseAddress(toUser)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target user address is not valid")
 		SetExitStatus(1)
 		return
 	}
-	targetUser := proto.AccountAddress(*targetUserHash)
 
-	targetChainHash, err := hash.NewHashFromStr(dbID)
+	targetChain, err := parseAddress(dbID)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target dsn address is not valid")
 		SetExitStatus(1)
 		return
 	}
-	targetChain := proto.AccountAddress(*targetChainHash)
 
 	var permPayload userPermPayload
 

@@ -18,6 +18,7 @@ package internal
 
 import (
 	"flag"
+	"fmt"
 	"strings"
 
 	"github.com/CovenantSQL/CovenantSQL/client"
@@ -73,6 +74,20 @@ func trimDSNScheme(dsn string) (id string, ok bool) {
 	return strings.CutPrefix(dsn, client.DBSchemeAlias+"://")
 }
 
+// parseAddress parses the address of an account or a database. It refuses a shortened one, which
+// hash.NewHashFromStr would pad with zeros to another address.
+func parseAddress(s string) (addr proto.AccountAddress, err error) {
+	if len(s) != hash.MaxHashStringSize {
+		err = fmt.Errorf("address %q has %d digits instead of %d", s, len(s), hash.MaxHashStringSize)
+		return
+	}
+	h, err := hash.NewHashFromStr(s)
+	if err != nil {
+		return
+	}
+	return proto.AccountAddress(*h), nil
+}
+
 func runTransfer(cmd *Command, args []string) {
 	commonFlagsInit(cmd)
 
@@ -106,13 +121,12 @@ func runTransfer(cmd *Command, args []string) {
 		}
 	}
 
-	targetAccountHash, err := hash.NewHashFromStr(addr)
+	targetAccount, err := parseAddress(addr)
 	if err != nil {
 		ConsoleLog.WithError(err).Error("target account address is not valid")
 		SetExitStatus(1)
 		return
 	}
-	targetAccount := proto.AccountAddress(*targetAccountHash)
 
 	configInit()
 
